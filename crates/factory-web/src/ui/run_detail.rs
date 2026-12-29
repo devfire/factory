@@ -432,10 +432,14 @@ mod tests {
         let first = ui_decision_idempotency_key(approval, &approve).unwrap();
         let replay = ui_decision_idempotency_key(approval, &approve).unwrap();
         assert_eq!(first.as_str(), replay.as_str());
-        let reject = ApprovalDecision::Reject { feedback: String::new() };
+        let reject = ApprovalDecision::Reject {
+            feedback: String::new(),
+        };
         assert_ne!(
             first.as_str(),
-            ui_decision_idempotency_key(approval, &reject).unwrap().as_str()
+            ui_decision_idempotency_key(approval, &reject)
+                .unwrap()
+                .as_str()
         );
     }
 

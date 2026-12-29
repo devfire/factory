@@ -456,30 +456,28 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     // would reject valid 90–128 KiB skills with 413. They are kept out of
     // `ui_routes` so the tighter limit never applies to them; the decoded
     // 128 KiB cap is enforced again by `parse_skill_markdown`.
-    let skill_routes = with_observability_layers(
-        with_capacity_limits(
-            with_skill_post_guards(
-                Router::new()
-                    .ui_route("/ui/skills", get(ui::list_skills).post(ui::create_skill))
-                    .ui_route("/ui/skills/new", get(ui::skill_new))
-                    // Raw text, so it needs none of the form route's encoding headroom.
-                    .ui_route(
-                        "/ui/skills/parse",
-                        post(ui::parse_skill_import)
-                            .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
-                    )
-                    .ui_route("/ui/skills/{id}/delete", post(ui::delete_skill))
-                    .ui_route(
-                        "/ui/skill-editor.js",
-                        js_asset(include_str!("../templates/skill-editor.js")),
-                    )
-                    .with_state(web_state_skills),
-                origin_policy.clone(),
-            ),
-            authenticated_pool.clone(),
-            Some(request_timeout),
+    let skill_routes = with_observability_layers(with_capacity_limits(
+        with_skill_post_guards(
+            Router::new()
+                .ui_route("/ui/skills", get(ui::list_skills).post(ui::create_skill))
+                .ui_route("/ui/skills/new", get(ui::skill_new))
+                // Raw text, so it needs none of the form route's encoding headroom.
+                .ui_route(
+                    "/ui/skills/parse",
+                    post(ui::parse_skill_import)
+                        .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES)),
+                )
+                .ui_route("/ui/skills/{id}/delete", post(ui::delete_skill))
+                .ui_route(
+                    "/ui/skill-editor.js",
+                    js_asset(include_str!("../templates/skill-editor.js")),
+                )
+                .with_state(web_state_skills),
+            origin_policy.clone(),
         ),
-    )
+        authenticated_pool.clone(),
+        Some(request_timeout),
+    ))
     .route_layer(axum_mw::from_fn_with_state(
         auth_state,
         auth::require_ui_auth,

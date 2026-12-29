@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RunId, Sha256Hex};
 use factory_core::model::{
@@ -26,7 +26,11 @@ pub struct DelayStore {
 
 #[async_trait]
 impl RunQueryStore for DelayStore {
-    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
+    async fn get_run(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<WorkflowRun, RunStoreError> {
         if self
             .delay_pending
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -42,7 +46,7 @@ impl RunQueryStore for DelayStore {
         auth: &AuthContext,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         self.inner.list_runs(auth, limit, after).await
     }
 
@@ -52,7 +56,7 @@ impl RunQueryStore for DelayStore {
         workflow_id: factory_core::ids::WorkflowId,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         self.inner
             .list_workflow_runs(auth, workflow_id, limit, after)
             .await
@@ -63,7 +67,7 @@ impl RunQueryStore for DelayStore {
         auth: &AuthContext,
         workflow_sha256: &Sha256Hex,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         self.inner
             .list_runs_by_workflow_sha(auth, workflow_sha256, limit)
             .await
@@ -73,7 +77,7 @@ impl RunQueryStore for DelayStore {
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, RunStoreError> {
         self.inner
             .count_distinct_inline_snapshot_shas(auth, limit)
             .await
@@ -83,7 +87,7 @@ impl RunQueryStore for DelayStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<WorkflowTask>, StoreError> {
+    ) -> Result<Vec<WorkflowTask>, RunStoreError> {
         self.inner.list_tasks(auth, run_id).await
     }
 
@@ -91,7 +95,7 @@ impl RunQueryStore for DelayStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<TaskAttempt>, StoreError> {
+    ) -> Result<Vec<TaskAttempt>, RunStoreError> {
         self.inner.list_attempts(auth, run_id).await
     }
 
@@ -99,7 +103,7 @@ impl RunQueryStore for DelayStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Option<ApprovalRequest>, StoreError> {
+    ) -> Result<Option<ApprovalRequest>, RunStoreError> {
         self.inner.get_latest_approval(auth, run_id).await
     }
 
@@ -109,7 +113,7 @@ impl RunQueryStore for DelayStore {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         self.inner.list_events(auth, run_id, after_seq, limit).await
     }
 
@@ -118,7 +122,7 @@ impl RunQueryStore for DelayStore {
         auth: &AuthContext,
         run_id: RunId,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         self.inner.list_recent_events(auth, run_id, limit).await
     }
 }

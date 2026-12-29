@@ -84,10 +84,10 @@ impl ArtifactService {
             .get_task(auth, run_id, task_id)
             .await
             .map_err(|err| {
-                if matches!(err, factory_core::error::StoreError::TaskNotFound(_)) {
+                if matches!(err, factory_core::error::RunStoreError::TaskNotFound(_)) {
                     ApiError::not_found(format!("task {task_id} not found for run {run_id}"))
                 } else {
-                    ApiError::from_store(err, None)
+                    ApiError::from(err)
                 }
             })
     }
@@ -100,10 +100,7 @@ impl ArtifactService {
         task_id: TaskId,
     ) -> Result<(WorkflowTask, Vec<ArtifactSummary>), ApiError> {
         let task = self.load_task_in_run(auth, run_id, task_id).await?;
-        let summaries = self
-            .artifacts
-            .list_artifact_summaries(auth, run_id)
-            .await?;
+        let summaries = self.artifacts.list_artifact_summaries(auth, run_id).await?;
         Ok((
             task,
             summaries

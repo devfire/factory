@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{
     ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
 };
@@ -93,7 +93,7 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
         )
         .await
         .unwrap_err();
-    assert!(matches!(stale, StoreError::StaleLease { .. }));
+    assert!(matches!(stale, RunStoreError::StaleLease { .. }));
 
     // 2. Worker 2 claims reclaimed task and transitions to WaitForApproval, then approval-vs-timeout race.
     let c2 = store

@@ -45,9 +45,9 @@ pub(crate) fn map_ingest_outcome(
             Ok(WebhookAckResponse::deduplicated(work_item_id.as_uuid()))
         }
         WebhookIngestOutcome::DuplicateDelivery => Ok(WebhookAckResponse::duplicate_delivery()),
-        WebhookIngestOutcome::CancelledQueued { .. } => {
-            Ok(WebhookAckResponse::simple(WebhookOutcomeDto::CancelledQueued))
-        }
+        WebhookIngestOutcome::CancelledQueued { .. } => Ok(WebhookAckResponse::simple(
+            WebhookOutcomeDto::CancelledQueued,
+        )),
         // Nothing was recorded for a backlog-full delivery, so answer 503
         // and let GitHub redeliver once capacity frees up (#317.7).
         WebhookIngestOutcome::BacklogFull => Err(ApiError::service_unavailable(
@@ -159,9 +159,7 @@ fn strip_non_mention_regions(body: &str) -> String {
         let is_backtick_fence = trimmed.starts_with("```");
         let is_tilde_fence = trimmed.starts_with("~~~");
         if fence.is_some() {
-            if (fence == Some('`') && is_backtick_fence)
-                || (fence == Some('~') && is_tilde_fence)
-            {
+            if (fence == Some('`') && is_backtick_fence) || (fence == Some('~') && is_tilde_fence) {
                 fence = None;
             }
             blank_line(line, &mut out);

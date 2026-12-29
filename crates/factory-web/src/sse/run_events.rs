@@ -26,11 +26,7 @@ pub struct SseEventsQuery {
 /// `change` event that tells the page to refetch the run fragment.
 pub(super) fn frame(run_id: RunId, item: RunStreamItem) -> Option<Event> {
     let (seq, name, data) = match item {
-        RunStreamItem::Event(ev) => (
-            ev.seq,
-            ev.event_type.as_str().to_owned(),
-            ev.payload_json,
-        ),
+        RunStreamItem::Event(ev) => (ev.seq, ev.event_type.as_str().to_owned(), ev.payload_json),
         RunStreamItem::BatchEnd { seq, event_type } => (
             seq,
             "change".to_owned(),

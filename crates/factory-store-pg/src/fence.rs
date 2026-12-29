@@ -1,6 +1,6 @@
 //! The lease fence: the single check that a worker still owns a running task.
 
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{LeaseEpoch, TaskId, WorkerId};
 use sqlx::{Postgres, Transaction};
 
@@ -13,13 +13,13 @@ use crate::mapping::TaskStateInputRow;
 /// same transaction: the row lock keeps the lease from being reclaimed until
 /// that transaction ends.
 ///
-/// Returns `StoreError::StaleLease` when the task is missing, not running, or fenced.
+/// Returns `RunStoreError::StaleLease` when the task is missing, not running, or fenced.
 pub(crate) async fn fence_task_tx(
     tx: &mut Transaction<'_, Postgres>,
     task_id: TaskId,
     lease_owner: &WorkerId,
     lease_epoch: LeaseEpoch,
-) -> Result<TaskStateInputRow, StoreError> {
+) -> Result<TaskStateInputRow, RunStoreError> {
     sqlx::query_as::<_, TaskStateInputRow>(
         "SELECT run_id, state_name, input_revision_id FROM workflow_tasks \
          WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_epoch = $3 \
@@ -31,7 +31,7 @@ pub(crate) async fn fence_task_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?
-    .ok_or(StoreError::StaleLease {
+    .ok_or(RunStoreError::StaleLease {
         task_id,
         expected: lease_epoch,
     })
@@ -43,9 +43,9 @@ pub(crate) fn require_running_attempt(
     rows_affected: u64,
     task_id: TaskId,
     lease_epoch: LeaseEpoch,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     if rows_affected == 0 {
-        return Err(StoreError::StaleLease {
+        return Err(RunStoreError::StaleLease {
             task_id,
             expected: lease_epoch,
         });

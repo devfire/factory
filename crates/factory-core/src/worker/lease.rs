@@ -1,4 +1,4 @@
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::ids::TaskId;
 use crate::model::ClaimedTask;
 use crate::ports::RunWorkerStore;
@@ -12,7 +12,7 @@ use tracing::warn;
 
 /// Background lease renewal handle for an in-flight task execution.
 ///
-/// If the store reports [`StoreError::StaleLease`], or lease renewal fails
+/// If the store reports [`RunStoreError::StaleLease`], or lease renewal fails
 /// transiently for longer than the lease TTL (so another worker may already
 /// have reclaimed the task), the heartbeater cancels the task's execution
 /// token and records that the lease was lost so the caller aborts committing.
@@ -75,7 +75,7 @@ impl LeaseHeartbeater {
                         };
                         match renew_res {
                             Ok(Ok(())) => last_renewed_at = Instant::now(),
-                            Ok(Err(StoreError::StaleLease { .. })) => {
+                            Ok(Err(RunStoreError::StaleLease { .. })) => {
                                 lost_flag.store(true, Ordering::SeqCst);
                                 exec_cancel.cancel();
                                 break;
@@ -159,8 +159,8 @@ mod tests {
             &self,
             _: &crate::ports::LeaseFence,
             _: Duration,
-        ) -> Result<(), StoreError> {
-            Err(StoreError::Backend {
+        ) -> Result<(), RunStoreError> {
+            Err(RunStoreError::Backend {
                 message: "transient db blip".to_owned(),
                 source: None,
             })

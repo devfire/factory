@@ -2,7 +2,7 @@
 //! after it finishes.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{AttemptId, RunId, TaskId};
@@ -29,7 +29,7 @@ impl PgStore {
         fence: &LeaseFence,
         chunks: &[OutputChunk],
         keep_bytes: usize,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let task_id = fence.task_id;
         let lease_owner = &fence.lease_owner;
         let lease_epoch = fence.lease_epoch;
@@ -45,7 +45,7 @@ impl PgStore {
                 .await
                 .map_err(map_sqlx_err)?;
 
-        let count = i64::try_from(chunks.len()).map_err(|_| StoreError::InvalidData {
+        let count = i64::try_from(chunks.len()).map_err(|_| RunStoreError::InvalidData {
             message: "too many output chunks".to_owned(),
         })?;
         // The cursor row lock makes commit order equal sequence order.
@@ -106,7 +106,7 @@ impl PgStore {
             },
         )
         .await?;
-        tx.commit().await.map_err(map_sqlx_err)
+        tx.commit().await.map_err(|e| map_sqlx_err(e).into())
     }
 
     pub(crate) async fn list_task_output_inner(
@@ -115,7 +115,7 @@ impl PgStore {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<LiveOutputChunk>, StoreError> {
+    ) -> Result<Vec<LiveOutputChunk>, RunStoreError> {
         let rows = sqlx::query(
             "SELECT c.seq, c.task_id, c.attempt_id, t.state_name, c.stream, c.content, \
                     c.created_at \
@@ -134,12 +134,11 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
         rows.iter().map(chunk_from_row).collect()
     }
-
 }
 
 impl PgStore {
     /// Drops a batch of chunks of attempts that finished a while ago.
-    pub(crate) async fn prune_task_output(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    pub(crate) async fn prune_task_output(&self, now: DateTime<Utc>) -> Result<u64, RunStoreError> {
         let Some(cutoff) = now.checked_sub_signed(FINISHED_OUTPUT_RETENTION) else {
             return Ok(0);
         };
@@ -164,13 +163,13 @@ impl PgStore {
     }
 }
 
-fn chunk_from_row(row: &PgRow) -> Result<LiveOutputChunk, StoreError> {
+fn chunk_from_row(row: &PgRow) -> Result<LiveOutputChunk, RunStoreError> {
     let stream: String = row.try_get("stream").map_err(map_sqlx_err)?;
     let stream = match stream.as_str() {
         "stdout" => ProcessStream::Stdout,
         "stderr" => ProcessStream::Stderr,
         other => {
-            return Err(StoreError::Decode {
+            return Err(RunStoreError::Decode {
                 entity: "task_output_chunk",
                 message: format!("unknown stream {other:?}"),
                 source: None,

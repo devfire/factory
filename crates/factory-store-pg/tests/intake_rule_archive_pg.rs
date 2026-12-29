@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IntakeStoreError;
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::ids::IdempotencyKey;
 use factory_core::intake::{
@@ -137,7 +137,7 @@ async fn rule_can_be_disabled_after_workflow_archived_but_not_reenabled(pool: Pg
         )
         .await;
     assert!(
-        matches!(reenable, Err(StoreError::WorkflowArchived(_))),
+        matches!(reenable, Err(IntakeStoreError::WorkflowArchived(_))),
         "{reenable:?}"
     );
 }

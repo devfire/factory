@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use factory_core::events::{ChangeEvent, ChangeSubscription, idle_delay, next_wake};
 use factory_core::forge::{ForgeIssueApi, neutralize_forge_text};
-use factory_core::text::truncate_chars;
 use factory_core::intake::{
     ClaimedOutboxItem, OutboxRenderContext, StatusOutboxStore, WebhookDeliveryStore,
     WorkItemStatus, WorkSourceKind,
 };
 use factory_core::model::RetryPolicy;
 use factory_core::ports::Clock;
+use factory_core::text::truncate_chars;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
@@ -452,7 +452,7 @@ mod tests {
             &self,
             _lease_ttl: Duration,
             limit: u32,
-        ) -> Result<Vec<ClaimedOutboxItem>, factory_core::error::StoreError> {
+        ) -> Result<Vec<ClaimedOutboxItem>, factory_core::error::IntakeStoreError> {
             self.claim_limits.lock().unwrap().push(limit);
             Ok((0..limit.min(2))
                 .map(|i| ClaimedOutboxItem {
@@ -467,7 +467,7 @@ mod tests {
 
         async fn next_outbox_due(
             &self,
-        ) -> Result<Option<Duration>, factory_core::error::StoreError> {
+        ) -> Result<Option<Duration>, factory_core::error::IntakeStoreError> {
             Ok(None)
         }
 
@@ -478,7 +478,7 @@ mod tests {
             _claimed_generation: i64,
             _status_comment_id: Option<i64>,
             _now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<(), factory_core::error::StoreError> {
+        ) -> Result<(), factory_core::error::IntakeStoreError> {
             *self.delivered.lock().unwrap() += 1;
             Ok(())
         }
@@ -491,7 +491,7 @@ mod tests {
             _next_attempt_at: chrono::DateTime<chrono::Utc>,
             _error: &str,
             _now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<(), factory_core::error::StoreError> {
+        ) -> Result<(), factory_core::error::IntakeStoreError> {
             Ok(())
         }
 
@@ -502,7 +502,7 @@ mod tests {
             _claimed_generation: i64,
             _error: &str,
             _now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<(), factory_core::error::StoreError> {
+        ) -> Result<(), factory_core::error::IntakeStoreError> {
             Ok(())
         }
     }
@@ -515,8 +515,10 @@ mod tests {
             &self,
             _installation_id: i64,
             _forge_repository_id: i64,
-        ) -> Result<Option<factory_core::intake::WebhookRepoTarget>, factory_core::error::StoreError>
-        {
+        ) -> Result<
+            Option<factory_core::intake::WebhookRepoTarget>,
+            factory_core::error::IntakeStoreError,
+        > {
             Ok(None)
         }
 
@@ -524,8 +526,10 @@ mod tests {
             &self,
             _tenant_id: Uuid,
             _github_user_id: i64,
-        ) -> Result<Option<factory_core::identity::AuthContext>, factory_core::error::StoreError>
-        {
+        ) -> Result<
+            Option<factory_core::identity::AuthContext>,
+            factory_core::error::IntakeStoreError,
+        > {
             Ok(None)
         }
 
@@ -534,7 +538,7 @@ mod tests {
             _delivery: &factory_core::intake::WebhookDeliveryRecord,
             _work_item: Option<&factory_core::intake::NewWorkItem>,
             _now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<factory_core::intake::WebhookIngestOutcome, factory_core::error::StoreError>
+        ) -> Result<factory_core::intake::WebhookIngestOutcome, factory_core::error::IntakeStoreError>
         {
             Ok(factory_core::intake::WebhookIngestOutcome::DuplicateDelivery)
         }
@@ -548,7 +552,7 @@ mod tests {
             _reason: &str,
             _rule_ids: Option<&[factory_core::ids::IntakeRuleId]>,
             _now: chrono::DateTime<chrono::Utc>,
-        ) -> Result<factory_core::intake::WebhookIngestOutcome, factory_core::error::StoreError>
+        ) -> Result<factory_core::intake::WebhookIngestOutcome, factory_core::error::IntakeStoreError>
         {
             Ok(factory_core::intake::WebhookIngestOutcome::DuplicateDelivery)
         }
@@ -557,7 +561,7 @@ mod tests {
             &self,
             _tenant_id: Uuid,
             _work_item_id: WorkItemId,
-        ) -> Result<Option<OutboxRenderContext>, factory_core::error::StoreError> {
+        ) -> Result<Option<OutboxRenderContext>, factory_core::error::IntakeStoreError> {
             std::future::pending().await
         }
     }

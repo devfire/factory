@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::identity::{
     ExternalIdentity, GroupSync, NewSession, SessionKind, SyncOutcome, TenantMembershipInfo,
     TenantRole,
@@ -13,18 +13,18 @@ use uuid::Uuid;
 
 use crate::db::map_sqlx_err;
 
-pub(crate) fn backend(message: impl Into<String>) -> StoreError {
-    StoreError::Backend {
+pub(crate) fn backend(message: impl Into<String>) -> SharedStoreError {
+    SharedStoreError::Backend {
         message: message.into(),
         source: None,
     }
 }
 
-pub(crate) fn parse_role(raw: &str) -> Result<TenantRole, StoreError> {
+pub(crate) fn parse_role(raw: &str) -> Result<TenantRole, SharedStoreError> {
     TenantRole::parse(raw).ok_or_else(|| backend(format!("unknown tenant role: {raw}")))
 }
 
-pub(crate) fn parse_kind(raw: &str) -> Result<SessionKind, StoreError> {
+pub(crate) fn parse_kind(raw: &str) -> Result<SessionKind, SharedStoreError> {
     SessionKind::parse(raw).ok_or_else(|| backend(format!("unknown session kind: {raw}")))
 }
 
@@ -58,10 +58,10 @@ pub(crate) struct MembershipRow {
 }
 
 impl TryFrom<MembershipRow> for TenantMembershipInfo {
-    type Error = StoreError;
+    type Error = SharedStoreError;
 
     fn try_from(row: MembershipRow) -> Result<Self, Self::Error> {
-        let role = TenantRole::parse(&row.role).ok_or_else(|| StoreError::Decode {
+        let role = TenantRole::parse(&row.role).ok_or_else(|| SharedStoreError::Decode {
             entity: "tenant_membership",
             message: format!("unknown tenant role `{}`", row.role),
             source: None,
@@ -93,7 +93,7 @@ pub(crate) async fn lock_identity(
     tx: &mut Transaction<'_, Postgres>,
     provider: &str,
     subject: &str,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("{provider}\u{1f}{subject}"))
         .execute(&mut **tx)
@@ -108,7 +108,7 @@ pub(crate) async fn lock_identity(
 pub(crate) async fn lock_user(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("user\u{1f}{user_id}"))
         .execute(&mut **tx)
@@ -125,7 +125,7 @@ pub(crate) async fn ensure_identity(
     subject: &str,
     login: Option<&str>,
     now: DateTime<Utc>,
-) -> Result<Uuid, StoreError> {
+) -> Result<Uuid, SharedStoreError> {
     // Serialize concurrent first logins for the same identity on an
     // advisory lock so the SELECT-then-INSERT below cannot race into a
     // 23505 on identities PK (provider, external_subject).
@@ -209,7 +209,7 @@ pub(crate) async fn ensure_tenant(
     kind: &str,
     source_provider: Option<&str>,
     source_external_group_id: Option<&str>,
-) -> Result<Uuid, StoreError> {
+) -> Result<Uuid, SharedStoreError> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO tenants (id, slug, display_name, kind, source_provider, source_external_group_id) \
          VALUES ($1, $2, $3, $4, $5, $6) \
@@ -266,7 +266,7 @@ pub(crate) async fn upsert_membership(
     role: TenantRole,
     source: MembershipSource,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "INSERT INTO tenant_memberships (tenant_id, user_id, role, source, synced_at) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -294,7 +294,7 @@ pub(crate) async fn insert_membership_audit(
     event_type: &str,
     role: Option<TenantRole>,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query("INSERT INTO tenant_membership_audit_events (tenant_id, actor_user_id, target_user_id, event_type, role, created_at) VALUES ($1, $2, $3, $4, $5, $6)").bind(tenant_id).bind(actor_user_id).bind(target_user_id).bind(event_type).bind(role.map(|r| r.as_str())).bind(now).execute(&mut **tx).await.map_err(map_sqlx_err)?;
     Ok(())
 }
@@ -302,7 +302,7 @@ pub(crate) async fn insert_membership_audit(
 pub(crate) async fn insert_session(
     tx: &mut Transaction<'_, Postgres>,
     session: &NewSession,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "INSERT INTO sessions (token_sha256, user_id, tenant_id, kind, expires_at, created_at) \
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -332,7 +332,7 @@ pub(crate) async fn revoke_and_prune_stale_group_memberships(
     user_id: Uuid,
     wanted: &[&str],
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "UPDATE sessions SET revoked_at = $4 \
              WHERE user_id = $1 AND revoked_at IS NULL AND tenant_id IN ( \
@@ -377,7 +377,7 @@ pub(crate) async fn sync_login_in_tx(
     identity: &ExternalIdentity,
     groups: &[GroupSync],
     now: DateTime<Utc>,
-) -> Result<SyncOutcome, StoreError> {
+) -> Result<SyncOutcome, SharedStoreError> {
     let user_id =
         ensure_identity(tx, provider, &identity.subject, Some(&identity.login), now).await?;
 
@@ -488,7 +488,7 @@ pub(crate) async fn revoke_tenant_access(
     tenant_id: Uuid,
     user_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<u64, StoreError> {
+) -> Result<u64, SharedStoreError> {
     sqlx::query(
         "DELETE FROM oauth_device_codes \
          WHERE user_id = $1 AND tenant_id = $2 AND consumed_at IS NULL",
@@ -519,7 +519,7 @@ pub(crate) async fn revoke_all_user_access(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query("DELETE FROM oauth_device_codes WHERE user_id = $1 AND consumed_at IS NULL")
         .bind(user_id)
         .execute(&mut **tx)
@@ -550,7 +550,7 @@ mod tests {
         let err = TenantMembershipInfo::try_from(row).unwrap_err();
         assert!(matches!(
             err,
-            StoreError::Decode {
+            SharedStoreError::Decode {
                 entity: "tenant_membership",
                 ..
             }

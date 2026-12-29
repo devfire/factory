@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{IntakeStoreError, SharedStoreError};
 use factory_core::ids::WorkItemId;
 use factory_core::intake::{ClaimedOutboxItem, StatusOutboxStore};
 use sqlx::{FromRow, Postgres, Transaction};
@@ -26,7 +26,7 @@ pub(crate) async fn sync_outbox_tx(
     work_item_id: WorkItemId,
     source_kind: &factory_core::intake::WorkSourceKind,
     external_issue_number: Option<u64>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     if *source_kind == factory_core::intake::WorkSourceKind::GithubIssue
         && external_issue_number.is_some()
     {
@@ -42,7 +42,7 @@ pub(crate) async fn upsert_outbox_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     work_item_id: WorkItemId,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "INSERT INTO intake_status_outbox ( \
             work_item_id, tenant_id, generation, claim_token, status, \
@@ -74,7 +74,7 @@ struct OutboxClaimRow {
 
 #[async_trait]
 impl StatusOutboxStore for PgStore {
-    async fn next_outbox_due(&self) -> Result<Option<Duration>, StoreError> {
+    async fn next_outbox_due(&self) -> Result<Option<Duration>, IntakeStoreError> {
         let millis: Option<i64> = sqlx::query_scalar(
             "SELECT (EXTRACT(EPOCH FROM \
                  MIN(GREATEST(next_attempt_at, lease_expires_at)) - NOW()) * 1000)::BIGINT \
@@ -90,7 +90,7 @@ impl StatusOutboxStore for PgStore {
         &self,
         lease_ttl: Duration,
         limit: u32,
-    ) -> Result<Vec<ClaimedOutboxItem>, StoreError> {
+    ) -> Result<Vec<ClaimedOutboxItem>, IntakeStoreError> {
         let ttl_micros = lease_ttl_micros(lease_ttl)?;
         let limit = i64::from(limit.clamp(1, 200));
         let rows = sqlx::query_as::<_, OutboxClaimRow>(
@@ -123,7 +123,7 @@ impl StatusOutboxStore for PgStore {
                     tenant_id: r.tenant_id,
                     generation: r.generation,
                     claim_token: r.claim_token,
-                    attempts: u32::try_from(r.attempts).map_err(|_| StoreError::Decode {
+                    attempts: u32::try_from(r.attempts).map_err(|_| SharedStoreError::Decode {
                         entity: "intake_status_outbox",
                         message: format!("negative attempts: {}", r.attempts),
                         source: None,
@@ -140,7 +140,7 @@ impl StatusOutboxStore for PgStore {
         claimed_generation: i64,
         status_comment_id: Option<i64>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Lock `work_items` before `intake_status_outbox`: every other
         // writer (run transitions via the sync trigger, dispatch, cancel,
@@ -194,7 +194,9 @@ impl StatusOutboxStore for PgStore {
             .await
             .map_err(map_sqlx_err)?;
         }
-        tx.commit().await.map_err(map_sqlx_err)
+        tx.commit()
+            .await
+            .map_err(|e| IntakeStoreError::from(map_sqlx_err(e)))
     }
 
     async fn reschedule_retry(
@@ -205,7 +207,7 @@ impl StatusOutboxStore for PgStore {
         next_attempt_at: DateTime<Utc>,
         error: &str,
         _now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         sqlx::query(
             "UPDATE intake_status_outbox \
              SET status = 'pending', \
@@ -234,7 +236,7 @@ impl StatusOutboxStore for PgStore {
         claimed_generation: i64,
         error: &str,
         _now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         sqlx::query(
             "UPDATE intake_status_outbox \
              SET status = CASE WHEN generation = $3 THEN 'dead_letter' ELSE 'pending' END, \

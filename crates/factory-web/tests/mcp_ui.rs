@@ -13,7 +13,9 @@ use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
 use factory_api::mcp_oauth_client::ExchangedTokens;
 use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck};
-use factory_core::error::StoreError;
+use factory_core::error::{
+    LlmProviderStoreError, McpStoreError, RunStoreError, SharedStoreError, StoreError,
+};
 use factory_core::identity::{
     AuthContext, AuthenticatedIdentity, ExternalIdentity, IdentityError, IdentityProvider,
     IdentityStore, NewSession, ProviderKind, SessionKind, TenantRole,
@@ -101,9 +103,9 @@ struct FakeMcp {
     failing_list: Mutex<Option<&'static str>>,
 }
 impl FakeMcp {
-    fn check_list(&self, list: &str) -> Result<(), StoreError> {
+    fn check_list(&self, list: &str) -> Result<(), SharedStoreError> {
         if *self.failing_list.lock().unwrap() == Some(list) {
-            return Err(StoreError::Backend {
+            return Err(SharedStoreError::Backend {
                 message: "database unavailable".to_owned(),
                 source: None,
             });
@@ -150,7 +152,7 @@ impl McpAdminStore for FakeMcp {
         auth: &AuthContext,
         new: &NewMcpServer,
         _n: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         let mut r = record(auth, new.name.as_str(), false);
         r.id = new.id;
         r.transport = new.transport;
@@ -164,7 +166,7 @@ impl McpAdminStore for FakeMcp {
         &self,
         auth: &AuthContext,
         id: McpServerId,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
+    ) -> Result<Option<McpServerRecord>, McpStoreError> {
         Ok(self
             .servers
             .lock()
@@ -176,7 +178,7 @@ impl McpAdminStore for FakeMcp {
     async fn list_mcp_servers(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<McpServerRecord>, StoreError> {
+    ) -> Result<Vec<McpServerRecord>, McpStoreError> {
         self.check_list("servers")?;
         let mut v: Vec<_> = self
             .servers
@@ -195,12 +197,12 @@ impl McpAdminStore for FakeMcp {
         id: McpServerId,
         patch: &McpServerPatch,
         _n: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         let mut g = self.servers.lock().unwrap();
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
-            .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
+            .ok_or(McpStoreError::McpServerNotFound(id.as_uuid()))?;
         if let Some(v) = patch.enabled {
             r.enabled = v;
         }
@@ -211,7 +213,7 @@ impl McpAdminStore for FakeMcp {
         _a: &AuthContext,
         id: McpServerId,
         _n: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         Ok(self.servers.lock().unwrap().remove(&id.as_uuid()).is_some())
     }
     async fn clear_mcp_oauth_tokens(
@@ -219,7 +221,7 @@ impl McpAdminStore for FakeMcp {
         _a: &AuthContext,
         id: McpServerId,
         _n: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), McpStoreError> {
         if let Some(r) = self.servers.lock().unwrap().get_mut(&id.as_uuid()) {
             r.secret_encrypted = None;
             r.auth_status = McpAuthStatus::PendingAuth;
@@ -230,7 +232,7 @@ impl McpAdminStore for FakeMcp {
         &self,
         _a: &AuthContext,
         wf: Uuid,
-    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+    ) -> Result<Vec<WorkflowMcpBinding>, McpStoreError> {
         self.check_list("bindings")?;
         Ok(self
             .bindings
@@ -248,12 +250,12 @@ impl McpAdminStore for FakeMcp {
         sid: McpServerId,
         tools: Option<Vec<String>>,
         _n: DateTime<Utc>,
-    ) -> Result<WorkflowMcpBinding, StoreError> {
+    ) -> Result<WorkflowMcpBinding, McpStoreError> {
         factory_core::mcp::validate_binding_ceiling(tools.as_deref())?;
         let name = self
             .get_mcp_server(auth, sid)
             .await?
-            .ok_or(StoreError::McpServerNotFound(sid.as_uuid()))?
+            .ok_or(McpStoreError::McpServerNotFound(sid.as_uuid()))?
             .name
             .as_str()
             .to_owned();
@@ -272,7 +274,7 @@ impl McpAdminStore for FakeMcp {
         wf: Uuid,
         sid: McpServerId,
         _n: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let mut g = self.bindings.lock().unwrap();
         let before = g.len();
         g.retain(|b| !(b.workflow_id == wf && b.mcp_server_id == sid));
@@ -284,7 +286,7 @@ impl McpAdminStore for FakeMcp {
         wf: Uuid,
         bindings: &[WorkflowMcpBinding],
         _n: DateTime<Utc>,
-    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+    ) -> Result<Vec<WorkflowMcpBinding>, McpStoreError> {
         let mut g = self.bindings.lock().unwrap();
         g.retain(|b| b.workflow_id != wf);
         g.extend(bindings.iter().cloned());
@@ -293,7 +295,10 @@ impl McpAdminStore for FakeMcp {
 }
 #[async_trait]
 impl McpOAuthFlowStore for FakeMcp {
-    async fn create_mcp_oauth_request(&self, req: &NewMcpOAuthRequest) -> Result<(), StoreError> {
+    async fn create_mcp_oauth_request(
+        &self,
+        req: &NewMcpOAuthRequest,
+    ) -> Result<(), McpStoreError> {
         self.requests
             .lock()
             .unwrap()
@@ -305,7 +310,7 @@ impl McpOAuthFlowStore for FakeMcp {
         auth: &AuthContext,
         hash: &str,
         now_: DateTime<Utc>,
-    ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
+    ) -> Result<Option<ConsumedMcpOAuthRequest>, McpStoreError> {
         let req = {
             let mut requests = self.requests.lock().unwrap();
             let own = requests
@@ -332,7 +337,7 @@ impl McpOAuthFlowStore for FakeMcp {
         &self,
         _n: DateTime<Utc>,
         _l: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, McpStoreError> {
         Ok(0)
     }
     async fn store_mcp_oauth_tokens(
@@ -341,14 +346,14 @@ impl McpOAuthFlowStore for FakeMcp {
         id: McpServerId,
         tokens: &StoreMcpOAuthTokens,
         _n: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         let mut g = self.servers.lock().unwrap();
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
-            .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
+            .ok_or(McpStoreError::McpServerNotFound(id.as_uuid()))?;
         if r.oauth_config_generation != tokens.expected_config_generation {
-            return Err(StoreError::McpServerConfigChanged(id.as_uuid()));
+            return Err(McpStoreError::McpServerConfigChanged(id.as_uuid()));
         }
         *self.stored.lock().unwrap() = Some(tokens.clone());
         r.secret_encrypted = Some(tokens.secret_encrypted.clone());
@@ -414,7 +419,10 @@ impl McpOAuthEngine for FakeEngine {
 struct FakeLlmStore;
 #[async_trait]
 impl LlmProviderStore for FakeLlmStore {
-    async fn create_llm_auth_request(&self, _: &NewLlmAuthRequest) -> Result<(), StoreError> {
+    async fn create_llm_auth_request(
+        &self,
+        _: &NewLlmAuthRequest,
+    ) -> Result<(), LlmProviderStoreError> {
         unimplemented!()
     }
     async fn consume_llm_auth_request(
@@ -422,14 +430,14 @@ impl LlmProviderStore for FakeLlmStore {
         _: &AuthContext,
         _: &Sha256Hex,
         _: DateTime<Utc>,
-    ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError> {
+    ) -> Result<Option<ConsumedLlmAuthRequest>, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn purge_expired_llm_auth_requests(
         &self,
         _: DateTime<Utc>,
         _: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn insert_connection(
@@ -437,7 +445,7 @@ impl LlmProviderStore for FakeLlmStore {
         _: &AuthContext,
         _: &NewLlmProviderConnection,
         _: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError> {
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn update_connection_secret(
@@ -446,20 +454,20 @@ impl LlmProviderStore for FakeLlmStore {
         _: Uuid,
         _: &ReloginSecret,
         _: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError> {
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn get_connection(
         &self,
         _: &AuthContext,
         _: Uuid,
-    ) -> Result<Option<LlmProviderConnection>, StoreError> {
+    ) -> Result<Option<LlmProviderConnection>, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn list_connections(
         &self,
         _: &AuthContext,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+    ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError> {
         Ok(Vec::new())
     }
     async fn patch_connection(
@@ -468,7 +476,7 @@ impl LlmProviderStore for FakeLlmStore {
         _: Uuid,
         _: &LlmProviderPatch,
         _: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError> {
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn delete_connection(
@@ -476,14 +484,14 @@ impl LlmProviderStore for FakeLlmStore {
         _: &AuthContext,
         _: Uuid,
         _: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn list_workflow_bindings(
         &self,
         _: &AuthContext,
         _: Uuid,
-    ) -> Result<Vec<LlmProviderBinding>, StoreError> {
+    ) -> Result<Vec<LlmProviderBinding>, LlmProviderStoreError> {
         Ok(Vec::new())
     }
     async fn bind_workflow_llm_provider(
@@ -492,7 +500,7 @@ impl LlmProviderStore for FakeLlmStore {
         _: Uuid,
         _: Uuid,
         _: DateTime<Utc>,
-    ) -> Result<LlmProviderBinding, StoreError> {
+    ) -> Result<LlmProviderBinding, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn unbind_workflow_llm_provider(
@@ -501,7 +509,7 @@ impl LlmProviderStore for FakeLlmStore {
         _: Uuid,
         _: Uuid,
         _: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn replace_workflow_bindings(
@@ -510,7 +518,7 @@ impl LlmProviderStore for FakeLlmStore {
         _: Uuid,
         _: &[Uuid],
         _: DateTime<Utc>,
-    ) -> Result<Vec<LlmProviderBinding>, StoreError> {
+    ) -> Result<Vec<LlmProviderBinding>, LlmProviderStoreError> {
         unimplemented!()
     }
     async fn load_execution_connections(
@@ -518,7 +526,7 @@ impl LlmProviderStore for FakeLlmStore {
         _: Uuid,
         _: Option<Uuid>,
         _: Uuid,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+    ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError> {
         unimplemented!()
     }
 }
@@ -534,7 +542,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &IdempotencyKey,
         _: &CreateWorkflowRequest,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowDetail>, RunStoreError> {
         unimplemented!()
     }
     async fn create_workflow_revision_idempotent(
@@ -544,7 +552,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &IdempotencyKey,
         _: &CreateWorkflowRevisionRequest,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRevision>, RunStoreError> {
         unimplemented!()
     }
     async fn update_workflow_metadata(
@@ -553,7 +561,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: WorkflowId,
         _: &UpdateWorkflowMetadataRequest,
         _: DateTime<Utc>,
-    ) -> Result<Workflow, StoreError> {
+    ) -> Result<Workflow, RunStoreError> {
         unimplemented!()
     }
     async fn archive_workflow(
@@ -561,14 +569,14 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &AuthContext,
         _: WorkflowId,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         unimplemented!()
     }
     async fn get_workflow(
         &self,
         _: &AuthContext,
         _: WorkflowId,
-    ) -> Result<WorkflowDetail, StoreError> {
+    ) -> Result<WorkflowDetail, RunStoreError> {
         Ok(self.detail.clone())
     }
     async fn list_workflows(
@@ -577,7 +585,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: Option<&str>,
         _: u32,
         _: Option<factory_core::ports::WorkflowListCursor>,
-    ) -> Result<Vec<Workflow>, StoreError> {
+    ) -> Result<Vec<Workflow>, RunStoreError> {
         Ok(vec![self.detail.workflow.clone()])
     }
     async fn list_workflow_revisions(
@@ -586,7 +594,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: WorkflowId,
         _: u32,
         _: Option<u32>,
-    ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
+    ) -> Result<Vec<WorkflowRevisionSummary>, RunStoreError> {
         Ok(Vec::new())
     }
     async fn get_workflow_revision(
@@ -594,7 +602,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-    ) -> Result<WorkflowRevision, StoreError> {
+    ) -> Result<WorkflowRevision, RunStoreError> {
         Ok(self.detail.revision.clone())
     }
     async fn list_runs_for_workflow(
@@ -602,7 +610,7 @@ impl WorkflowStore for FakeWorkflowStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         Ok(Vec::new())
     }
 }
@@ -1038,7 +1046,13 @@ async fn ui_pages_status_ceiling_and_xss_escaping() {
         "Connected (relogin required upon expiry)"
     );
     let ws = web_state(&s);
-    let wf_id = ws.api.workflows().list(&s.ctx, None, 10, None).await.unwrap()[0].id;
+    let wf_id = ws
+        .api
+        .workflows()
+        .list(&s.ctx, None, 10, None)
+        .await
+        .unwrap()[0]
+        .id;
     let router = axum::Router::new()
         .ui_route("/ui/mcp-servers", get(ui::list_mcp_servers))
         .ui_route("/ui/workflows/{id}", get(ui::workflow_detail))

@@ -242,7 +242,10 @@ impl WorkflowService {
         if let Some(name) = name {
             reject_nul(name, "name")?;
         }
-        Ok(self.workflows.list_workflows(auth, name, limit, after).await?)
+        Ok(self
+            .workflows
+            .list_workflows(auth, name, limit, after)
+            .await?)
     }
 
     pub async fn get(

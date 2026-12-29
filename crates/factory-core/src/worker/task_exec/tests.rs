@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::SkillStoreError;
 use crate::ids::SkillId;
 use crate::ids::{AttemptId, TaskId};
 use crate::model::TaskAttempt;
@@ -30,7 +31,7 @@ impl StubRunWorkerStore for RecordingStore {
         _: AttemptId,
         _: &crate::ports::LeaseFence,
         skills: &[ResolvedSkillRef],
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         self.recorded.lock().unwrap().push(skills.to_vec());
         Ok(())
     }
@@ -48,7 +49,7 @@ impl SkillStore for FakeSkillStore {
         _: &crate::identity::AuthContext,
         _: &crate::skill::CreateSkillRequest,
         _: DateTime<Utc>,
-    ) -> Result<Skill, StoreError> {
+    ) -> Result<Skill, SkillStoreError> {
         unimplemented!()
     }
     async fn patch_skill(
@@ -57,7 +58,7 @@ impl SkillStore for FakeSkillStore {
         _: SkillId,
         _: &crate::skill::PatchSkillRequest,
         _: DateTime<Utc>,
-    ) -> Result<Skill, StoreError> {
+    ) -> Result<Skill, SkillStoreError> {
         unimplemented!()
     }
     async fn delete_skill(
@@ -65,14 +66,14 @@ impl SkillStore for FakeSkillStore {
         _: &crate::identity::AuthContext,
         _: SkillId,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), SkillStoreError> {
         unimplemented!()
     }
     async fn get_skill(
         &self,
         _: &crate::identity::AuthContext,
         _: SkillId,
-    ) -> Result<Skill, StoreError> {
+    ) -> Result<Skill, SkillStoreError> {
         unimplemented!()
     }
     async fn list_skills(
@@ -80,15 +81,20 @@ impl SkillStore for FakeSkillStore {
         _: &crate::identity::AuthContext,
         _: u32,
         _: Option<crate::ports::SkillListCursor>,
-    ) -> Result<Vec<Skill>, StoreError> {
+    ) -> Result<Vec<Skill>, SkillStoreError> {
         unimplemented!()
     }
     async fn load_run_skills(
         &self,
         _: uuid::Uuid,
         _: crate::ids::RunId,
-    ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
-        self.snapshot.clone().ok_or_else(db_blip)
+    ) -> Result<Vec<SkillSnapshotEntry>, SkillStoreError> {
+        self.snapshot
+            .clone()
+            .ok_or_else(|| SkillStoreError::Backend {
+                message: "db blip".to_owned(),
+                source: None,
+            })
     }
 }
 
@@ -227,8 +233,8 @@ async fn missing_snapshot_skill_fails_closed_without_recording() {
     assert!(store.recorded.lock().unwrap().is_empty());
 }
 
-fn db_blip() -> StoreError {
-    StoreError::Backend {
+fn db_blip() -> RunStoreError {
+    RunStoreError::Backend {
         message: "db blip".to_owned(),
         source: None,
     }
@@ -250,7 +256,7 @@ impl StubRunWorkerStore for BlipStore {
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
+    ) -> Result<TaskAttempt, RunStoreError> {
         if self.attempt_start_fails {
             return Err(db_blip());
         }
@@ -274,7 +280,7 @@ impl StubRunWorkerStore for BlipStore {
         _: CostUsd,
         _: &[(uuid::Uuid, CostUsd)],
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -282,7 +288,7 @@ impl StubRunWorkerStore for BlipStore {
         &self,
         _: FinishAttemptRequest,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -290,7 +296,7 @@ impl StubRunWorkerStore for BlipStore {
         &self,
         retry: ScheduleRetryTransition,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         self.retries.lock().unwrap().push(retry.error_code);
         Ok(())
     }
@@ -352,7 +358,7 @@ impl CommitBlipStore {
         }
     }
 
-    fn blip(count: &std::sync::atomic::AtomicUsize) -> Result<(), StoreError> {
+    fn blip(count: &std::sync::atomic::AtomicUsize) -> Result<(), RunStoreError> {
         if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             Err(db_blip())
         } else {
@@ -369,7 +375,7 @@ impl StubRunWorkerStore for CommitBlipStore {
         &self,
         _: &crate::ports::LeaseFence,
         _: Duration,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -379,7 +385,7 @@ impl StubRunWorkerStore for CommitBlipStore {
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
+    ) -> Result<TaskAttempt, RunStoreError> {
         Ok(TaskAttempt {
             id: AttemptId::new(),
             task_id: fence.task_id,
@@ -400,7 +406,7 @@ impl StubRunWorkerStore for CommitBlipStore {
         _: CostUsd,
         _: &[(uuid::Uuid, CostUsd)],
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Self::blip(&self.spend_calls)
     }
 
@@ -408,7 +414,7 @@ impl StubRunWorkerStore for CommitBlipStore {
         &self,
         _: FinishAttemptRequest,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Self::blip(&self.finish_calls)
     }
 
@@ -416,7 +422,7 @@ impl StubRunWorkerStore for CommitBlipStore {
         &self,
         _: CompleteTaskTransition,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let res = Self::blip(&self.complete_calls);
         if res.is_ok() {
             self.completed

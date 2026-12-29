@@ -1,4 +1,4 @@
-use crate::error::{HarnessError, StoreError};
+use crate::error::{HarnessError, RunStoreError, SkillStoreError};
 use crate::identity::AuthContext;
 use crate::ids::SkillId;
 use crate::ids::{
@@ -77,11 +77,11 @@ pub trait ArtifactStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         artifact_id: ArtifactId,
-    ) -> Result<Artifact, StoreError>;
+    ) -> Result<Artifact, RunStoreError>;
     /// Fetches only the byte range `[offset, offset + limit)` of an
     /// artifact (`limit: None` reads to the end), clamped to the payload.
     ///
-    /// Returns [`StoreError::ArtifactNotFound`] for an artifact outside
+    /// Returns [`RunStoreError::ArtifactNotFound`] for an artifact outside
     /// `auth.tenant_id`. The default slices [`Self::get_artifact`];
     /// stores that can range-read the payload override it so a page
     /// request never transfers the whole artifact.
@@ -91,7 +91,7 @@ pub trait ArtifactStore: Send + Sync + 'static {
         artifact_id: ArtifactId,
         offset: u64,
         limit: Option<u64>,
-    ) -> Result<ArtifactSlice, StoreError> {
+    ) -> Result<ArtifactSlice, RunStoreError> {
         let artifact = self.get_artifact(auth, artifact_id).await?;
         let total_bytes = u64::try_from(artifact.body.len()).unwrap_or(u64::MAX);
         let start = usize::try_from(offset)
@@ -117,7 +117,7 @@ pub trait ArtifactStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<ArtifactSummary>, StoreError>;
+    ) -> Result<Vec<ArtifactSummary>, RunStoreError>;
 }
 
 // Session/identity persistence lives in `crate::identity::IdentityStore`.
@@ -148,7 +148,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRequest,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError>;
+    ) -> Result<IdempotentOutcome<WorkflowDetail>, RunStoreError>;
 
     /// Publishes a new immutable revision of an existing active workflow,
     /// deduplicated by `(create_workflow_revision:{tenant_id}:{user_id}:{workflow_id}, idempotency_key)`.
@@ -159,7 +159,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRevisionRequest,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError>;
+    ) -> Result<IdempotentOutcome<WorkflowRevision>, RunStoreError>;
 
     /// Updates mutable metadata (`description` only; `name` is immutable).
     async fn update_workflow_metadata(
@@ -168,7 +168,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         workflow_id: WorkflowId,
         req: &UpdateWorkflowMetadataRequest,
         now: DateTime<Utc>,
-    ) -> Result<Workflow, StoreError>;
+    ) -> Result<Workflow, RunStoreError>;
 
     /// Soft-deletes (archives) a workflow by setting `archived_at`.
     /// Idempotent if already archived; preserves revisions and run lineage.
@@ -177,7 +177,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RunStoreError>;
 
     /// Fetches a workflow and its latest revision (including archived workflows
     /// so historical run links remain inspectable).
@@ -185,7 +185,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         workflow_id: WorkflowId,
-    ) -> Result<WorkflowDetail, StoreError>;
+    ) -> Result<WorkflowDetail, RunStoreError>;
 
     /// Lists active (non-archived) workflows, optionally filtered by exact `name`.
     ///
@@ -198,7 +198,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         name: Option<&str>,
         limit: u32,
         after: Option<WorkflowListCursor>,
-    ) -> Result<Vec<Workflow>, StoreError>;
+    ) -> Result<Vec<Workflow>, RunStoreError>;
 
     /// Lists revision summaries for a workflow in descending revision order.
     ///
@@ -210,7 +210,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         workflow_id: WorkflowId,
         limit: u32,
         after: Option<u32>,
-    ) -> Result<Vec<WorkflowRevisionSummary>, StoreError>;
+    ) -> Result<Vec<WorkflowRevisionSummary>, RunStoreError>;
 
     /// Fetches a specific immutable revision of a workflow.
     async fn get_workflow_revision(
@@ -218,7 +218,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         revision: u32,
-    ) -> Result<WorkflowRevision, StoreError>;
+    ) -> Result<WorkflowRevision, RunStoreError>;
 
     /// Lists runs associated with `workflow_id` in descending creation order.
     async fn list_runs_for_workflow(
@@ -226,7 +226,7 @@ pub trait WorkflowStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError>;
+    ) -> Result<Vec<RunSummary>, RunStoreError>;
 }
 
 /// Keyset cursor for workflow lists ordered by `updated_at DESC, id ASC`:
@@ -258,7 +258,7 @@ pub trait SkillStore: Send + Sync + 'static {
         auth: &AuthContext,
         req: &CreateSkillRequest,
         now: DateTime<Utc>,
-    ) -> Result<Skill, StoreError>;
+    ) -> Result<Skill, SkillStoreError>;
 
     /// Patches a skill's description and/or Markdown content.
     async fn patch_skill(
@@ -267,7 +267,7 @@ pub trait SkillStore: Send + Sync + 'static {
         skill_id: SkillId,
         req: &PatchSkillRequest,
         now: DateTime<Utc>,
-    ) -> Result<Skill, StoreError>;
+    ) -> Result<Skill, SkillStoreError>;
 
     /// Deletes a skill. Its content blob remains until the bounded
     /// orphan-prune sweep reclaims it.
@@ -276,10 +276,14 @@ pub trait SkillStore: Send + Sync + 'static {
         auth: &AuthContext,
         skill_id: SkillId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), SkillStoreError>;
 
     /// Fetches one skill by id within the caller's tenant.
-    async fn get_skill(&self, auth: &AuthContext, skill_id: SkillId) -> Result<Skill, StoreError>;
+    async fn get_skill(
+        &self,
+        auth: &AuthContext,
+        skill_id: SkillId,
+    ) -> Result<Skill, SkillStoreError>;
 
     /// Lists skills in the caller's tenant, name-ordered and page-bounded.
     ///
@@ -290,7 +294,7 @@ pub trait SkillStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
         after: Option<SkillListCursor>,
-    ) -> Result<Vec<Skill>, StoreError>;
+    ) -> Result<Vec<Skill>, SkillStoreError>;
 
     /// Loads the immutable skill snapshot captured for `run_id` at run
     /// creation, name-ordered. Empty when the run captured no skills.
@@ -298,5 +302,5 @@ pub trait SkillStore: Send + Sync + 'static {
         &self,
         tenant_id: uuid::Uuid,
         run_id: crate::ids::RunId,
-    ) -> Result<Vec<crate::skill::SkillSnapshotEntry>, StoreError>;
+    ) -> Result<Vec<crate::skill::SkillSnapshotEntry>, SkillStoreError>;
 }

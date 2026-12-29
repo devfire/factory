@@ -10,11 +10,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::{IdentityStoreError, SharedStoreError};
 use crate::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
-    IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
-    ResolvedSession, SessionKind, SyncOutcome, TenantMembershipInfo, TenantRole,
+    IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode,
+    NewSession, ResolvedSession, SessionKind, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use crate::ids::Sha256Hex;
 
@@ -199,8 +199,8 @@ impl InMemoryIdentityStore {
     }
 }
 
-fn backend(message: impl Into<String>) -> StoreError {
-    StoreError::Backend {
+fn backend(message: impl Into<String>) -> SharedStoreError {
+    SharedStoreError::Backend {
         message: message.into(),
         source: None,
     }
@@ -254,7 +254,7 @@ impl IdentityStore for InMemoryIdentityStore {
         identity: &ExternalIdentity,
         groups: &[GroupSync],
         _now: DateTime<Utc>,
-    ) -> Result<SyncOutcome, StoreError> {
+    ) -> Result<SyncOutcome, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let key = (provider.to_owned(), identity.subject.clone());
         let user_id = *inner.identities.entry(key).or_insert_with(Uuid::new_v4);
@@ -364,11 +364,11 @@ impl IdentityStore for InMemoryIdentityStore {
         &self,
         token_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ResolvedSession>, StoreError> {
+    ) -> Result<Option<ResolvedSession>, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         if inner.resolve_session_failures > 0 {
             inner.resolve_session_failures -= 1;
-            return Err(backend("injected resolve_session failure"));
+            return Err(backend("injected resolve_session failure").into());
         }
         let rec = match inner.sessions.get(token_sha256.as_str()) {
             Some(r)
@@ -399,7 +399,7 @@ impl IdentityStore for InMemoryIdentityStore {
         }))
     }
 
-    async fn create_session(&self, session: &NewSession) -> Result<(), StoreError> {
+    async fn create_session(&self, session: &NewSession) -> Result<(), IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         inner.sessions.insert(
             session.token_sha256.as_str().to_owned(),
@@ -419,11 +419,11 @@ impl IdentityStore for InMemoryIdentityStore {
         &self,
         token_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         if inner.revoke_session_failures > 0 {
             inner.revoke_session_failures -= 1;
-            return Err(backend("injected revoke_session failure"));
+            return Err(backend("injected revoke_session failure").into());
         }
         if let Some(rec) = inner.sessions.get_mut(token_sha256.as_str()) {
             rec.revoked_at = Some(now);
@@ -436,13 +436,13 @@ impl IdentityStore for InMemoryIdentityStore {
         old_token_sha256: &Sha256Hex,
         new_session: &NewSession,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let old = inner
             .sessions
             .get(old_token_sha256.as_str())
             .filter(|r| r.expires_at > now && r.revoked_at.is_none())
-            .ok_or_else(|| StoreError::Forbidden {
+            .ok_or_else(|| IdentityStoreError::Forbidden {
                 reason: "session not found".to_owned(),
             })?;
         if old.user_id != new_session.user_id
@@ -450,7 +450,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 .memberships
                 .contains_key(&(new_session.tenant_id, new_session.user_id))
         {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "not a tenant member".to_owned(),
             });
         }
@@ -472,7 +472,10 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(())
     }
 
-    async fn create_auth_request(&self, request: &NewAuthRequest) -> Result<(), StoreError> {
+    async fn create_auth_request(
+        &self,
+        request: &NewAuthRequest,
+    ) -> Result<(), IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         inner.auth_requests.insert(
             request.state_sha256.as_str().to_owned(),
@@ -485,7 +488,7 @@ impl IdentityStore for InMemoryIdentityStore {
         &self,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ConsumedAuthRequest>, StoreError> {
+    ) -> Result<Option<ConsumedAuthRequest>, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         match inner.auth_requests.remove(state_sha256.as_str()) {
             Some((req, _)) if req.expires_at > now => Ok(Some(ConsumedAuthRequest {
@@ -496,14 +499,14 @@ impl IdentityStore for InMemoryIdentityStore {
         }
     }
 
-    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), StoreError> {
+    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         if inner
             .device_codes
             .values()
             .any(|d| d.user_code == code.user_code)
         {
-            return Err(backend("device user_code conflict"));
+            return Err(backend("device user_code conflict").into());
         }
         inner.device_codes.insert(
             code.device_code_sha256.as_str().to_owned(),
@@ -524,7 +527,7 @@ impl IdentityStore for InMemoryIdentityStore {
     async fn get_device_code_by_user_code(
         &self,
         user_code: &str,
-    ) -> Result<Option<DeviceCodeInfo>, StoreError> {
+    ) -> Result<Option<DeviceCodeInfo>, IdentityStoreError> {
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         Ok(inner
             .device_codes
@@ -546,7 +549,7 @@ impl IdentityStore for InMemoryIdentityStore {
         user_id: Uuid,
         tenant_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         match inner
             .device_codes
@@ -572,7 +575,7 @@ impl IdentityStore for InMemoryIdentityStore {
         device_code_sha256: &Sha256Hex,
         new_session: &NewSession,
         now: DateTime<Utc>,
-    ) -> Result<DevicePoll, StoreError> {
+    ) -> Result<DevicePoll, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let key = device_code_sha256.as_str().to_owned();
         // Validate an authorized approval (complete ids + current
@@ -583,12 +586,12 @@ impl IdentityStore for InMemoryIdentityStore {
             && peek.expires_at > now
         {
             let (Some(uid), Some(tid)) = (peek.user_id, peek.tenant_id) else {
-                return Err(StoreError::Forbidden {
+                return Err(IdentityStoreError::Forbidden {
                     reason: "device code authorization is incomplete".to_owned(),
                 });
             };
             if !inner.memberships.contains_key(&(tid, uid)) || inner.is_disabled(uid) {
-                return Err(StoreError::Forbidden {
+                return Err(IdentityStoreError::Forbidden {
                     reason: "device code approver is not a tenant member".to_owned(),
                 });
             }
@@ -606,7 +609,7 @@ impl IdentityStore for InMemoryIdentityStore {
             // Validated above: authorized implies Some ids + membership.
             let (uid, tid) = (rec.user_id, rec.tenant_id);
             let (Some(uid), Some(tid)) = (uid, tid) else {
-                return Err(StoreError::Forbidden {
+                return Err(IdentityStoreError::Forbidden {
                     reason: "device code authorization is incomplete".to_owned(),
                 });
             };
@@ -639,7 +642,7 @@ impl IdentityStore for InMemoryIdentityStore {
     async fn list_user_tenants(
         &self,
         user_id: Uuid,
-    ) -> Result<Vec<TenantMembershipInfo>, StoreError> {
+    ) -> Result<Vec<TenantMembershipInfo>, IdentityStoreError> {
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         Ok(Self::memberships_of(&inner, user_id))
     }
@@ -651,14 +654,14 @@ impl IdentityStore for InMemoryIdentityStore {
         subject: &str,
         role: TenantRole,
         _now: DateTime<Utc>,
-    ) -> Result<Uuid, StoreError> {
+    ) -> Result<Uuid, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let tenant_id = inner
             .tenants
             .iter()
             .find(|(id, t)| t.slug == tenant_ref || id.to_string() == tenant_ref)
             .map(|(id, _)| *id)
-            .ok_or_else(|| StoreError::TenantNotFound(tenant_ref.to_owned()))?;
+            .ok_or_else(|| IdentityStoreError::TenantNotFound(tenant_ref.to_owned()))?;
         let key = (provider.to_owned(), subject.to_owned());
         let user_id = *inner.identities.entry(key).or_insert_with(Uuid::new_v4);
         inner.logins.entry(user_id).or_default();
@@ -683,9 +686,9 @@ impl IdentityStore for InMemoryIdentityStore {
         actor: &AuthContext,
         target_user_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, IdentityStoreError> {
         if actor.user_id == target_user_id {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "cannot revoke own sessions (use logout)".to_owned(),
             });
         }
@@ -695,7 +698,7 @@ impl IdentityStore for InMemoryIdentityStore {
             .get(&(actor.tenant_id, actor.user_id))
             .is_some_and(TenantRole::is_admin)
         {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "revoking sessions requires tenant admin role".to_owned(),
             });
         }
@@ -719,16 +722,14 @@ impl IdentityStore for InMemoryIdentityStore {
         actor: &AuthContext,
         limit: u32,
         after: Option<MembershipAuditCursor>,
-    ) -> Result<Vec<MembershipAuditEvent>, StoreError> {
+    ) -> Result<Vec<MembershipAuditEvent>, IdentityStoreError> {
         actor.require_admin("listing membership audit")?;
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let mut out: Vec<MembershipAuditEvent> = inner
             .audit
             .iter()
             .filter(|e| e.tenant_id == actor.tenant_id)
-            .filter(|e| {
-                after.is_none_or(|c| (e.created_at, e.id) < (c.created_at, c.id))
-            })
+            .filter(|e| after.is_none_or(|c| (e.created_at, e.id) < (c.created_at, c.id)))
             .cloned()
             .collect();
         out.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
@@ -741,7 +742,7 @@ impl IdentityStore for InMemoryIdentityStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<SyncOutcome, StoreError> {
+    ) -> Result<SyncOutcome, IdentityStoreError> {
         let outcome = self
             .sync_login(
                 "local",
@@ -773,7 +774,10 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(outcome)
     }
 
-    async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError> {
+    async fn local_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, IdentityStoreError> {
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         Ok(inner
             .local_credentials
@@ -787,7 +791,7 @@ impl IdentityStore for InMemoryIdentityStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, IdentityStoreError> {
         let outcome = self
             .sync_login(
                 "local",
@@ -817,7 +821,7 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(true)
     }
 
-    async fn has_local_user(&self) -> Result<bool, StoreError> {
+    async fn has_local_user(&self) -> Result<bool, IdentityStoreError> {
         let inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         Ok(!inner.local_credentials.is_empty())
     }
@@ -826,7 +830,7 @@ impl IdentityStore for InMemoryIdentityStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
         let lim = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
         let before = inner.sessions.len();

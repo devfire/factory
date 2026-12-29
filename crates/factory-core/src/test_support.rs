@@ -1,4 +1,4 @@
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{
     ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RunId, Sha256Hex, StateName, TaskId,
@@ -132,27 +132,27 @@ define_stub_trait! {
     /// Delegating [`RunQueryStore`] test stub: implement only the methods a test exercises;
     /// every other method panics with `unimplemented!`.
     pub trait StubRunQueryStore for RunQueryStore {
-        async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
+        async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, RunStoreError>;
 
-        async fn list_runs(&self, auth: &AuthContext, limit: u32, after: Option<crate::ports::RunListCursor>) -> Result<Vec<WorkflowRun>, StoreError>;
+        async fn list_runs(&self, auth: &AuthContext, limit: u32, after: Option<crate::ports::RunListCursor>) -> Result<Vec<WorkflowRun>, RunStoreError>;
 
-        async fn list_workflow_runs(&self, auth: &AuthContext, workflow_id: crate::ids::WorkflowId, limit: u32, after: Option<crate::ports::RunListCursor>) -> Result<Vec<WorkflowRun>, StoreError>;
+        async fn list_workflow_runs(&self, auth: &AuthContext, workflow_id: crate::ids::WorkflowId, limit: u32, after: Option<crate::ports::RunListCursor>) -> Result<Vec<WorkflowRun>, RunStoreError>;
         async fn list_runs_by_workflow_sha(
             &self,
             auth: &AuthContext,
             workflow_sha256: &Sha256Hex,
             limit: u32,
-        ) -> Result<Vec<RunSummary>, StoreError>;
+        ) -> Result<Vec<RunSummary>, RunStoreError>;
 
-        async fn list_tasks(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<WorkflowTask>, StoreError>;
+        async fn list_tasks(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<WorkflowTask>, RunStoreError>;
 
-        async fn list_attempts(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<crate::model::TaskAttempt>, StoreError>;
+        async fn list_attempts(&self, auth: &AuthContext, run_id: RunId) -> Result<Vec<crate::model::TaskAttempt>, RunStoreError>;
 
         async fn get_latest_approval(
             &self,
             auth: &AuthContext,
             run_id: RunId,
-        ) -> Result<Option<ApprovalRequest>, StoreError>;
+        ) -> Result<Option<ApprovalRequest>, RunStoreError>;
 
         async fn list_events(
             &self,
@@ -160,14 +160,14 @@ define_stub_trait! {
             run_id: RunId,
             after_seq: i64,
             limit: u32,
-        ) -> Result<Vec<RunEvent>, StoreError>;
+        ) -> Result<Vec<RunEvent>, RunStoreError>;
 
         async fn list_recent_events(
             &self,
             auth: &AuthContext,
             run_id: RunId,
             limit: u32,
-        ) -> Result<Vec<RunEvent>, StoreError>;
+        ) -> Result<Vec<RunEvent>, RunStoreError>;
 
     }
 }
@@ -181,20 +181,20 @@ define_stub_trait! {
             worker_id: &WorkerId,
             lease_ttl: Duration,
             now: DateTime<Utc>,
-        ) -> Result<Option<ClaimedTask>, StoreError>;
+        ) -> Result<Option<ClaimedTask>, RunStoreError>;
 
         async fn renew_lease(
             &self,
             fence: &LeaseFence,
             lease_ttl: Duration,
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn record_attempt_skills(
             &self,
             attempt_id: AttemptId,
             fence: &LeaseFence,
             skills: &[crate::skill::ResolvedSkillRef],
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn record_attempt_started(
             &self,
@@ -202,7 +202,7 @@ define_stub_trait! {
             external_id: &ExternalExecutionId,
             kind: crate::model::AttemptKind,
             now: DateTime<Utc>,
-        ) -> Result<TaskAttempt, StoreError>;
+        ) -> Result<TaskAttempt, RunStoreError>;
 
         async fn record_attempt_spend(
             &self,
@@ -210,42 +210,42 @@ define_stub_trait! {
             cost_usd: CostUsd,
             llm_debits: &[(uuid::Uuid, CostUsd)],
             now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn record_attempt_finished(
             &self,
             finish: FinishAttemptRequest,
             now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn complete_task_fenced(
             &self,
             transition: CompleteTaskTransition,
             now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn fail_task_fenced(
             &self,
             failure: FailTaskTransition,
             now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn schedule_retry_fenced(
             &self,
             retry: ScheduleRetryTransition,
             now: DateTime<Utc>,
-        ) -> Result<(), StoreError>;
+        ) -> Result<(), RunStoreError>;
 
         async fn sweep_maintenance(
             &self,
             now: DateTime<Utc>,
             batch_limit: u32,
-        ) -> Result<SweepReport, StoreError>;
+        ) -> Result<SweepReport, RunStoreError>;
 
         async fn next_maintenance_due(
             &self,
             now: DateTime<Utc>,
-        ) -> Result<Option<Duration>, StoreError>;
+        ) -> Result<Option<Duration>, RunStoreError>;
     }
 }
 
@@ -257,14 +257,14 @@ define_stub_trait! {
             &self,
             auth: &AuthContext,
             artifact_id: ArtifactId,
-        ) -> Result<Artifact, StoreError>;
+        ) -> Result<Artifact, RunStoreError>;
 
 
         async fn list_artifact_summaries(
             &self,
             auth: &AuthContext,
             run_id: RunId,
-        ) -> Result<Vec<ArtifactSummary>, StoreError>;
+        ) -> Result<Vec<ArtifactSummary>, RunStoreError>;
     }
 }
 

@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::ports::{QueueStats, QueueStatsStore};
 
 use crate::PgStore;
@@ -10,7 +10,7 @@ use crate::db::{map_sqlx_err, run_status_values};
 
 #[async_trait]
 impl QueueStatsStore for PgStore {
-    async fn queue_stats(&self, now: DateTime<Utc>) -> Result<QueueStats, StoreError> {
+    async fn queue_stats(&self, now: DateTime<Utc>) -> Result<QueueStats, SharedStoreError> {
         // The ready predicate matches `claim_next_task`; `updated_at` is when a
         // ready task entered the queue. Lease expiry is on the database clock.
         // Both halves use partial indexes on `status`.
@@ -41,8 +41,8 @@ impl QueueStatsStore for PgStore {
     }
 }
 
-fn count(value: i64) -> Result<u64, StoreError> {
-    u64::try_from(value).map_err(|e| StoreError::Backend {
+fn count(value: i64) -> Result<u64, SharedStoreError> {
+    u64::try_from(value).map_err(|e| SharedStoreError::Backend {
         message: format!("negative row count {value}"),
         source: Some(Box::new(e)),
     })

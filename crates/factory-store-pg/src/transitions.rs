@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
 use factory_core::model::{
     ApprovalBinding, CostUsd, IdempotencyPolicy, RunEventKind, RunLimits, RunStatus, TaskStatus,
@@ -34,9 +34,9 @@ impl RunMetricsDelta {
         run_id: RunId,
         active_seconds_delta: u64,
         count_transition: bool,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<Self, RunStoreError> {
         let active_seconds_delta =
-            i64::try_from(active_seconds_delta).map_err(|_| StoreError::InvalidTransition {
+            i64::try_from(active_seconds_delta).map_err(|_| RunStoreError::InvalidTransition {
                 reason: format!("active_seconds_delta out of range: {active_seconds_delta}"),
             })?;
         Ok(Self {
@@ -60,7 +60,7 @@ impl PgStore {
         &self,
         transition: CompleteTaskTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         let task_row = fence_task_tx(
@@ -241,7 +241,7 @@ impl PgStore {
             }
             NextRunAction::FinishRun { status } => {
                 if !status.is_terminal() {
-                    return Err(StoreError::InvalidTransition {
+                    return Err(RunStoreError::InvalidTransition {
                         reason: format!("FinishRun requires a terminal status, got {status:?}"),
                     });
                 }
@@ -265,7 +265,7 @@ pub(crate) async fn apply_run_metrics_tx(
     tx: &mut Transaction<'_, Postgres>,
     metrics: &RunMetricsDelta,
     now: DateTime<Utc>,
-) -> Result<UpdatedRunBudgets, StoreError> {
+) -> Result<UpdatedRunBudgets, RunStoreError> {
     let row = sqlx::query_as::<_, RunBudgetsRow>(
         "UPDATE workflow_runs \
          SET transitions_count = transitions_count + (CASE WHEN $3 THEN 1 ELSE 0 END), \
@@ -286,7 +286,7 @@ pub(crate) async fn apply_run_metrics_tx(
 
     Ok(UpdatedRunBudgets {
         limits,
-        active_seconds: u64::try_from(row.active_seconds).map_err(|_| StoreError::Decode {
+        active_seconds: u64::try_from(row.active_seconds).map_err(|_| RunStoreError::Decode {
             entity: "workflow_run",
             message: format!("negative active_seconds: {}", row.active_seconds),
             source: None,
@@ -324,7 +324,7 @@ pub(crate) async fn fail_run_budget_exceeded_tx(
     task_id: TaskId,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let status = RunStatus::Failed {
         error_code: TaskErrorCode::BudgetExceeded.name().to_owned(),
         message: reason.to_owned(),
@@ -351,7 +351,7 @@ pub(crate) async fn insert_state_task_tx(
     next_rev: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
-) -> Result<TaskId, StoreError> {
+) -> Result<TaskId, RunStoreError> {
     let existing_visits: i32 = sqlx::query_scalar(
         "SELECT COUNT(*)::int AS cnt FROM workflow_tasks \
          WHERE run_id = $1 AND state_name = $2",
@@ -385,7 +385,7 @@ async fn schedule_next_task_tx(
     next_rev: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     insert_state_task_tx(
         tx,
         TaskId::new(),
@@ -412,7 +412,7 @@ pub(crate) async fn enter_approval_wait_tx(
     prompt: &str,
     timeout: Duration,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let approval_id = ApprovalId::new();
     let gate_task_id = TaskId::new();
     let expires_at = checked_deadline(now, timeout, "approval")?;
@@ -451,7 +451,7 @@ pub(crate) async fn enter_approval_wait_tx(
     .map_err(map_sqlx_err)?;
 
     if !set_run_status_tx(tx, run_id, &RunStatus::WaitingApproval { approval_id }, now).await? {
-        return Err(StoreError::InvalidTransition {
+        return Err(RunStoreError::InvalidTransition {
             reason: format!("run {run_id} already finished"),
         });
     }
@@ -479,7 +479,7 @@ async fn finish_run_tx(
     task_id: TaskId,
     status: &RunStatus,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     if !set_run_status_tx(tx, run_id, status, now).await? {
         return Ok(());
     }

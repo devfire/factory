@@ -222,7 +222,12 @@ pub(super) async fn resolve_task_credentials(
             claimed.run.id.as_uuid(),
         )
         .await
-        .map_err(|err| err.as_harness_error("llm credential load failed"))?;
+        .map_err(|err| {
+            HarnessError::launch_failed(
+                format!("llm credential load failed: {err}"),
+                err.is_transient(),
+            )
+        })?;
     let (usable, clamp) = plan(&rows, model, provider_ref, now).map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
     for conn in usable {

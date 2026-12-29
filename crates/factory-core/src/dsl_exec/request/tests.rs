@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::RunStoreError;
 use crate::ids::{ApprovalId, ArtifactId, RelativeArtifactPath, RunId, Sha256Hex, StateName};
 use crate::model::ApprovalRequest;
 use crate::test_support::{StubArtifactStore, StubRunQueryStore, test_claimed_task};
@@ -15,7 +16,7 @@ impl StubRunQueryStore for FakeStore {
         &self,
         _: &crate::identity::AuthContext,
         _run_id: RunId,
-    ) -> Result<Option<ApprovalRequest>, StoreError> {
+    ) -> Result<Option<ApprovalRequest>, RunStoreError> {
         Ok(self.latest_approval.clone())
     }
 }
@@ -30,7 +31,7 @@ impl StubArtifactStore for FakeArtifacts {
         &self,
         _: &crate::identity::AuthContext,
         _: ArtifactId,
-    ) -> Result<Artifact, StoreError> {
+    ) -> Result<Artifact, RunStoreError> {
         Ok(self.artifact.clone())
     }
 }

@@ -180,7 +180,10 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
 
     // Reserved trigger namespaces (#317 §5): a manual item must not squat on
     // the `gh:issue:`/`schedule:` dedup keys or it blocks the real trigger.
-    for key in ["gh:issue:42", "schedule:123e4567-e89b-12d3-a456-426614174000"] {
+    for key in [
+        "gh:issue:42",
+        "schedule:123e4567-e89b-12d3-a456-426614174000",
+    ] {
         let (st, refused) = send(
             r,
             Method::POST,

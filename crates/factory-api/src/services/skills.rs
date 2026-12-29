@@ -6,9 +6,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::SkillId;
 use factory_core::ports::{Clock, SkillListCursor, SkillStore};
 use factory_core::skill::{
-    CreateSkillRequest, MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_MARKDOWN_BYTES,
-    ParsedSkill, PatchSkillRequest, Skill, parse_skill_markdown,
-    render_skill_md,
+    CreateSkillRequest, MAX_SKILL_DESCRIPTION_BYTES, MAX_SKILL_MARKDOWN_BYTES, ParsedSkill,
+    PatchSkillRequest, Skill, parse_skill_markdown, render_skill_md,
 };
 
 use crate::error::ApiError;

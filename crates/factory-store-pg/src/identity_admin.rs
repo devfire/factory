@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IdentityStoreError;
 use factory_core::identity::{AuthContext, ExternalIdentity, NewSession, TenantRole};
 use factory_core::identity_admin::{
     IdentityAdminStore, LocalUser, MembershipChange, PasswordChange, RemovedMembership,
@@ -64,7 +64,7 @@ async fn members(
     conn: &mut PgConnection,
     tenant_id: Uuid,
     user_id: Option<Uuid>,
-) -> Result<Vec<TenantMember>, StoreError> {
+) -> Result<Vec<TenantMember>, IdentityStoreError> {
     let rows = sqlx::query_as::<_, MemberRow>(
         "SELECT m.user_id, i.provider, i.external_subject AS subject, \
                 COALESCE(i.external_login, '') AS login, m.role, m.source, \
@@ -102,15 +102,15 @@ async fn member(
     tx: &mut Tx<'_>,
     tenant_id: Uuid,
     user_id: Uuid,
-) -> Result<TenantMember, StoreError> {
+) -> Result<TenantMember, IdentityStoreError> {
     members(tx, tenant_id, Some(user_id))
         .await?
         .pop()
-        .ok_or(StoreError::IdentityNotFound("tenant member"))
+        .ok_or(IdentityStoreError::IdentityNotFound("tenant member"))
 }
 
 /// Takes the identity locks of every identity of `user_id`.
-async fn lock_user(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), StoreError> {
+async fn lock_user(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), IdentityStoreError> {
     let identities: Vec<(String, String)> = sqlx::query_as(
         "SELECT provider, external_subject FROM identities WHERE user_id = $1 ORDER BY 1, 2",
     )
@@ -126,20 +126,20 @@ async fn lock_user(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), StoreError> {
 
 /// Locks the tenant against other membership changes and returns its kind.
 /// `NO KEY` leaves foreign-key inserts (runs, sessions) unblocked.
-async fn lock_tenant(tx: &mut Tx<'_>, tenant_id: Uuid) -> Result<String, StoreError> {
+async fn lock_tenant(tx: &mut Tx<'_>, tenant_id: Uuid) -> Result<String, IdentityStoreError> {
     sqlx::query_scalar("SELECT kind FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
         .bind(tenant_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or_else(|| StoreError::TenantNotFound(tenant_id.to_string()))
+        .ok_or_else(|| IdentityStoreError::TenantNotFound(tenant_id.to_string()))
 }
 
 async fn role_of(
     tx: &mut Tx<'_>,
     tenant_id: Uuid,
     user_id: Uuid,
-) -> Result<Option<(TenantRole, String)>, StoreError> {
+) -> Result<Option<(TenantRole, String)>, IdentityStoreError> {
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT role, source FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2",
     )
@@ -153,7 +153,10 @@ async fn role_of(
 }
 
 /// The actor's role now, not the one their session was resolved with.
-async fn actor_role(tx: &mut Tx<'_>, actor: &AuthContext) -> Result<TenantRole, StoreError> {
+async fn actor_role(
+    tx: &mut Tx<'_>,
+    actor: &AuthContext,
+) -> Result<TenantRole, IdentityStoreError> {
     Ok(role_of(tx, actor.tenant_id, actor.user_id)
         .await?
         .map_or(TenantRole::Member, |(role, _)| role))
@@ -163,7 +166,7 @@ async fn is_own_personal_tenant(
     tx: &mut Tx<'_>,
     tenant_id: Uuid,
     user_id: Uuid,
-) -> Result<bool, StoreError> {
+) -> Result<bool, IdentityStoreError> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM tenants t JOIN identities i \
              ON t.slug = i.provider || '-user-' || i.external_subject \
@@ -173,7 +176,7 @@ async fn is_own_personal_tenant(
     .bind(user_id)
     .fetch_one(&mut **tx)
     .await
-    .map_err(map_sqlx_err)
+    .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
 }
 
 /// Whether someone other than `user_id`, able to sign in, holds one of `roles`.
@@ -182,7 +185,7 @@ async fn has_other(
     tenant_id: Uuid,
     user_id: Uuid,
     roles: &[&str],
-) -> Result<bool, StoreError> {
+) -> Result<bool, IdentityStoreError> {
     sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
              WHERE m.tenant_id = $1 AND m.user_id <> $2 AND m.role = ANY($3::text[]) \
@@ -193,7 +196,7 @@ async fn has_other(
     .bind(roles)
     .fetch_one(&mut **tx)
     .await
-    .map_err(map_sqlx_err)
+    .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
 }
 
 /// Applies the role rules to changing `user_id` from `current` to `new`.
@@ -205,7 +208,7 @@ async fn check_change(
     user_id: Uuid,
     current: Option<TenantRole>,
     new: Option<TenantRole>,
-) -> Result<(), StoreError> {
+) -> Result<(), IdentityStoreError> {
     check_membership_change(&MembershipChange {
         actor_role,
         tenant_kind,
@@ -224,7 +227,7 @@ async fn audit_account(
     target: Uuid,
     event: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), IdentityStoreError> {
     let personal: Option<Uuid> = sqlx::query_scalar(
         "SELECT t.id FROM tenants t JOIN identities i \
              ON t.slug = i.provider || '-user-' || i.external_subject \
@@ -244,9 +247,10 @@ async fn audit_account(
         now,
     )
     .await
+    .map_err(Into::into)
 }
 
-async fn local_user(tx: &mut Tx<'_>, username: &str) -> Result<LocalUser, StoreError> {
+async fn local_user(tx: &mut Tx<'_>, username: &str) -> Result<LocalUser, IdentityStoreError> {
     sqlx::query_as::<_, LocalUserRow>(&format!(
         "SELECT {LOCAL_USER_COLUMNS} FROM local_credentials WHERE username = $1"
     ))
@@ -255,12 +259,12 @@ async fn local_user(tx: &mut Tx<'_>, username: &str) -> Result<LocalUser, StoreE
     .await
     .map_err(map_sqlx_err)?
     .map(LocalUser::from)
-    .ok_or(StoreError::IdentityNotFound("local user"))
+    .ok_or(IdentityStoreError::IdentityNotFound("local user"))
 }
 
 /// Refuses when disabling `user_id` would leave a shared tenant without an
 /// enabled admin or owner.
-async fn check_can_disable(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), StoreError> {
+async fn check_can_disable(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), IdentityStoreError> {
     let administered: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT t.id, t.slug, m.role FROM tenant_memberships m \
          JOIN tenants t ON t.id = m.tenant_id \
@@ -278,7 +282,7 @@ async fn check_can_disable(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), StoreEr
         let orphaned = !has_other(tx, tenant_id, user_id, &["owner", "admin"]).await?
             || (role == "owner" && !has_other(tx, tenant_id, user_id, &["owner"]).await?);
         if orphaned {
-            return Err(StoreError::IdentityConflict {
+            return Err(IdentityStoreError::IdentityConflict {
                 reason: format!(
                     "the account is the last admin or owner of tenant `{slug}`; \
                      add another before disabling it"
@@ -291,10 +295,13 @@ async fn check_can_disable(tx: &mut Tx<'_>, user_id: Uuid) -> Result<(), StoreEr
 
 #[async_trait]
 impl IdentityAdminStore for PgStore {
-    async fn list_members(&self, actor: &AuthContext) -> Result<Vec<TenantMember>, StoreError> {
+    async fn list_members(
+        &self,
+        actor: &AuthContext,
+    ) -> Result<Vec<TenantMember>, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         if !actor_role(&mut tx, actor).await?.is_admin() {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "listing memberships requires tenant admin role".to_owned(),
             });
         }
@@ -309,14 +316,14 @@ impl IdentityAdminStore for PgStore {
         role: TenantRole,
         allow_personal: bool,
         now: DateTime<Utc>,
-    ) -> Result<TenantMember, StoreError> {
+    ) -> Result<TenantMember, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_identity(&mut tx, provider, subject).await?;
         let kind = lock_tenant(&mut tx, actor.tenant_id).await?;
         let actor_role = actor_role(&mut tx, actor).await?;
         // Refuse before looking the account up, so this is no existence oracle.
         if !actor_role.is_admin() || (kind == "personal" && !allow_personal) {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: if actor_role.is_admin() {
                     "members cannot be added to a personal tenant".to_owned()
                 } else {
@@ -335,9 +342,9 @@ impl IdentityAdminStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::IdentityNotFound("user"))?;
+        .ok_or(IdentityStoreError::IdentityNotFound("user"))?;
         if role_of(&mut tx, actor.tenant_id, user_id).await?.is_some() {
-            return Err(StoreError::IdentityConflict {
+            return Err(IdentityStoreError::IdentityConflict {
                 reason: "already a member; change their role instead".to_owned(),
             });
         }
@@ -389,7 +396,7 @@ impl IdentityAdminStore for PgStore {
         user_id: Uuid,
         role: TenantRole,
         now: DateTime<Utc>,
-    ) -> Result<TenantMember, StoreError> {
+    ) -> Result<TenantMember, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_user(&mut tx, user_id).await?;
         let kind = lock_tenant(&mut tx, actor.tenant_id).await?;
@@ -397,7 +404,7 @@ impl IdentityAdminStore for PgStore {
         actor.require_admin("changing a member's role")?;
         let (current, source) = role_of(&mut tx, actor.tenant_id, user_id)
             .await?
-            .ok_or(StoreError::IdentityNotFound("tenant member"))?;
+            .ok_or(IdentityStoreError::IdentityNotFound("tenant member"))?;
         check_change(
             &mut tx,
             actor.tenant_id,
@@ -436,7 +443,7 @@ impl IdentityAdminStore for PgStore {
         actor: &AuthContext,
         user_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<RemovedMembership, StoreError> {
+    ) -> Result<RemovedMembership, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_user(&mut tx, user_id).await?;
         let kind = lock_tenant(&mut tx, actor.tenant_id).await?;
@@ -444,7 +451,7 @@ impl IdentityAdminStore for PgStore {
         actor.require_admin("removing a member")?;
         let (current, _) = role_of(&mut tx, actor.tenant_id, user_id)
             .await?
-            .ok_or(StoreError::IdentityNotFound("tenant member"))?;
+            .ok_or(IdentityStoreError::IdentityNotFound("tenant member"))?;
         check_change(
             &mut tx,
             actor.tenant_id,
@@ -487,18 +494,18 @@ impl IdentityAdminStore for PgStore {
         Ok(RemovedMembership { sessions_revoked })
     }
 
-    async fn local_user_id(&self, username: &str) -> Result<Option<Uuid>, StoreError> {
+    async fn local_user_id(&self, username: &str) -> Result<Option<Uuid>, IdentityStoreError> {
         sqlx::query_scalar("SELECT user_id FROM local_credentials WHERE username = $1")
             .bind(username)
             .fetch_optional(&self.pool)
             .await
-            .map_err(map_sqlx_err)
+            .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
     }
 
     async fn local_credential_of(
         &self,
         user_id: Uuid,
-    ) -> Result<Option<(String, String)>, StoreError> {
+    ) -> Result<Option<(String, String)>, IdentityStoreError> {
         sqlx::query_as(
             "SELECT username, password_hash FROM local_credentials \
              WHERE user_id = $1 AND disabled_at IS NULL",
@@ -506,10 +513,10 @@ impl IdentityAdminStore for PgStore {
         .bind(user_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx_err)
+        .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
     }
 
-    async fn list_local_users(&self) -> Result<Vec<LocalUser>, StoreError> {
+    async fn list_local_users(&self) -> Result<Vec<LocalUser>, IdentityStoreError> {
         let rows = sqlx::query_as::<_, LocalUserRow>(&format!(
             "SELECT {LOCAL_USER_COLUMNS} FROM local_credentials ORDER BY username"
         ))
@@ -525,11 +532,11 @@ impl IdentityAdminStore for PgStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<LocalUser, StoreError> {
+    ) -> Result<LocalUser, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_identity(&mut tx, "local", username).await?;
         if local_user(&mut tx, username).await.is_ok() {
-            return Err(StoreError::IdentityConflict {
+            return Err(IdentityStoreError::IdentityConflict {
                 reason: "a local user with that name already exists".to_owned(),
             });
         }
@@ -563,7 +570,7 @@ impl IdentityAdminStore for PgStore {
         password_hash: &str,
         change: PasswordChange<'_>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         let (current_hash, event) = match change {
             PasswordChange::Reset => (None, "password_reset"),
             PasswordChange::Own { current_hash } => (Some(current_hash), "password_changed"),
@@ -585,8 +592,8 @@ impl IdentityAdminStore for PgStore {
         .map_err(map_sqlx_err)?;
         let Some(user_id) = user_id else {
             return Err(match change {
-                PasswordChange::Reset => StoreError::IdentityNotFound("local user"),
-                PasswordChange::Own { .. } => StoreError::IdentityConflict {
+                PasswordChange::Reset => IdentityStoreError::IdentityNotFound("local user"),
+                PasswordChange::Own { .. } => IdentityStoreError::IdentityConflict {
                     reason: "the account changed while the password was being replaced".to_owned(),
                 },
             });
@@ -603,7 +610,7 @@ impl IdentityAdminStore for PgStore {
         username: &str,
         disabled: bool,
         now: DateTime<Utc>,
-    ) -> Result<LocalUser, StoreError> {
+    ) -> Result<LocalUser, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_identity(&mut tx, "local", username).await?;
         let user = local_user(&mut tx, username).await?;
@@ -641,7 +648,7 @@ impl IdentityAdminStore for PgStore {
         username: &str,
         verified_hash: &str,
         session: &NewSession,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // The row lock orders this against a reset or disable, which update
         // the row before revoking sessions.

@@ -131,8 +131,16 @@ mod tests {
         // reject the UPDATE and unbounded text bloats the column.
         let long = "x".repeat(1000);
         let body = serde_json::json!({"error": "invalid_grant", "error_description": format!("bad\u{0}token {long}")});
-        let Err(err) = parse_token_response(reqwest::StatusCode::BAD_REQUEST, body.to_string().as_bytes()) else { panic!("expected rejection") };
-        let reason = match err { TokenCallError::Rejected(r) => r, TokenCallError::Transient(_) => panic!("expected Rejected") };
+        let Err(err) = parse_token_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            body.to_string().as_bytes(),
+        ) else {
+            panic!("expected rejection")
+        };
+        let reason = match err {
+            TokenCallError::Rejected(r) => r,
+            TokenCallError::Transient(_) => panic!("expected Rejected"),
+        };
         assert!(!reason.chars().any(char::is_control), "{reason}");
         assert!(reason.len() <= 220, "{}", reason.len());
     }
@@ -179,7 +187,13 @@ mod tests {
         // `refresh` only accepts https endpoints, so post its form to the mock directly.
         assert!(
             client
-                .post_token(&url, &req.client_id, refresh_form(&req), secret, auth_method)
+                .post_token(
+                    &url,
+                    &req.client_id,
+                    refresh_form(&req),
+                    secret,
+                    auth_method
+                )
                 .await
                 .is_ok()
         );

@@ -14,8 +14,7 @@ use serde::Deserialize;
 use crate::auth::{
     AUTH_REQUEST_TTL_SECS, AuthState, append_cookie, authenticate_request,
     clear_state_cookie_value, csrf_token_for, render_login, safe_next, session_store_unavailable,
-    start_session,
-    state_cookie_value, tokens_match, verify_state_cookie,
+    start_session, state_cookie_value, tokens_match, verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
 use factory_api::auth::hash_session_token;

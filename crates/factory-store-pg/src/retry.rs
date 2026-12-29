@@ -1,6 +1,6 @@
 //! Rerunning transactions `PostgreSQL` aborted for reasons a retry can resolve.
 
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 
 use crate::db::sqlstate;
 
@@ -11,9 +11,11 @@ const MAX_ATTEMPTS: u8 = 3;
 ///
 /// `op` must be a whole transaction and return what it did, not mutate shared
 /// state: an aborted attempt then leaves nothing behind.
-pub(crate) async fn retry_on_deadlock<T, Fut>(mut op: impl FnMut() -> Fut) -> Result<T, StoreError>
+pub(crate) async fn retry_on_deadlock<T, Fut>(
+    mut op: impl FnMut() -> Fut,
+) -> Result<T, RunStoreError>
 where
-    Fut: Future<Output = Result<T, StoreError>>,
+    Fut: Future<Output = Result<T, RunStoreError>>,
 {
     let mut attempt = 1;
     loop {
@@ -31,8 +33,8 @@ fn is_retryable_sqlstate(code: &str) -> bool {
 
 /// True when `err` is a deadlock/serialization failure; other backend errors
 /// must not be retried blindly.
-fn is_retryable_store_error(err: &StoreError) -> bool {
-    let StoreError::Backend { source, .. } = err else {
+fn is_retryable_store_error(err: &RunStoreError) -> bool {
+    let RunStoreError::Backend { source, .. } = err else {
         return false;
     };
     source

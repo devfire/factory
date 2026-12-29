@@ -88,7 +88,10 @@ impl ForgeIssueApi for GitHubApp {
                     "admin" | "maintain" | "write"
                 ))
             }
-            Err(Failed { status: Some(StatusCode::NOT_FOUND), .. }) => Ok(false),
+            Err(Failed {
+                status: Some(StatusCode::NOT_FOUND),
+                ..
+            }) => Ok(false),
             Err(failed) => Err(failed.into_error(ForgeError::AccessRevoked)),
         }
     }
@@ -120,7 +123,10 @@ impl GitHubApp {
                     return Ok(updated.id);
                 }
                 // Deleted externally; fall through to marker scan / create.
-                Err(Failed { status: Some(StatusCode::NOT_FOUND), .. }) => {}
+                Err(Failed {
+                    status: Some(StatusCode::NOT_FOUND),
+                    ..
+                }) => {}
                 Err(failed) => return Err(failed.into_error(ForgeError::AccessRevoked)),
             }
         }

@@ -265,7 +265,10 @@ struct Failed {
 
 impl Failed {
     fn none() -> Self {
-        Self { status: None, detail: None }
+        Self {
+            status: None,
+            detail: None,
+        }
     }
 
     /// Maps a refusal to `refused`; anything that may pass later stays
@@ -274,7 +277,9 @@ impl Failed {
     fn into_error(self, refused: ForgeError) -> ForgeError {
         match self.status {
             Some(status) if status.is_redirection() => ForgeError::UnexpectedResponse,
-            Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY) => refused,
+            Some(
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY,
+            ) => refused,
             Some(StatusCode::UNAUTHORIZED) => ForgeError::Authorization,
             _ => ForgeError::Api,
         }
@@ -326,7 +331,10 @@ async fn send_capped(request: RequestBuilder, cap: usize) -> Result<Vec<u8>, Fai
     // A rate limit is a 403 too, and passes: primary (429, or remaining 0)
     // and secondary (403 with Retry-After; the body form is detected below).
     let limited = status == StatusCode::TOO_MANY_REQUESTS
-        || response.headers().get("x-ratelimit-remaining").is_some_and(|v| v.as_bytes() == b"0")
+        || response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v.as_bytes() == b"0")
         || response.headers().contains_key("retry-after");
     if !status.is_success() {
         // Read a bounded slice of the error body for GitHub's reason.
@@ -338,16 +346,19 @@ async fn send_capped(request: RequestBuilder, cap: usize) -> Result<Vec<u8>, Fai
             error_body.extend_from_slice(&chunk);
         }
         let detail = error_detail(&error_body);
-        let secondary = detail.as_deref().is_some_and(|text| {
-            text.to_ascii_lowercase().contains("secondary rate limit")
-        });
+        let secondary = detail
+            .as_deref()
+            .is_some_and(|text| text.to_ascii_lowercase().contains("secondary rate limit"));
         if let Some(detail) = &detail {
             tracing::warn!(%status, github_detail = %detail, "GitHub refused the request");
         }
         if limited || secondary {
             return Err(Failed::none());
         }
-        return Err(Failed { status: Some(status), detail });
+        return Err(Failed {
+            status: Some(status),
+            detail,
+        });
     }
     factory_egress::read_body_capped(response, cap)
         .await
@@ -413,7 +424,7 @@ impl GitHubApp {
         })
         .user_agent(concat!("factory-forge/", env!("CARGO_PKG_VERSION")))
         .build()
-            .map_err(|_| ForgeError::Configuration("HTTP client could not be built".to_owned()))?;
+        .map_err(|_| ForgeError::Configuration("HTTP client could not be built".to_owned()))?;
         Ok(Self {
             client,
             app_id,
@@ -574,7 +585,10 @@ impl GitHubApp {
                         Ok((membership.state == "active" && membership.role == "admin")
                             .then_some(ForgeAccountType::Organization))
                     }
-                    Err(Failed { status: Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), .. }) => Ok(None),
+                    Err(Failed {
+                        status: Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+                        ..
+                    }) => Ok(None),
                     Err(failed) => Err(failed.into_error(ForgeError::NotAdministrator)),
                 }
             }
@@ -602,9 +616,7 @@ impl GitHubApp {
             }
             factory_egress::github::GithubExchangeError::Refused
             | factory_egress::github::GithubExchangeError::Transport(_)
-            | factory_egress::github::GithubExchangeError::TooLarge => {
-                ForgeError::Authorization
-            }
+            | factory_egress::github::GithubExchangeError::TooLarge => ForgeError::Authorization,
         })?;
         Ok(ForgeToken::new(token.expose_secret().to_owned()))
     }
@@ -638,14 +650,12 @@ impl ForgeTaskApi for GitHubApp {
         }
     }
 
-    async fn commit_author(
-        &self,
-        token: Option<&ForgeToken>,
-    ) -> Result<CommitAuthor, ForgeError> {
+    async fn commit_author(&self, token: Option<&ForgeToken>) -> Result<CommitAuthor, ForgeError> {
         self.author
             .get_or_try_init(|| async {
                 let name = format!("{}[bot]", self.slug);
-                let mut request = self.request(Method::GET, &format!("/users/{}%5Bbot%5D", self.slug));
+                let mut request =
+                    self.request(Method::GET, &format!("/users/{}%5Bbot%5D", self.slug));
                 if let Some(token) = token {
                     request = request.bearer_auth(token.expose());
                 }

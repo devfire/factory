@@ -10,8 +10,7 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::client::{
-    ClientError, FactoryClient, MAX_LIST_RESPONSE_BYTES, parse_retry_after,
-    status_error,
+    ClientError, FactoryClient, MAX_LIST_RESPONSE_BYTES, parse_retry_after, status_error,
 };
 use crate::client_intake::ListWorkItemsParams;
 use crate::dto::{

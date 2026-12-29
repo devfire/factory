@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SkillStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RunId, Sha256Hex, SkillId};
 use factory_core::ports::{SkillListCursor, SkillStore};
@@ -50,7 +50,7 @@ async fn upsert_blob_tx(
     tenant_id: Uuid,
     content: &str,
     now: DateTime<Utc>,
-) -> Result<Uuid, StoreError> {
+) -> Result<Uuid, SkillStoreError> {
     let sha = Sha256Hex::digest_bytes(content.as_bytes());
     sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO skill_blobs (id, tenant_id, sha256, created_at) \
@@ -64,14 +64,14 @@ async fn upsert_blob_tx(
     .bind(now)
     .fetch_one(&mut **tx)
     .await
-    .map_err(map_sqlx_err)
+    .map_err(|e| map_sqlx_err(e).into())
 }
 
 async fn fetch_skill(
     pool: &sqlx::PgPool,
     tenant_id: Uuid,
     skill_id: SkillId,
-) -> Result<Skill, StoreError> {
+) -> Result<Skill, SkillStoreError> {
     let row = sqlx::query_as::<_, SkillRow>(
         "SELECT id, name, description, body, blob_id, created_at, updated_at \
          FROM skills WHERE tenant_id = $1 AND id = $2",
@@ -82,7 +82,7 @@ async fn fetch_skill(
     .await
     .map_err(map_sqlx_err)?;
     row.map(Skill::from)
-        .ok_or(StoreError::SkillNotFound(skill_id))
+        .ok_or(SkillStoreError::SkillNotFound(skill_id))
 }
 
 #[async_trait]
@@ -92,10 +92,15 @@ impl SkillStore for PgStore {
         auth: &AuthContext,
         req: &CreateSkillRequest,
         now: DateTime<Utc>,
-    ) -> Result<Skill, StoreError> {
+    ) -> Result<Skill, SkillStoreError> {
         auth.require_admin("creating skills")?;
-        let parsed = parse_skill_markdown(&req.markdown)?;
-        let canonical = render_skill_md(&parsed)?;
+        let parsed =
+            parse_skill_markdown(&req.markdown).map_err(|e| SkillStoreError::InvalidSkill {
+                reason: e.to_string(),
+            })?;
+        let canonical = render_skill_md(&parsed).map_err(|e| SkillStoreError::InvalidSkill {
+            reason: e.to_string(),
+        })?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Lock the tenant row so concurrent creates cannot race past the
         // snapshot cap: a workflow omitting `skills` mounts every tenant
@@ -112,7 +117,7 @@ impl SkillStore for PgStore {
                 .await
                 .map_err(map_sqlx_err)?;
         if usize::try_from(skill_count).unwrap_or(usize::MAX) >= MAX_SNAPSHOT_SKILLS {
-            return Err(StoreError::InvalidSkill {
+            return Err(SkillStoreError::InvalidSkill {
                 reason: format!(
                     "tenant already has {MAX_SNAPSHOT_SKILLS} skills, the maximum a run snapshot can capture"
                 ),
@@ -137,11 +142,11 @@ impl SkillStore for PgStore {
         .await
         .map_err(|err| {
             if is_unique_violation(&err, None) {
-                StoreError::SkillNameConflict {
+                SkillStoreError::SkillNameConflict {
                     name: parsed.name.clone(),
                 }
             } else {
-                map_sqlx_err(err)
+                map_sqlx_err(err).into()
             }
         })?;
         debug_assert_eq!(res.rows_affected(), 1);
@@ -155,7 +160,7 @@ impl SkillStore for PgStore {
         skill_id: SkillId,
         req: &PatchSkillRequest,
         now: DateTime<Utc>,
-    ) -> Result<Skill, StoreError> {
+    ) -> Result<Skill, SkillStoreError> {
         auth.require_admin("patching skills")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Locked until commit, so a concurrent patch of another field is kept.
@@ -169,11 +174,14 @@ impl SkillStore for PgStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(map_sqlx_err)?
-            .ok_or(StoreError::SkillNotFound(skill_id))?;
+            .ok_or(SkillStoreError::SkillNotFound(skill_id))?;
         if let Some(markdown) = &req.markdown {
-            let parsed = parse_skill_markdown(markdown)?;
+            let parsed =
+                parse_skill_markdown(markdown).map_err(|e| SkillStoreError::InvalidSkill {
+                    reason: e.to_string(),
+                })?;
             if parsed.name != name {
-                return Err(StoreError::InvalidSkill {
+                return Err(SkillStoreError::InvalidSkill {
                     reason: "skill name is immutable".to_owned(),
                 });
             }
@@ -182,7 +190,7 @@ impl SkillStore for PgStore {
         }
         if let Some(next) = &req.description {
             if next.len() > factory_core::skill::MAX_SKILL_DESCRIPTION_BYTES {
-                return Err(StoreError::InvalidSkill {
+                return Err(SkillStoreError::InvalidSkill {
                     reason: "description too large".to_owned(),
                 });
             }
@@ -195,6 +203,9 @@ impl SkillStore for PgStore {
                 name: name.clone(),
                 description: description.clone(),
                 body: body.clone(),
+            })
+            .map_err(|e| SkillStoreError::InvalidSkill {
+                reason: e.to_string(),
             })?;
             blob_id = upsert_blob_tx(&mut tx, auth.tenant_id, &canonical, now).await?;
         }
@@ -220,7 +231,7 @@ impl SkillStore for PgStore {
         auth: &AuthContext,
         skill_id: SkillId,
         _now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), SkillStoreError> {
         auth.require_admin("deleting skills")?;
         let res = sqlx::query("DELETE FROM skills WHERE tenant_id = $1 AND id = $2")
             .bind(auth.tenant_id)
@@ -229,12 +240,16 @@ impl SkillStore for PgStore {
             .await
             .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::SkillNotFound(skill_id));
+            return Err(SkillStoreError::SkillNotFound(skill_id));
         }
         Ok(())
     }
 
-    async fn get_skill(&self, auth: &AuthContext, skill_id: SkillId) -> Result<Skill, StoreError> {
+    async fn get_skill(
+        &self,
+        auth: &AuthContext,
+        skill_id: SkillId,
+    ) -> Result<Skill, SkillStoreError> {
         fetch_skill(&self.pool, auth.tenant_id, skill_id).await
     }
 
@@ -242,7 +257,7 @@ impl SkillStore for PgStore {
         &self,
         tenant_id: Uuid,
         run_id: RunId,
-    ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
+    ) -> Result<Vec<SkillSnapshotEntry>, SkillStoreError> {
         let rows = sqlx::query_as::<_, SkillRow>(
             "SELECT skill_id AS id, name, description, body, blob_id, created_at, created_at AS updated_at \
              FROM run_skills WHERE tenant_id = $1 AND run_id = $2 ORDER BY name ASC, skill_id ASC",
@@ -272,7 +287,7 @@ impl SkillStore for PgStore {
         auth: &AuthContext,
         limit: u32,
         after: Option<SkillListCursor>,
-    ) -> Result<Vec<Skill>, StoreError> {
+    ) -> Result<Vec<Skill>, SkillStoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_SKILLS_PAGE_QUERY));
         let (after_name, after_id) =
             after.map_or((None, None), |c| (Some(c.name), Some(c.id.as_uuid())));
@@ -300,7 +315,7 @@ impl PgStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::InvalidSkill`] when the snapshot exceeds the
+    /// Returns [`SkillStoreError::InvalidSkill`] when the snapshot exceeds the
     /// cap, or a backend error when the run does not exist.
     pub async fn snapshot_run_skills_tx(
         &self,
@@ -309,9 +324,9 @@ impl PgStore {
         run_id: RunId,
         entries: &[SkillSnapshotEntry],
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), SkillStoreError> {
         if entries.len() > MAX_SNAPSHOT_SKILLS {
-            return Err(StoreError::InvalidSkill {
+            return Err(SkillStoreError::InvalidSkill {
                 reason: format!(
                     "too many skills in run snapshot: {} exceeds {MAX_SNAPSHOT_SKILLS}",
                     entries.len()
@@ -353,14 +368,14 @@ impl PgStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::InvalidSkill`] when an explicitly referenced
+    /// Returns [`SkillStoreError::InvalidSkill`] when an explicitly referenced
     /// skill is absent or the tenant has more skills than the snapshot cap.
     pub async fn resolve_run_snapshot_entries_tx(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         tenant_id: Uuid,
         workflow: &factory_dsl::WorkflowDef,
-    ) -> Result<Vec<SkillSnapshotEntry>, StoreError> {
+    ) -> Result<Vec<SkillSnapshotEntry>, SkillStoreError> {
         let requirements = factory_core::skill::snapshot_requirements(workflow);
         if !requirements.all && requirements.names.is_empty() {
             return Ok(Vec::new());
@@ -400,7 +415,7 @@ impl PgStore {
             })
             .collect();
         if entries.len() > MAX_SNAPSHOT_SKILLS {
-            return Err(StoreError::InvalidSkill {
+            return Err(SkillStoreError::InvalidSkill {
                 reason: format!(
                     "tenant has {} skills, exceeding the run snapshot cap of {MAX_SNAPSHOT_SKILLS}",
                     entries.len()
@@ -415,7 +430,7 @@ impl PgStore {
                 .filter(|name| !entries.iter().any(|e| &e.name == name))
                 .collect();
             if !missing.is_empty() {
-                return Err(StoreError::InvalidSkill {
+                return Err(SkillStoreError::InvalidSkill {
                     reason: format!(
                         "workflow references unknown skill(s): {}",
                         missing.join(", ")
@@ -434,7 +449,7 @@ impl PgStore {
     /// # Errors
     ///
     /// Returns a backend error on failure.
-    pub async fn prune_skill_blobs(&self, limit: u32) -> Result<u64, StoreError> {
+    pub async fn prune_skill_blobs(&self, limit: u32) -> Result<u64, SkillStoreError> {
         let limit_i64 = i64::from(limit.clamp(1, 500));
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let candidates = sqlx::query_scalar::<_, Uuid>(

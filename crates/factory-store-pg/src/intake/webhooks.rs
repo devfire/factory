@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{IntakeStoreError, SharedStoreError};
 use factory_core::forge::RepositoryGrant;
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkItemId};
@@ -76,7 +76,7 @@ enum DeliverySlot {
 async fn check_delivery_slot_tx(
     tx: &mut Transaction<'_, Postgres>,
     delivery: &WebhookDeliveryRecord,
-) -> Result<DeliverySlot, StoreError> {
+) -> Result<DeliverySlot, SharedStoreError> {
     // Lock any existing row matching EITHER `(source_scope, delivery_id)` OR
     // `(source_scope, body_sha256)` so both unique indexes are inspected cleanly
     // without causing a 23505 error that would abort the transaction.
@@ -98,11 +98,12 @@ async fn check_delivery_slot_tx(
         return Ok(DeliverySlot::Fresh);
     }
     for row in &rows {
-        let parsed = WebhookOutcome::parse(&row.outcome).ok_or_else(|| StoreError::Decode {
-            entity: "webhook_delivery.outcome",
-            message: format!("unknown outcome `{}`", row.outcome),
-            source: None,
-        })?;
+        let parsed =
+            WebhookOutcome::parse(&row.outcome).ok_or_else(|| SharedStoreError::Decode {
+                entity: "webhook_delivery.outcome",
+                message: format!("unknown outcome `{}`", row.outcome),
+                source: None,
+            })?;
         if !parsed.is_retryable_ignore() {
             return Ok(DeliverySlot::Duplicate);
         }
@@ -137,7 +138,7 @@ async fn write_delivery_tx(
     final_outcome: WebhookOutcome,
     work_item_id: Option<WorkItemId>,
     now: DateTime<Utc>,
-) -> Result<bool, StoreError> {
+) -> Result<bool, SharedStoreError> {
     match slot {
         DeliverySlot::Duplicate => Ok(false),
         DeliverySlot::ReevaluateExisting {
@@ -193,7 +194,7 @@ impl WebhookDeliveryStore for PgStore {
         &self,
         installation_id: i64,
         forge_repository_id: i64,
-    ) -> Result<Option<WebhookRepoTarget>, StoreError> {
+    ) -> Result<Option<WebhookRepoTarget>, IntakeStoreError> {
         let row = sqlx::query_as::<_, RepoTargetRow>(
             "SELECT r.tenant_id, r.id AS repository_id, c.host, c.installation_id, \
                     r.forge_repository_id, r.owner, r.name, \
@@ -246,7 +247,7 @@ impl WebhookDeliveryStore for PgStore {
         &self,
         tenant_id: Uuid,
         github_user_id: i64,
-    ) -> Result<Option<AuthContext>, StoreError> {
+    ) -> Result<Option<AuthContext>, IntakeStoreError> {
         let row = sqlx::query_as::<_, SenderAuthRow>(
             "SELECT i.user_id, tm.tenant_id, t.slug AS tenant_slug, tm.role, i.external_login \
              FROM identities i \
@@ -267,7 +268,7 @@ impl WebhookDeliveryStore for PgStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let role = TenantRole::parse(&row.role).ok_or_else(|| StoreError::Decode {
+        let role = TenantRole::parse(&row.role).ok_or_else(|| SharedStoreError::Decode {
             entity: "tenant_membership.role",
             message: format!("unknown role `{}`", row.role),
             source: None,
@@ -286,7 +287,7 @@ impl WebhookDeliveryStore for PgStore {
         delivery: &WebhookDeliveryRecord,
         work_item: Option<&NewWorkItem>,
         now: DateTime<Utc>,
-    ) -> Result<WebhookIngestOutcome, StoreError> {
+    ) -> Result<WebhookIngestOutcome, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let slot = check_delivery_slot_tx(&mut tx, delivery).await?;
         if matches!(slot, DeliverySlot::Duplicate) {
@@ -312,11 +313,11 @@ impl WebhookDeliveryStore for PgStore {
             let enqueue = match enqueue_work_item_tx(&mut tx, item, now).await {
                 Ok(outcome) => outcome,
                 Err(
-                    refusal @ (StoreError::WorkflowArchived(_)
-                    | StoreError::WorkflowNotFound(_)
-                    | StoreError::RepositoryNotFound(_)),
+                    refusal @ (IntakeStoreError::WorkflowArchived(_)
+                    | IntakeStoreError::WorkflowNotFound(_)
+                    | IntakeStoreError::RepositoryNotFound(_)),
                 ) => {
-                    let recorded = if matches!(refusal, StoreError::RepositoryNotFound(_)) {
+                    let recorded = if matches!(refusal, IntakeStoreError::RepositoryNotFound(_)) {
                         WebhookOutcome::IgnoredUnregistered
                     } else {
                         WebhookOutcome::IgnoredWorkflowArchived
@@ -392,7 +393,7 @@ impl WebhookDeliveryStore for PgStore {
         reason: &str,
         rule_ids: Option<&[IntakeRuleId]>,
         now: DateTime<Utc>,
-    ) -> Result<WebhookIngestOutcome, StoreError> {
+    ) -> Result<WebhookIngestOutcome, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let slot = check_delivery_slot_tx(&mut tx, delivery).await?;
         if matches!(slot, DeliverySlot::Duplicate) {
@@ -448,7 +449,7 @@ impl WebhookDeliveryStore for PgStore {
         &self,
         tenant_id: Uuid,
         work_item_id: WorkItemId,
-    ) -> Result<Option<OutboxRenderContext>, StoreError> {
+    ) -> Result<Option<OutboxRenderContext>, IntakeStoreError> {
         let item_row = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE tenant_id = $1 AND id = $2"
         ))

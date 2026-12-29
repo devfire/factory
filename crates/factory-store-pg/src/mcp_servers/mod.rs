@@ -6,7 +6,7 @@ pub mod oauth_flow;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::ids::McpServerId;
 use factory_core::mcp::{
     McpAuthMode, McpAuthStatus, McpEndpointUrl, McpOAuthMetadata, McpServerName, McpServerRecord,
@@ -54,8 +54,8 @@ pub(crate) struct McpServerRow {
 fn decode<T>(
     entity: &'static str,
     r: Result<T, impl std::error::Error + Send + Sync + 'static>,
-) -> Result<T, StoreError> {
-    r.map_err(|e| StoreError::Decode {
+) -> Result<T, SharedStoreError> {
+    r.map_err(|e| SharedStoreError::Decode {
         entity,
         message: e.to_string(),
         source: Some(Box::new(e)),
@@ -63,7 +63,7 @@ fn decode<T>(
 }
 
 impl McpServerRow {
-    pub(crate) fn into_record(self) -> Result<McpServerRecord, StoreError> {
+    pub(crate) fn into_record(self) -> Result<McpServerRecord, SharedStoreError> {
         let oauth_metadata = if self
             .oauth_config_json
             .as_object()
@@ -114,20 +114,22 @@ impl McpServerRow {
     }
 }
 
-pub(crate) fn metadata_json(m: Option<&McpOAuthMetadata>) -> Result<serde_json::Value, StoreError> {
+pub(crate) fn metadata_json(
+    m: Option<&McpOAuthMetadata>,
+) -> Result<serde_json::Value, SharedStoreError> {
     match m {
         None => Ok(serde_json::json!({})),
-        Some(m) => serde_json::to_value(m).map_err(|e| StoreError::Backend {
+        Some(m) => serde_json::to_value(m).map_err(|e| SharedStoreError::Backend {
             message: format!("mcp oauth metadata serialize failed: {e}"),
             source: Some(Box::new(e)),
         }),
     }
 }
 
-pub(crate) fn tools_json(tools: Option<&[String]>) -> Result<serde_json::Value, StoreError> {
+pub(crate) fn tools_json(tools: Option<&[String]>) -> Result<serde_json::Value, SharedStoreError> {
     match tools {
         None => Ok(serde_json::Value::Null),
-        Some(t) => serde_json::to_value(t).map_err(|e| StoreError::Backend {
+        Some(t) => serde_json::to_value(t).map_err(|e| SharedStoreError::Backend {
             message: format!("allowed_tools serialize failed: {e}"),
             source: Some(Box::new(e)),
         }),
@@ -136,7 +138,7 @@ pub(crate) fn tools_json(tools: Option<&[String]>) -> Result<serde_json::Value, 
 
 pub(crate) fn parse_tools_opt(
     v: Option<&serde_json::Value>,
-) -> Result<Option<Vec<String>>, StoreError> {
+) -> Result<Option<Vec<String>>, SharedStoreError> {
     let Some(v) = v else { return Ok(None) };
     if v.is_null() {
         return Ok(None);
@@ -151,7 +153,7 @@ pub(crate) async fn insert_audit_tx(
     server_id: Option<Uuid>,
     action: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query("INSERT INTO mcp_server_audit_events (tenant_id, actor_user_id, mcp_server_id, action, created_at) VALUES ($1,$2,$3,$4,$5)")
         .bind(tenant_id).bind(actor).bind(server_id).bind(action).bind(now)
         .execute(&mut **tx).await.map_err(map_sqlx_err)?;

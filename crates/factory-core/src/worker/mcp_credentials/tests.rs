@@ -1,5 +1,5 @@
 use super::*;
-use crate::error::StoreError;
+use crate::error::McpStoreError;
 use crate::ids::McpServerId;
 use crate::ids::RunId;
 use crate::llm_crypto::{SecretEncryption, generate_keypair};
@@ -35,14 +35,14 @@ impl McpExecutionStore for FakeStore {
         &self,
         _: Uuid,
         _: RunId,
-    ) -> Result<Vec<RunMcpServerSnapshotEntry>, StoreError> {
+    ) -> Result<Vec<RunMcpServerSnapshotEntry>, McpStoreError> {
         Ok(self.inner.lock().unwrap().snapshot.clone())
     }
     async fn load_execution_mcp_server(
         &self,
         _: Uuid,
         _: McpServerId,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
+    ) -> Result<Option<McpServerRecord>, McpStoreError> {
         let mut g = self.inner.lock().unwrap();
         g.loads += 1;
         if let Some((at, fresh)) = &g.swap_after
@@ -60,7 +60,7 @@ impl McpExecutionStore for FakeStore {
         _: McpServerId,
         _: i64,
         _: i64,
-    ) -> Result<Option<DateTime<Utc>>, StoreError> {
+    ) -> Result<Option<DateTime<Utc>>, McpStoreError> {
         let mut g = self.inner.lock().unwrap();
         if g.lease_held {
             return Ok(None);
@@ -78,11 +78,11 @@ impl McpExecutionStore for FakeStore {
         key_id: String,
         expires: Option<DateTime<Utc>>,
         _: bool,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let mut g = self.inner.lock().unwrap();
         if g.commit_errors > 0 {
             g.commit_errors -= 1;
-            return Err(StoreError::Backend {
+            return Err(McpStoreError::Backend {
                 message: "connection reset".into(),
                 source: None,
             });
@@ -103,7 +103,7 @@ impl McpExecutionStore for FakeStore {
         _: i64,
         _: DateTime<Utc>,
         summary: String,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         self.inner.lock().unwrap().failures.push(summary);
         Ok(true)
     }
@@ -113,7 +113,7 @@ impl McpExecutionStore for FakeStore {
         _: McpServerId,
         _: i64,
         _: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         Ok(std::mem::take(&mut self.inner.lock().unwrap().lease_held))
     }
 }

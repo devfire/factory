@@ -3,7 +3,7 @@ mod gate;
 use chrono::{DateTime, Utc};
 
 use factory_core::dsl_exec;
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RepositoryId, RunId, StateName, TaskId};
 use factory_core::model::{
@@ -18,9 +18,7 @@ use uuid::Uuid;
 use sqlx::{Postgres, Transaction};
 
 use crate::PgStore;
-use crate::db::{
-    fingerprint_json, map_sqlx_err, push_event_tx, run_idempotent_tx,
-};
+use crate::db::{fingerprint_json, map_sqlx_err, push_event_tx, run_idempotent_tx};
 use crate::identity_helpers::CAN_SIGN_IN;
 use crate::mapping::{ApprovalRow, TaskStateInputRow};
 
@@ -50,7 +48,7 @@ impl PgStore {
         approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError> {
         let scope = approval_idempotency_scope(auth, run_id);
         let fingerprint = fingerprint_json(&serde_json::json!({
             "tenant_id": auth.tenant_id,
@@ -99,7 +97,7 @@ async fn check_reviewer_may_decide_tx(
     tx: &mut Transaction<'_, Postgres>,
     auth: &AuthContext,
     run_id: RunId,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     // Cross-tenant runs are indistinguishable from missing runs.
     let run_row: Option<RunDecisionRow> = sqlx::query_as(
         "SELECT tenant_id, created_by_user_id, sod_blocked_user_id, repository_id \
@@ -110,10 +108,10 @@ async fn check_reviewer_may_decide_tx(
     .await
     .map_err(map_sqlx_err)?;
     let Some((run_tenant, run_creator, sod_blocked, repository_id)) = run_row else {
-        return Err(StoreError::RunNotFound(run_id));
+        return Err(RunStoreError::RunNotFound(run_id));
     };
     if run_tenant != auth.tenant_id {
-        return Err(StoreError::RunNotFound(run_id));
+        return Err(RunStoreError::RunNotFound(run_id));
     }
     // A repository's `run_access` gates who may decide its runs' approval
     // gates, not only who may start runs. Runs started from a plain URL
@@ -125,7 +123,7 @@ async fn check_reviewer_may_decide_tx(
         None => RunAccess::Members,
     };
     if !access.permits(auth) {
-        return Err(StoreError::Forbidden {
+        return Err(RunStoreError::Forbidden {
             reason: "you may not decide approvals for runs against this repository".to_owned(),
         });
     }
@@ -156,7 +154,7 @@ async fn check_reviewer_may_decide_tx(
         .await
         .map_err(map_sqlx_err)?;
         if other_reviewer {
-            return Err(StoreError::Forbidden {
+            return Err(RunStoreError::Forbidden {
                 reason: "run creator cannot decide its own approval (separation of duties)"
                     .to_owned(),
             });
@@ -172,7 +170,7 @@ async fn run_access_for_repository_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: uuid::Uuid,
     repository_id: RepositoryId,
-) -> Result<RunAccess, StoreError> {
+) -> Result<RunAccess, RunStoreError> {
     let row: Option<(String, Vec<uuid::Uuid>)> = sqlx::query_as(
         "SELECT r.run_access, ARRAY(SELECT u.user_id FROM repository_run_users u \
          WHERE u.tenant_id = r.tenant_id AND u.repository_id = r.id) \
@@ -184,7 +182,7 @@ async fn run_access_for_repository_tx(
     .await
     .map_err(map_sqlx_err)?;
     let Some((mode, users)) = row else {
-        return Err(StoreError::Forbidden {
+        return Err(RunStoreError::Forbidden {
             reason: "the run's repository no longer exists".to_owned(),
         });
     };
@@ -192,7 +190,7 @@ async fn run_access_for_repository_tx(
         "members" => Ok(RunAccess::Members),
         "admins" => Ok(RunAccess::Admins),
         "users" => Ok(RunAccess::Users(users.into_iter().collect())),
-        other => Err(StoreError::Decode {
+        other => Err(RunStoreError::Decode {
             entity: "repository",
             message: format!("unknown run_access {other:?}"),
             source: None,
@@ -205,7 +203,7 @@ async fn run_access_for_repository_tx(
 async fn resolve_pending_approval_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &DecisionRequest<'_>,
-) -> Result<ApprovalRequest, StoreError> {
+) -> Result<ApprovalRequest, RunStoreError> {
     let &DecisionRequest {
         auth,
         run_id,
@@ -227,7 +225,7 @@ async fn resolve_pending_approval_tx(
     .map_err(map_sqlx_err)?;
 
     let Some(approval_row) = approval_row else {
-        return Err(StoreError::InvalidTransition {
+        return Err(RunStoreError::InvalidTransition {
             reason: format!(
                 "approval {approval_id} is not pending for run {run_id}; \
                  review the run's current plan"
@@ -237,7 +235,7 @@ async fn resolve_pending_approval_tx(
 
     let mut approval = approval_row.into_domain()?;
     if approval.expires_at <= now {
-        return Err(StoreError::InvalidTransition {
+        return Err(RunStoreError::InvalidTransition {
             reason: format!("approval {} has expired", approval.id),
         });
     }
@@ -280,7 +278,7 @@ async fn schedule_ready_next_tx(
     input_revision_id: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     crate::transitions::insert_state_task_tx(
         tx,
         TaskId::new(),
@@ -313,7 +311,7 @@ async fn advance_past_gate_tx(
     tx: &mut Transaction<'_, Postgres>,
     request: &DecisionRequest<'_>,
     approval: &ApprovalRequest,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let &DecisionRequest {
         auth,
         run_id,
@@ -337,7 +335,8 @@ async fn advance_past_gate_tx(
             .fetch_one(&mut **tx)
             .await
             .map_err(map_sqlx_err)?;
-    let (workflow, _) = dsl_exec::parse_workflow(&workflow_yaml)?;
+    let (workflow, _) =
+        dsl_exec::parse_workflow(&workflow_yaml).map_err(crate::db::into_run_store_error)?;
 
     let (approved, input_json, event_type) = match decision {
         ApprovalDecision::Approve { .. } => (
@@ -358,7 +357,8 @@ async fn advance_past_gate_tx(
         ),
     };
     let (next_state_name, next_policy) =
-        dsl_exec::approval_decision_target(&workflow, &gate.state_name, approved)?;
+        dsl_exec::approval_decision_target(&workflow, &gate.state_name, approved)
+            .map_err(crate::db::into_run_store_error)?;
 
     // Gate-to-gate (#334.7): enter the next gate's waiting state
     // directly instead of inserting a `Ready` task that a worker

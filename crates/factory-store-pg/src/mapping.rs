@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::ids::{
     ApprovalId, ArtifactId, CommitSha, LeaseEpoch, RelativeArtifactPath, RepositoryId, RevisionId,
     RunId, Sha256Hex, StateName, TaskId, WorkItemId, WorkerId, WorkflowId,
@@ -42,7 +42,7 @@ pub(crate) fn encode_run_status(status: &RunStatus) -> (&'static str, serde_json
 pub(crate) fn decode_run_status(
     status: &str,
     detail: &serde_json::Value,
-) -> Result<RunStatus, StoreError> {
+) -> Result<RunStatus, SharedStoreError> {
     match status {
         "pending" => Ok(RunStatus::Pending),
         "running" => Ok(RunStatus::Running),
@@ -50,7 +50,7 @@ pub(crate) fn decode_run_status(
             let approval_id = detail
                 .get("approval_id")
                 .and_then(|v| serde_json::from_value::<ApprovalId>(v.clone()).ok())
-                .ok_or_else(|| StoreError::Decode {
+                .ok_or_else(|| SharedStoreError::Decode {
                     entity: "run_status",
                     message: "waiting_approval row missing approval_id in status_detail_json"
                         .to_owned(),
@@ -77,7 +77,7 @@ pub(crate) fn decode_run_status(
         }
         "cancelled" => Ok(RunStatus::Cancelled),
         "timed_out" => Ok(RunStatus::TimedOut),
-        other => Err(StoreError::Decode {
+        other => Err(SharedStoreError::Decode {
             entity: "run_status",
             message: format!("unknown run status `{other}`"),
             source: None,
@@ -159,7 +159,7 @@ pub(crate) struct RunRow {
 }
 
 impl RunRow {
-    pub(crate) fn into_domain(self) -> Result<WorkflowRun, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRun, SharedStoreError> {
         let r = self;
         let limits: RunLimits = decode_json(r.limits_json, "workflow_run", "limits_json")?;
         let verify_command: Vec<String> =
@@ -168,13 +168,13 @@ impl RunRow {
             .workflow_revision
             .map(|rev| {
                 if rev < 1 {
-                    return Err(StoreError::Decode {
+                    return Err(SharedStoreError::Decode {
                         entity: "workflow_run",
                         message: format!("invalid workflow_revision: {rev}"),
                         source: None,
                     });
                 }
-                u32::try_from(rev).map_err(|_| StoreError::Decode {
+                u32::try_from(rev).map_err(|_| SharedStoreError::Decode {
                     entity: "workflow_run",
                     message: format!("invalid workflow_revision: {rev}"),
                     source: None,
@@ -205,10 +205,12 @@ impl RunRow {
             status: decode_run_status(&r.status, &r.status_detail_json)?,
             limits,
             transitions_count: decode_transitions_count(r.transitions_count)?,
-            active_seconds: u64::try_from(r.active_seconds).map_err(|_| StoreError::Decode {
-                entity: "workflow_run",
-                message: format!("negative active_seconds: {}", r.active_seconds),
-                source: None,
+            active_seconds: u64::try_from(r.active_seconds).map_err(|_| {
+                SharedStoreError::Decode {
+                    entity: "workflow_run",
+                    message: format!("negative active_seconds: {}", r.active_seconds),
+                    source: None,
+                }
             })?,
             cost_usd: CostUsd::try_from_micros(r.cost_usd)?,
             created_at: r.created_at,
@@ -218,8 +220,8 @@ impl RunRow {
     }
 }
 
-fn decode_transitions_count(raw: i32) -> Result<u32, StoreError> {
-    u32::try_from(raw).map_err(|_| StoreError::Decode {
+fn decode_transitions_count(raw: i32) -> Result<u32, SharedStoreError> {
+    u32::try_from(raw).map_err(|_| SharedStoreError::Decode {
         entity: "workflow_run",
         message: format!("negative transitions_count: {raw}"),
         source: None,
@@ -254,7 +256,7 @@ macro_rules! run_summary_query {
 pub(crate) use run_summary_query;
 
 impl RunSummaryRow {
-    pub(crate) fn into_domain(self) -> Result<RunSummary, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<RunSummary, SharedStoreError> {
         Ok(RunSummary {
             id: RunId::from_uuid(self.id),
             workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
@@ -290,7 +292,7 @@ pub(crate) struct TaskRow {
 }
 
 impl TaskRow {
-    pub(crate) fn into_domain(self) -> Result<WorkflowTask, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkflowTask, SharedStoreError> {
         let status = TaskStatus::from_str(self.status.as_str())?;
         let idempotency_policy = IdempotencyPolicy::from_str(self.idempotency_policy.as_str())?;
         let lease_owner = self
@@ -305,7 +307,7 @@ impl TaskRow {
             visit_index: u32::try_from(self.visit_index)
                 .ok()
                 .filter(|v| *v != 0)
-                .ok_or_else(|| StoreError::Decode {
+                .ok_or_else(|| SharedStoreError::Decode {
                     entity: "workflow_task",
                     message: format!("invalid visit_index: {}", self.visit_index),
                     source: None,
@@ -339,7 +341,7 @@ pub(crate) struct RevisionRow {
 }
 
 impl RevisionRow {
-    pub(crate) fn into_domain(self) -> Result<WorkspaceRevision, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkspaceRevision, SharedStoreError> {
         Ok(WorkspaceRevision {
             id: RevisionId::from_uuid(self.id),
             run_id: RunId::from_uuid(self.run_id),
@@ -372,7 +374,7 @@ pub(crate) struct ApprovalRow {
 }
 
 impl ApprovalRow {
-    pub(crate) fn into_domain(self) -> Result<ApprovalRequest, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<ApprovalRequest, SharedStoreError> {
         let status = ApprovalStatus::from_str(self.status.as_str())?;
         Ok(ApprovalRequest {
             id: ApprovalId::from_uuid(self.id),
@@ -406,9 +408,9 @@ pub(crate) struct EventRow {
 }
 
 impl EventRow {
-    pub(crate) fn into_domain(self) -> Result<RunEvent, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<RunEvent, SharedStoreError> {
         let event_type =
-            RunEventKind::parse(&self.event_type).ok_or_else(|| StoreError::Decode {
+            RunEventKind::parse(&self.event_type).ok_or_else(|| SharedStoreError::Decode {
                 entity: "run_event",
                 message: format!("unknown event_type: {}", self.event_type),
                 source: None,
@@ -437,7 +439,7 @@ pub(crate) struct ArtifactRow {
 }
 
 impl ArtifactRow {
-    pub(crate) fn into_domain(self) -> Result<Artifact, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<Artifact, SharedStoreError> {
         Ok(Artifact {
             id: ArtifactId::from_uuid(self.id),
             run_id: RunId::from_uuid(self.run_id),
@@ -462,7 +464,7 @@ pub(crate) struct ArtifactSliceRow {
 }
 
 impl ArtifactSliceRow {
-    pub(crate) fn into_domain(self) -> Result<ArtifactSlice, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<ArtifactSlice, SharedStoreError> {
         Ok(ArtifactSlice {
             run_id: RunId::from_uuid(self.run_id),
             task_id: TaskId::from_uuid(self.task_id),
@@ -487,8 +489,8 @@ pub(crate) struct ArtifactSummaryRow {
 }
 
 impl ArtifactSummaryRow {
-    pub(crate) fn into_domain(self) -> Result<ArtifactSummary, StoreError> {
-        let size_bytes = u64::try_from(self.size_bytes).map_err(|_| StoreError::Decode {
+    pub(crate) fn into_domain(self) -> Result<ArtifactSummary, SharedStoreError> {
+        let size_bytes = u64::try_from(self.size_bytes).map_err(|_| SharedStoreError::Decode {
             entity: "artifact_summary",
             message: format!("negative artifact size_bytes: {}", self.size_bytes),
             source: None,

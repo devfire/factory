@@ -4,8 +4,8 @@ use chrono::{DateTime, Utc};
 use factory_core::ids::WorkflowId;
 use factory_core::model::RunSummary;
 use factory_core::model::{
-    NodePosition, RunWorkflowSource, Viewport, Workflow, WorkflowDetail,
-    WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary,
+    NodePosition, RunWorkflowSource, Viewport, Workflow, WorkflowDetail, WorkflowLayout,
+    WorkflowRevision, WorkflowRevisionSummary,
 };
 use factory_dsl::WorkflowDef;
 use serde::{Deserialize, Serialize};

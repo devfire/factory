@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IntakeStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, WorkItemId};
 use factory_core::intake::{
@@ -26,7 +26,7 @@ impl WorkItemStore for PgStore {
         &self,
         item: &NewWorkItem,
         now: DateTime<Utc>,
-    ) -> Result<EnqueueOutcome, StoreError> {
+    ) -> Result<EnqueueOutcome, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let outcome = enqueue_work_item_tx(&mut tx, item, now).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -37,7 +37,7 @@ impl WorkItemStore for PgStore {
         &self,
         auth: &AuthContext,
         id: WorkItemId,
-    ) -> Result<WorkItem, StoreError> {
+    ) -> Result<WorkItem, IntakeStoreError> {
         sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items WHERE tenant_id = $1 AND id = $2"
         ))
@@ -46,15 +46,16 @@ impl WorkItemStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkItemNotFound(id))?
+        .ok_or(IntakeStoreError::WorkItemNotFound(id))?
         .into_domain()
+        .map_err(Into::into)
     }
 
     async fn list_work_items(
         &self,
         auth: &AuthContext,
         filter: &WorkItemFilter,
-    ) -> Result<Vec<WorkItem>, StoreError> {
+    ) -> Result<Vec<WorkItem>, IntakeStoreError> {
         let limit = i64::from(filter.limit.clamp(1, MAX_WORK_ITEMS_PAGE_QUERY));
         // Empty status list means every status; otherwise match any of them.
         let statuses: Option<Vec<String>> = (!filter.statuses.is_empty()).then(|| {
@@ -93,7 +94,9 @@ impl WorkItemStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(WorkItemRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn update_work_item(
@@ -102,7 +105,7 @@ impl WorkItemStore for PgStore {
         id: WorkItemId,
         patch: &WorkItemPatch,
         now: DateTime<Utc>,
-    ) -> Result<WorkItem, StoreError> {
+    ) -> Result<WorkItem, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let current = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items \
@@ -113,7 +116,7 @@ impl WorkItemStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkItemNotFound(id))?
+        .ok_or(IntakeStoreError::WorkItemNotFound(id))?
         .into_domain()?;
 
         let priority = patch.priority.unwrap_or(current.priority);
@@ -138,7 +141,7 @@ impl WorkItemStore for PgStore {
         auth: &AuthContext,
         id: WorkItemId,
         now: DateTime<Utc>,
-    ) -> Result<WorkItem, StoreError> {
+    ) -> Result<WorkItem, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let current = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items \
@@ -149,11 +152,11 @@ impl WorkItemStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkItemNotFound(id))?
+        .ok_or(IntakeStoreError::WorkItemNotFound(id))?
         .into_domain()?;
 
         if !current.status.is_cancellable() {
-            return Err(StoreError::WorkItemConflict {
+            return Err(IntakeStoreError::WorkItemConflict {
                 reason: format!(
                     "work item {id} in status `{}` cannot be cancelled",
                     current.status.as_str()
@@ -172,7 +175,14 @@ impl WorkItemStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .into_domain()?;
-        sync_outbox_tx(&mut tx, auth.tenant_id, id, &updated.source_kind, updated.external_issue_number).await?;
+        sync_outbox_tx(
+            &mut tx,
+            auth.tenant_id,
+            id,
+            &updated.source_kind,
+            updated.external_issue_number,
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(updated)
     }
@@ -182,7 +192,7 @@ impl WorkItemStore for PgStore {
         auth: &AuthContext,
         id: WorkItemId,
         now: DateTime<Utc>,
-    ) -> Result<WorkItem, StoreError> {
+    ) -> Result<WorkItem, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Peek without locking to learn the repository and workflow, then
         // run the enqueue preconditions (repository FOR SHARE first, per
@@ -199,10 +209,10 @@ impl WorkItemStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkItemNotFound(id))?
+        .ok_or(IntakeStoreError::WorkItemNotFound(id))?
         .into_domain()?;
         if !peeked.status.is_retryable() {
-            return Err(StoreError::WorkItemConflict {
+            return Err(IntakeStoreError::WorkItemConflict {
                 reason: format!(
                     "work item {id} in status `{}` cannot be retried",
                     peeked.status.as_str()
@@ -220,7 +230,7 @@ impl WorkItemStore for PgStore {
         )
         .await?
         {
-            return Err(StoreError::WorkItemConflict {
+            return Err(IntakeStoreError::WorkItemConflict {
                 reason: "tenant reached max active work items".to_owned(),
             });
         }
@@ -234,11 +244,11 @@ impl WorkItemStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkItemNotFound(id))?
+        .ok_or(IntakeStoreError::WorkItemNotFound(id))?
         .into_domain()?;
 
         if !current.status.is_retryable() {
-            return Err(StoreError::WorkItemConflict {
+            return Err(IntakeStoreError::WorkItemConflict {
                 reason: format!(
                     "work item {id} in status `{}` cannot be retried",
                     current.status.as_str()
@@ -274,13 +284,20 @@ impl WorkItemStore for PgStore {
         .map_err(map_sqlx_err)?;
 
         let Some(row) = updated else {
-            return Err(StoreError::WorkItemConflict {
+            return Err(IntakeStoreError::WorkItemConflict {
                 reason: "an active work item already exists for the same deduplication key"
                     .to_owned(),
             });
         };
         let item = row.into_domain()?;
-        sync_outbox_tx(&mut tx, auth.tenant_id, id, &item.source_kind, item.external_issue_number).await?;
+        sync_outbox_tx(
+            &mut tx,
+            auth.tenant_id,
+            id,
+            &item.source_kind,
+            item.external_issue_number,
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(item)
     }
@@ -289,7 +306,7 @@ impl WorkItemStore for PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<DispatchCandidate>, StoreError> {
+    ) -> Result<Vec<DispatchCandidate>, IntakeStoreError> {
         self.list_dispatch_candidates_inner(now, limit).await
     }
 
@@ -298,12 +315,15 @@ impl WorkItemStore for PgStore {
         candidate: &DispatchCandidate,
         base_commit_sha: &CommitSha,
         now: DateTime<Utc>,
-    ) -> Result<DispatchOutcome, StoreError> {
+    ) -> Result<DispatchOutcome, IntakeStoreError> {
         self.dispatch_work_item_inner(candidate, base_commit_sha, now)
             .await
     }
 
-    async fn next_dispatch_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError> {
+    async fn next_dispatch_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, IntakeStoreError> {
         let millis: Option<i64> = sqlx::query_scalar(
             "SELECT (EXTRACT(EPOCH FROM MIN(next_dispatch_at) - $1) * 1000)::BIGINT \
              FROM work_items WHERE status = 'queued' AND next_dispatch_at > $1",
@@ -322,7 +342,7 @@ impl WorkItemStore for PgStore {
         next_dispatch_at: DateTime<Utc>,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         self.defer_dispatch_retry_inner(tenant_id, id, next_dispatch_at, reason, now)
             .await
     }
@@ -333,7 +353,7 @@ impl WorkItemStore for PgStore {
         id: WorkItemId,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         self.fail_dispatch_permanent_inner(tenant_id, id, reason, now)
             .await
     }

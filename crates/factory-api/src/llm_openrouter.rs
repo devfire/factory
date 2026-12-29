@@ -14,7 +14,6 @@ use factory_core::llm_provider::{
 use serde::Deserialize;
 use url::Url;
 
-
 const AUTH_URL: &str = "https://openrouter.ai/auth";
 const KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const KEY_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -67,9 +66,9 @@ impl OpenRouterEnrollment {
         })
         .user_agent("factory")
         .build()
-            .map_err(|_| LlmLoginError::ExchangeFailed {
-                reason: "failed to build HTTP client".to_owned(),
-            })?;
+        .map_err(|_| LlmLoginError::ExchangeFailed {
+            reason: "failed to build HTTP client".to_owned(),
+        })?;
         Ok(Self {
             client,
             keys_url: KEYS_URL.to_owned(),

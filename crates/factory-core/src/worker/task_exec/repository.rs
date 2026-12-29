@@ -24,7 +24,12 @@ pub(super) async fn resolve_repository_grant(
     let grant = store
         .repository_grant(claimed.tenant_id, repository_id)
         .await
-        .map_err(|err| err.as_harness_error("cannot use the run's repository"))?;
+        .map_err(|err| {
+            HarnessError::launch_failed(
+                format!("cannot use the run's repository: {err}"),
+                err.is_transient(),
+            )
+        })?;
     req.repository = Some(grant);
     Ok(())
 }

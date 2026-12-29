@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{LlmProviderStoreError, SharedStoreError};
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{
     LlmProviderConnection, LlmProviderKind, LlmProviderPatch, LlmProviderStore,
@@ -30,8 +30,8 @@ pub(crate) const PREFIXED_CONNECTION_COLUMNS: &str = "c.id, c.tenant_id, c.kind,
 pub(crate) fn parse_llm_kind(
     entity: &'static str,
     kind: &str,
-) -> Result<LlmProviderKind, StoreError> {
-    LlmProviderKind::parse(kind).map_err(|e| StoreError::Decode {
+) -> Result<LlmProviderKind, SharedStoreError> {
+    LlmProviderKind::parse(kind).map_err(|e| SharedStoreError::Decode {
         entity,
         message: e.to_string(),
         source: Some(Box::new(e)),
@@ -62,7 +62,7 @@ pub(crate) struct ConnectionRow {
 }
 
 impl ConnectionRow {
-    pub(crate) fn into_connection(self) -> Result<LlmProviderConnection, StoreError> {
+    pub(crate) fn into_connection(self) -> Result<LlmProviderConnection, SharedStoreError> {
         Ok(LlmProviderConnection {
             id: self.id,
             tenant_id: self.tenant_id,
@@ -94,7 +94,7 @@ pub(crate) async fn insert_audit_tx(
     llm_provider_id: Option<Uuid>,
     action: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "INSERT INTO llm_provider_audit_events \
          (tenant_id, actor_user_id, llm_provider_id, action, created_at) \
@@ -118,7 +118,7 @@ impl LlmProviderStore for PgStore {
         auth: &AuthContext,
         new: &NewLlmProviderConnection,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError> {
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError> {
         auth.require_admin("inserting LLM provider connections")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row = sqlx::query_as::<_, ConnectionRow>(
@@ -156,7 +156,7 @@ impl LlmProviderStore for PgStore {
         )
         .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_connection()
+        row.into_connection().map_err(Into::into)
     }
 
     async fn update_connection_secret(
@@ -165,7 +165,7 @@ impl LlmProviderStore for PgStore {
         id: Uuid,
         secret: &factory_core::llm_provider::ReloginSecret,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError> {
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError> {
         let secret_encrypted = secret.secret_encrypted.clone();
         let key_id = secret.key_id.clone();
         let provider_expires_at = secret.provider_expires_at;
@@ -190,7 +190,7 @@ impl LlmProviderStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some(row) = row else {
-            return Err(StoreError::LlmProviderNotFound(id));
+            return Err(LlmProviderStoreError::LlmProviderNotFound(id));
         };
         insert_audit_tx(
             &mut tx,
@@ -202,14 +202,14 @@ impl LlmProviderStore for PgStore {
         )
         .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_connection()
+        row.into_connection().map_err(Into::into)
     }
 
     async fn get_connection(
         &self,
         auth: &AuthContext,
         id: Uuid,
-    ) -> Result<Option<LlmProviderConnection>, StoreError> {
+    ) -> Result<Option<LlmProviderConnection>, LlmProviderStoreError> {
         let row = sqlx::query_as::<_, ConnectionRow>(&format!(
             "SELECT {CONNECTION_COLUMNS} FROM llm_providers WHERE tenant_id = $1 AND id = $2"
         ))
@@ -218,13 +218,15 @@ impl LlmProviderStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        row.map(ConnectionRow::into_connection).transpose()
+        row.map(ConnectionRow::into_connection)
+            .transpose()
+            .map_err(Into::into)
     }
 
     async fn list_connections(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+    ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError> {
         let rows = sqlx::query_as::<_, ConnectionRow>(&format!(
             "SELECT {CONNECTION_COLUMNS} FROM llm_providers \
                  WHERE tenant_id = $1 ORDER BY created_at, id LIMIT $2"
@@ -235,7 +237,7 @@ impl LlmProviderStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter()
-            .map(ConnectionRow::into_connection)
+            .map(|row| row.into_connection().map_err(Into::into))
             .collect()
     }
 
@@ -245,7 +247,7 @@ impl LlmProviderStore for PgStore {
         id: Uuid,
         patch: &LlmProviderPatch,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError> {
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError> {
         auth.require_admin("updating LLM provider connections")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let current = sqlx::query_as::<_, ConnectionRow>(&format!(
@@ -258,7 +260,7 @@ impl LlmProviderStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some(current) = current else {
-            return Err(StoreError::LlmProviderNotFound(id));
+            return Err(LlmProviderStoreError::LlmProviderNotFound(id));
         };
         let display_name = patch
             .display_name
@@ -305,7 +307,7 @@ impl LlmProviderStore for PgStore {
         .map_err(map_sqlx_err)?;
         insert_audit_tx(&mut tx, auth.tenant_id, auth.user_id, Some(id), action, now).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_connection()
+        row.into_connection().map_err(Into::into)
     }
 
     async fn delete_connection(
@@ -313,7 +315,7 @@ impl LlmProviderStore for PgStore {
         auth: &AuthContext,
         id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, LlmProviderStoreError> {
         auth.require_admin("disconnecting LLM provider connections")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let deleted = sqlx::query("DELETE FROM llm_providers WHERE tenant_id = $1 AND id = $2")
@@ -340,7 +342,7 @@ impl LlmProviderStore for PgStore {
     async fn create_llm_auth_request(
         &self,
         request: &factory_core::llm_provider::NewLlmAuthRequest,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), LlmProviderStoreError> {
         self.create_llm_auth_request_inner(request).await
     }
 
@@ -349,7 +351,8 @@ impl LlmProviderStore for PgStore {
         auth: &AuthContext,
         state_sha256: &factory_core::ids::Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<factory_core::llm_provider::ConsumedLlmAuthRequest>, StoreError> {
+    ) -> Result<Option<factory_core::llm_provider::ConsumedLlmAuthRequest>, LlmProviderStoreError>
+    {
         self.consume_llm_auth_request_inner(auth, state_sha256, now)
             .await
     }
@@ -358,7 +361,7 @@ impl LlmProviderStore for PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, LlmProviderStoreError> {
         self.purge_expired_llm_auth_requests_inner(now, limit).await
     }
 
@@ -366,7 +369,7 @@ impl LlmProviderStore for PgStore {
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
-    ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, StoreError> {
+    ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, LlmProviderStoreError> {
         self.list_workflow_bindings_inner(auth, workflow_id).await
     }
 
@@ -376,7 +379,7 @@ impl LlmProviderStore for PgStore {
         workflow_id: Uuid,
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<factory_core::llm_provider::LlmProviderBinding, StoreError> {
+    ) -> Result<factory_core::llm_provider::LlmProviderBinding, LlmProviderStoreError> {
         self.bind_workflow_llm_provider_inner(auth, workflow_id, llm_provider_id, now)
             .await
     }
@@ -387,7 +390,7 @@ impl LlmProviderStore for PgStore {
         workflow_id: Uuid,
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, LlmProviderStoreError> {
         self.unbind_workflow_llm_provider_inner(auth, workflow_id, llm_provider_id, now)
             .await
     }
@@ -398,7 +401,7 @@ impl LlmProviderStore for PgStore {
         workflow_id: Uuid,
         llm_provider_ids: &[Uuid],
         now: DateTime<Utc>,
-    ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, StoreError> {
+    ) -> Result<Vec<factory_core::llm_provider::LlmProviderBinding>, LlmProviderStoreError> {
         self.replace_workflow_bindings_inner(auth, workflow_id, llm_provider_ids, now)
             .await
     }
@@ -408,11 +411,8 @@ impl LlmProviderStore for PgStore {
         tenant_id: Uuid,
         workflow_id: Option<Uuid>,
         run_id: Uuid,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError> {
+    ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError> {
         self.load_execution_connections_inner(tenant_id, workflow_id, run_id)
             .await
     }
 }
-
-
-

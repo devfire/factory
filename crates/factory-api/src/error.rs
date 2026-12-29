@@ -2,7 +2,10 @@ use std::fmt;
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use factory_core::error::StoreError;
+use factory_core::error::{
+    IdentityStoreError, IntakeStoreError, LlmProviderStoreError, McpStoreError,
+    RepositoryStoreError, RunStoreError, SharedStoreError, SkillStoreError, StoreError,
+};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 use utoipa::ToSchema;
@@ -400,6 +403,29 @@ impl From<StoreError> for ApiError {
         Self::from_store(err, None)
     }
 }
+
+macro_rules! api_from_area {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for ApiError {
+                fn from(err: $ty) -> Self {
+                    Self::from_store(StoreError::from(err), None)
+                }
+            }
+        )*
+    };
+}
+
+api_from_area!(
+    IdentityStoreError,
+    RepositoryStoreError,
+    IntakeStoreError,
+    RunStoreError,
+    LlmProviderStoreError,
+    SkillStoreError,
+    McpStoreError,
+    SharedStoreError
+);
 
 impl From<AuthError> for ApiError {
     fn from(err: AuthError) -> Self {

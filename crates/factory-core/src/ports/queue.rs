@@ -1,6 +1,6 @@
 //! Read-only view of the shared task queue, for operational metrics.
 
-use crate::error::StoreError;
+use crate::error::SharedStoreError;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
@@ -20,5 +20,5 @@ pub struct QueueStats {
 /// Queue inspection port, separate from `RunStore` so only metrics depend on it.
 #[async_trait]
 pub trait QueueStatsStore: Send + Sync + 'static {
-    async fn queue_stats(&self, now: DateTime<Utc>) -> Result<QueueStats, StoreError>;
+    async fn queue_stats(&self, now: DateTime<Utc>) -> Result<QueueStats, SharedStoreError>;
 }

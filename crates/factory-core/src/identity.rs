@@ -15,7 +15,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::{IdentityStoreError, SharedStoreError};
 use crate::ids::Sha256Hex;
 
 /// Identity provider kinds. Persisted as TEXT so new providers need no migration.
@@ -172,12 +172,12 @@ impl AuthContext {
     /// Fails closed unless the caller's tenant role is admin/owner.
     ///
     /// # Errors
-    /// Returns [`StoreError::Forbidden`] for member-role callers.
-    pub fn require_admin(&self, action: &str) -> Result<(), StoreError> {
+    /// Returns [`SharedStoreError::Forbidden`] for member-role callers.
+    pub fn require_admin(&self, action: &str) -> Result<(), SharedStoreError> {
         if self.role.is_admin() {
             Ok(())
         } else {
-            Err(StoreError::Forbidden {
+            Err(SharedStoreError::Forbidden {
                 reason: format!("{action} requires tenant admin role"),
             })
         }
@@ -352,23 +352,23 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         identity: &ExternalIdentity,
         groups: &[GroupSync],
         now: DateTime<Utc>,
-    ) -> Result<SyncOutcome, StoreError>;
+    ) -> Result<SyncOutcome, IdentityStoreError>;
 
     /// Resolves a non-expired, non-revoked session by token hash.
     async fn resolve_session(
         &self,
         token_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ResolvedSession>, StoreError>;
+    ) -> Result<Option<ResolvedSession>, IdentityStoreError>;
 
-    async fn create_session(&self, session: &NewSession) -> Result<(), StoreError>;
+    async fn create_session(&self, session: &NewSession) -> Result<(), IdentityStoreError>;
 
     /// Marks a session revoked at `now`. No-op if absent.
     async fn revoke_session(
         &self,
         token_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IdentityStoreError>;
 
     /// Rotates a session to another tenant of the same user: verifies the
     /// membership, revokes `old`, inserts `new`. Errors if not a member.
@@ -381,25 +381,26 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         old_token_sha256: &Sha256Hex,
         new_session: &NewSession,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IdentityStoreError>;
 
-    async fn create_auth_request(&self, request: &NewAuthRequest) -> Result<(), StoreError>;
+    async fn create_auth_request(&self, request: &NewAuthRequest)
+    -> Result<(), IdentityStoreError>;
 
     /// Atomically deletes and returns the auth request if still valid at `now`.
     async fn consume_auth_request(
         &self,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ConsumedAuthRequest>, StoreError>;
+    ) -> Result<Option<ConsumedAuthRequest>, IdentityStoreError>;
 
     /// Persists a device code. Errors on `user_code` conflict (caller retries
     /// with a fresh code).
-    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), StoreError>;
+    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), IdentityStoreError>;
 
     async fn get_device_code_by_user_code(
         &self,
         user_code: &str,
-    ) -> Result<Option<DeviceCodeInfo>, StoreError>;
+    ) -> Result<Option<DeviceCodeInfo>, IdentityStoreError>;
 
     /// Marks a device code authorized by (user, tenant). False if the code is
     /// unknown, expired, already authorized, or already consumed: the first
@@ -410,7 +411,7 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         user_id: Uuid,
         tenant_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, IdentityStoreError>;
 
     /// Polls a device code. On `Authorized`, persists `new_session` (with the
     /// tenant recorded at approval time) and marks the code consumed, in one
@@ -420,19 +421,19 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         device_code_sha256: &Sha256Hex,
         new_session: &NewSession,
         now: DateTime<Utc>,
-    ) -> Result<DevicePoll, StoreError>;
+    ) -> Result<DevicePoll, IdentityStoreError>;
 
     /// Lists a user's tenant memberships (role order: owner, admin, member).
     async fn list_user_tenants(
         &self,
         user_id: Uuid,
-    ) -> Result<Vec<TenantMembershipInfo>, StoreError>;
+    ) -> Result<Vec<TenantMembershipInfo>, IdentityStoreError>;
 
     /// Offline break-glass grant: upserts user+identity for
     /// (`provider`, `subject`) and grants `role` in the tenant named by slug
     /// or UUID. Returns the user id. Used before any login exists, so the
     /// identity's login snapshot starts empty. An unknown tenant is
-    /// [`StoreError::TenantNotFound`]. Replaces any existing membership and,
+    /// [`IdentityStoreError::TenantNotFound`]. Replaces any existing membership and,
     /// in group tenants, outlives later login syncs.
     async fn grant_tenant_access(
         &self,
@@ -441,7 +442,7 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         subject: &str,
         role: TenantRole,
         now: DateTime<Utc>,
-    ) -> Result<Uuid, StoreError>;
+    ) -> Result<Uuid, IdentityStoreError>;
 
     /// Admin-only (re-checked vs `tenant_memberships`): revoke target's live
     /// sessions in actor's tenant; returns count. Non-admin/self = `Forbidden`.
@@ -450,7 +451,7 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         actor: &AuthContext,
         target_user_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<u64, StoreError>;
+    ) -> Result<u64, IdentityStoreError>;
 
     /// Admin-only: newest-first membership audit events for the actor's tenant.
     ///
@@ -461,7 +462,7 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         actor: &AuthContext,
         limit: u32,
         after: Option<MembershipAuditCursor>,
-    ) -> Result<Vec<MembershipAuditEvent>, StoreError>;
+    ) -> Result<Vec<MembershipAuditEvent>, IdentityStoreError>;
 
     /// Deletes expired sessions/auth-requests/device-codes (bounded), returning
     /// the number of sessions removed.
@@ -469,7 +470,7 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError>;
+    ) -> Result<u64, IdentityStoreError>;
 
     /// Creates (or updates) a local username/password account: upserts the
     /// `provider = "local"` identity + personal tenant (owner) exactly like
@@ -486,11 +487,14 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<SyncOutcome, StoreError>;
+    ) -> Result<SyncOutcome, IdentityStoreError>;
 
     /// Returns the stored Argon2id PHC hash for a normalized local
     /// `username`, or `None` if no such enabled local account exists.
-    async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError>;
+    async fn local_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, IdentityStoreError>;
 
     /// Creates the local account only if no such username exists, returning
     /// whether this call inserted it. Unlike `upsert_local_user` it never
@@ -502,10 +506,10 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, IdentityStoreError>;
 
     /// Whether any local account exists (startup provisioning only
     /// auto-generates a password when this is `false`, so restarts never
     /// rotate or re-log the credential).
-    async fn has_local_user(&self) -> Result<bool, StoreError>;
+    async fn has_local_user(&self) -> Result<bool, IdentityStoreError>;
 }

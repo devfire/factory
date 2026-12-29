@@ -125,8 +125,8 @@ impl IpCidr {
         if prefix_len > max_prefix {
             return Err(IpCidrParseError(value.to_owned()));
         }
-        let net = ipnet::IpNet::new(ip, prefix_len)
-            .map_err(|_| IpCidrParseError(value.to_owned()))?;
+        let net =
+            ipnet::IpNet::new(ip, prefix_len).map_err(|_| IpCidrParseError(value.to_owned()))?;
         // Store the truncated network so equality matches the masked
         // representation the hand-written parser produced.
         let net = ipnet::IpNet::new(net.network(), prefix_len)

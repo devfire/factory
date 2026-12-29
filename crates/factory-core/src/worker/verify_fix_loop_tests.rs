@@ -2,7 +2,7 @@ mod store;
 
 use store::InMemoryLoopStore;
 
-use crate::error::{HarnessError, StoreError};
+use crate::error::{HarnessError, RunStoreError};
 use crate::identity::AuthContext;
 use crate::ids::{
     ArtifactId, AttemptId, ExternalExecutionId, LeaseEpoch, RelativeArtifactPath, RevisionId,

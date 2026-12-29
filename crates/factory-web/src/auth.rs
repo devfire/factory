@@ -369,9 +369,7 @@ pub(crate) async fn authenticate_request(
 
 /// A session-store outage is not a sign-out: answer 503 so page fetches
 /// retry it instead of concluding the session is gone.
-pub(crate) fn session_store_unavailable(
-    err: &factory_core::error::StoreError,
-) -> Response {
+pub(crate) fn session_store_unavailable(err: &factory_core::error::StoreError) -> Response {
     tracing::error!(error = %err, "ui session lookup failed");
     ApiError::service_unavailable("session lookup failed; try again").into_response()
 }

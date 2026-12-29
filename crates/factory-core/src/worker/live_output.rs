@@ -9,7 +9,7 @@ use tracing::warn;
 
 use super::WorkerDeps;
 use super::commit::claimed_fence;
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::ids::AttemptId;
 use crate::model::{
     ClaimedTask, HarnessCommand, MAX_LIVE_OUTPUT_BYTES, OUTPUT_SKIPPED_MARKER, OutputChunk,
@@ -117,7 +117,7 @@ async fn write_output(
         {
             Ok(()) => {}
             // Another worker owns the task now.
-            Err(StoreError::StaleLease { .. }) => return,
+            Err(RunStoreError::StaleLease { .. }) => return,
             Err(err) => warn!(error = %err, "failed to store live output"),
         }
     }

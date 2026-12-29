@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IntakeStoreError;
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::ids::{IdempotencyKey, WorkItemId};
 use factory_core::intake::{MAX_ACTIVE_WORK_ITEMS_PER_TENANT, WorkItemStore};
@@ -121,7 +121,7 @@ async fn retry_respects_cap_and_live_repo_and_workflow(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::WorkItemConflict { .. }),
+        matches!(err, IntakeStoreError::WorkItemConflict { .. }),
         "expected cap conflict, got {err:?}"
     );
 
@@ -135,7 +135,7 @@ async fn retry_respects_cap_and_live_repo_and_workflow(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::WorkflowArchived(_)),
+        matches!(err, IntakeStoreError::WorkflowArchived(_)),
         "expected archived workflow, got {err:?}"
     );
 
@@ -146,7 +146,7 @@ async fn retry_respects_cap_and_live_repo_and_workflow(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::RepositoryNotFound(_)),
+        matches!(err, IntakeStoreError::RepositoryNotFound(_)),
         "expected archived repository, got {err:?}"
     );
 }

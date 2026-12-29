@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::ReadinessCheck;
 use factory_api::auth::hash_session_token;
-use factory_core::error::StoreError;
+use factory_core::error::{RunStoreError, StoreError};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind,
 };
@@ -41,11 +41,11 @@ pub struct FixtureStore {
 }
 
 impl FixtureStore {
-    fn check_tenant(&self, auth: &AuthContext) -> Result<(), StoreError> {
+    fn check_tenant(&self, auth: &AuthContext) -> Result<(), RunStoreError> {
         if self.run.tenant_id == auth.tenant_id {
             Ok(())
         } else {
-            Err(StoreError::RunNotFound(self.run.id))
+            Err(RunStoreError::RunNotFound(self.run.id))
         }
     }
 }
@@ -58,7 +58,7 @@ impl RunControlStore for FixtureStore {
         _: &IdempotencyKey,
         _: &CreateRunRequest,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
         unimplemented!()
     }
 
@@ -70,19 +70,23 @@ impl RunControlStore for FixtureStore {
         _: ApprovalId,
         _: &ApprovalDecision,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError> {
         unimplemented!()
     }
 }
 
 #[async_trait]
 impl RunQueryStore for FixtureStore {
-    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
+    async fn get_run(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<WorkflowRun, RunStoreError> {
         self.check_tenant(auth)?;
         if run_id == self.run.id {
             Ok(self.run.clone())
         } else {
-            Err(StoreError::RunNotFound(run_id))
+            Err(RunStoreError::RunNotFound(run_id))
         }
     }
 
@@ -91,7 +95,7 @@ impl RunQueryStore for FixtureStore {
         auth: &AuthContext,
         _: u32,
         _: Option<factory_core::ports::RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         Ok(if self.run.tenant_id == auth.tenant_id {
             vec![self.run.clone()]
         } else {
@@ -105,7 +109,7 @@ impl RunQueryStore for FixtureStore {
         _: factory_core::ids::WorkflowId,
         _: u32,
         _: Option<factory_core::ports::RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         unimplemented!()
     }
 
@@ -114,7 +118,7 @@ impl RunQueryStore for FixtureStore {
         _: &AuthContext,
         _: &Sha256Hex,
         _: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         unimplemented!()
     }
 
@@ -122,7 +126,7 @@ impl RunQueryStore for FixtureStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<WorkflowTask>, StoreError> {
+    ) -> Result<Vec<WorkflowTask>, RunStoreError> {
         self.check_tenant(auth)?;
         Ok(if run_id == self.run.id {
             vec![self.task.clone()]
@@ -135,7 +139,7 @@ impl RunQueryStore for FixtureStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<TaskAttempt>, StoreError> {
+    ) -> Result<Vec<TaskAttempt>, RunStoreError> {
         self.check_tenant(auth)?;
         let _ = &run_id;
         Ok(Vec::new())
@@ -145,7 +149,7 @@ impl RunQueryStore for FixtureStore {
         &self,
         auth: &AuthContext,
         _: RunId,
-    ) -> Result<Option<ApprovalRequest>, StoreError> {
+    ) -> Result<Option<ApprovalRequest>, RunStoreError> {
         self.check_tenant(auth)?;
         Ok(None)
     }
@@ -156,7 +160,7 @@ impl RunQueryStore for FixtureStore {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         self.check_tenant(auth)?;
         if run_id != self.run.id {
             return Ok(Vec::new());
@@ -175,7 +179,7 @@ impl RunQueryStore for FixtureStore {
         auth: &AuthContext,
         run_id: RunId,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         let mut events = self.list_events(auth, run_id, 0, u32::MAX).await?;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(events.split_off(events.len().saturating_sub(limit)))
@@ -188,19 +192,19 @@ impl ArtifactStore for FixtureStore {
         &self,
         auth: &AuthContext,
         artifact_id: ArtifactId,
-    ) -> Result<Artifact, StoreError> {
+    ) -> Result<Artifact, RunStoreError> {
         self.check_tenant(auth)?;
         if artifact_id == self.artifact.id {
             Ok(self.artifact.clone())
         } else {
-            Err(StoreError::ArtifactNotFound(artifact_id))
+            Err(RunStoreError::ArtifactNotFound(artifact_id))
         }
     }
     async fn list_artifact_summaries(
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<ArtifactSummary>, StoreError> {
+    ) -> Result<Vec<ArtifactSummary>, RunStoreError> {
         self.check_tenant(auth)?;
         Ok(if run_id == self.run.id {
             vec![ArtifactSummary {

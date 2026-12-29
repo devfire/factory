@@ -302,7 +302,7 @@ impl Worker {
                     metrics::counter!("factory_worker_claim_errors_total").increment(1);
                     if !err.is_transient() {
                         error!(error = %err, "claim_next_task failed fatally; stopping worker loop");
-                        fatal_err = Some(err);
+                        fatal_err = Some(err.into());
                         break;
                     }
                     // Transient failures never stop the worker: an outage
@@ -405,6 +405,7 @@ impl Worker {
             .store
             .sweep_maintenance(self.deps.clock.now(), 50)
             .await
+            .map_err(Into::into)
     }
 
     /// Claims and executes at most one ready task (useful in tests and single-shot CLI runs).

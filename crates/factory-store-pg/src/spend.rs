@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{AttemptId, RunId, TaskId};
 use factory_core::model::{CostUsd, RunEventKind};
 use uuid::Uuid;
@@ -19,16 +19,18 @@ impl PgStore {
         cost_usd: CostUsd,
         llm_debits: &[(Uuid, CostUsd)],
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         // Aggregate per connection; `BTreeMap` order also gives concurrent
         // debits one lock order over `llm_providers` rows.
         let mut per_connection: BTreeMap<Uuid, CostUsd> = BTreeMap::new();
         for &(connection_id, cost) in llm_debits {
             let total = per_connection.entry(connection_id).or_insert(CostUsd::ZERO);
-            *total = total.checked_add(cost).ok_or_else(|| StoreError::Backend {
-                message: format!("llm debit overflow for connection {connection_id}"),
-                source: None,
-            })?;
+            *total = total
+                .checked_add(cost)
+                .ok_or_else(|| RunStoreError::Backend {
+                    message: format!("llm debit overflow for connection {connection_id}"),
+                    source: None,
+                })?;
         }
         per_connection.retain(|_, cost| !cost.is_zero());
         if cost_usd.is_zero() && per_connection.is_empty() {
@@ -112,6 +114,6 @@ impl PgStore {
             .map_err(map_sqlx_err)?;
         }
 
-        tx.commit().await.map_err(map_sqlx_err)
+        tx.commit().await.map_err(|e| map_sqlx_err(e).into())
     }
 }

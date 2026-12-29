@@ -3,10 +3,10 @@
 use super::WorkerDeps;
 use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::ids::RelativeArtifactPath;
 use crate::model::{
     AttemptErrorKind, AttemptStatus, ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus,
 };
-use crate::ids::RelativeArtifactPath;
 use crate::ports::{FinishAttemptRequest, NewArtifact, ScheduleRetryTransition};
 use crate::worker::commit::{claimed_fence, fail_claimed, retry_transient_commit};
 use crate::worker::failure_report::FailureEvidence;
@@ -77,9 +77,8 @@ pub(super) async fn handle_harness_error(
     // Captured output rides on the error (#334.2): a resource-limit
     // breach must not discard the step's stdout/stderr/exit code.
     let output = herr.output.as_deref();
-    let has_output = output.is_some_and(|o| {
-        o.exit_code.is_some() || !o.stdout.is_empty() || !o.stderr.is_empty()
-    });
+    let has_output = output
+        .is_some_and(|o| o.exit_code.is_some() || !o.stdout.is_empty() || !o.stderr.is_empty());
     let evidence = (ctx.effective_command.is_some() || has_output).then_some(FailureEvidence {
         exit_code: output.and_then(|o| o.exit_code),
         stdout: output.map_or("", |o| o.stdout.as_str()),

@@ -8,7 +8,7 @@ use super::{
     InMemoryIdentityStore, Inner, LocalCredential, SessionRec, backend, push_audit,
     upsert_personal_tenant,
 };
-use crate::error::StoreError;
+use crate::error::{IdentityStoreError, SharedStoreError};
 use crate::identity::{AuthContext, ExternalIdentity, NewSession, TenantRole};
 use crate::identity_admin::{
     IdentityAdminStore, LocalUser, MembershipChange, PasswordChange, RemovedMembership,
@@ -16,8 +16,8 @@ use crate::identity_admin::{
 };
 
 impl Inner {
-    fn member(&self, tenant_id: Uuid, user_id: Uuid) -> Result<TenantMember, StoreError> {
-        let missing = StoreError::IdentityNotFound("tenant member");
+    fn member(&self, tenant_id: Uuid, user_id: Uuid) -> Result<TenantMember, IdentityStoreError> {
+        let missing = IdentityStoreError::IdentityNotFound("tenant member");
         let Some(role) = self.memberships.get(&(tenant_id, user_id)).copied() else {
             return Err(missing);
         };
@@ -80,7 +80,7 @@ impl Inner {
         user_id: Uuid,
         current: Option<TenantRole>,
         new: Option<TenantRole>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         let tenant_id = actor.tenant_id;
         check_membership_change(&MembershipChange {
             actor_role: self.role_in(tenant_id, actor.user_id),
@@ -93,11 +93,11 @@ impl Inner {
         })
     }
 
-    fn require_current_admin(&self, actor: &AuthContext) -> Result<(), StoreError> {
+    fn require_current_admin(&self, actor: &AuthContext) -> Result<(), SharedStoreError> {
         if self.role_in(actor.tenant_id, actor.user_id).is_admin() {
             Ok(())
         } else {
-            Err(StoreError::Forbidden {
+            Err(SharedStoreError::Forbidden {
                 reason: "managing memberships requires tenant admin role".to_owned(),
             })
         }
@@ -126,11 +126,11 @@ impl Inner {
         count
     }
 
-    fn local_user(&self, username: &str) -> Result<LocalUser, StoreError> {
+    fn local_user(&self, username: &str) -> Result<LocalUser, IdentityStoreError> {
         self.local_credentials
             .get(username)
             .map(|c| local_user(username, c))
-            .ok_or(StoreError::IdentityNotFound("local user"))
+            .ok_or(IdentityStoreError::IdentityNotFound("local user"))
     }
 
     fn audit_account(
@@ -169,14 +169,17 @@ fn local_user(username: &str, credential: &LocalCredential) -> LocalUser {
 }
 
 impl InMemoryIdentityStore {
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, StoreError> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, SharedStoreError> {
         self.inner.lock().map_err(|_| backend("lock poisoned"))
     }
 }
 
 #[async_trait]
 impl IdentityAdminStore for InMemoryIdentityStore {
-    async fn list_members(&self, actor: &AuthContext) -> Result<Vec<TenantMember>, StoreError> {
+    async fn list_members(
+        &self,
+        actor: &AuthContext,
+    ) -> Result<Vec<TenantMember>, IdentityStoreError> {
         let inner = self.lock()?;
         inner.require_current_admin(actor)?;
         let mut out = inner
@@ -207,7 +210,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         role: TenantRole,
         allow_personal: bool,
         now: DateTime<Utc>,
-    ) -> Result<TenantMember, StoreError> {
+    ) -> Result<TenantMember, IdentityStoreError> {
         let mut inner = self.lock()?;
         inner.require_current_admin(actor)?;
         let tenant_id = actor.tenant_id;
@@ -216,7 +219,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
             .get(&tenant_id)
             .is_some_and(|t| t.kind == "personal");
         if personal && !allow_personal {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "members cannot be added to a personal tenant".to_owned(),
             });
         }
@@ -225,9 +228,9 @@ impl IdentityAdminStore for InMemoryIdentityStore {
             .get(&(provider.to_owned(), subject.to_owned()))
             .copied()
             .filter(|_| provider != "local" || inner.local_credentials.contains_key(subject))
-            .ok_or(StoreError::IdentityNotFound("user"))?;
+            .ok_or(IdentityStoreError::IdentityNotFound("user"))?;
         if inner.memberships.contains_key(&(tenant_id, user_id)) {
-            return Err(StoreError::IdentityConflict {
+            return Err(IdentityStoreError::IdentityConflict {
                 reason: "already a member; change their role instead".to_owned(),
             });
         }
@@ -254,7 +257,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         user_id: Uuid,
         role: TenantRole,
         now: DateTime<Utc>,
-    ) -> Result<TenantMember, StoreError> {
+    ) -> Result<TenantMember, IdentityStoreError> {
         let mut inner = self.lock()?;
         inner.require_current_admin(actor)?;
         let key = (actor.tenant_id, user_id);
@@ -286,7 +289,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         actor: &AuthContext,
         user_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<RemovedMembership, StoreError> {
+    ) -> Result<RemovedMembership, IdentityStoreError> {
         let mut inner = self.lock()?;
         inner.require_current_admin(actor)?;
         let key = (actor.tenant_id, user_id);
@@ -309,7 +312,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         Ok(RemovedMembership { sessions_revoked })
     }
 
-    async fn local_user_id(&self, username: &str) -> Result<Option<Uuid>, StoreError> {
+    async fn local_user_id(&self, username: &str) -> Result<Option<Uuid>, IdentityStoreError> {
         Ok(self
             .lock()?
             .local_credentials
@@ -320,7 +323,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
     async fn local_credential_of(
         &self,
         user_id: Uuid,
-    ) -> Result<Option<(String, String)>, StoreError> {
+    ) -> Result<Option<(String, String)>, IdentityStoreError> {
         Ok(self
             .lock()?
             .local_credentials
@@ -329,7 +332,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
             .map(|(name, c)| (name.clone(), c.password_hash.clone())))
     }
 
-    async fn list_local_users(&self) -> Result<Vec<LocalUser>, StoreError> {
+    async fn list_local_users(&self) -> Result<Vec<LocalUser>, IdentityStoreError> {
         let mut out: Vec<LocalUser> = self
             .lock()?
             .local_credentials
@@ -346,10 +349,10 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<LocalUser, StoreError> {
+    ) -> Result<LocalUser, IdentityStoreError> {
         let mut inner = self.lock()?;
         if inner.local_credentials.contains_key(username) {
-            return Err(StoreError::IdentityConflict {
+            return Err(IdentityStoreError::IdentityConflict {
                 reason: "a local user with that name already exists".to_owned(),
             });
         }
@@ -403,17 +406,17 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         password_hash: &str,
         change: PasswordChange<'_>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         let mut inner = self.lock()?;
         let credential = inner
             .local_credentials
             .get_mut(username)
-            .ok_or(StoreError::IdentityNotFound("local user"))?;
+            .ok_or(IdentityStoreError::IdentityNotFound("local user"))?;
         let event = match change {
             PasswordChange::Reset => "password_reset",
             PasswordChange::Own { current_hash } => {
                 if credential.disabled || credential.password_hash != current_hash {
-                    return Err(StoreError::IdentityConflict {
+                    return Err(IdentityStoreError::IdentityConflict {
                         reason: "the account changed while the password was being replaced"
                             .to_owned(),
                     });
@@ -435,7 +438,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         username: &str,
         disabled: bool,
         now: DateTime<Utc>,
-    ) -> Result<LocalUser, StoreError> {
+    ) -> Result<LocalUser, IdentityStoreError> {
         let mut inner = self.lock()?;
         let user = inner.local_user(username)?;
         if user.disabled == disabled {
@@ -451,7 +454,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
                         || (*role == TenantRole::Owner && !inner.has_other(*t, id, true)))
             });
         if orphans {
-            return Err(StoreError::IdentityConflict {
+            return Err(IdentityStoreError::IdentityConflict {
                 reason: "the account is the last admin or owner of a tenant".to_owned(),
             });
         }
@@ -474,7 +477,7 @@ impl IdentityAdminStore for InMemoryIdentityStore {
         username: &str,
         verified_hash: &str,
         session: &NewSession,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, IdentityStoreError> {
         let mut inner = self.lock()?;
         let current = inner.local_credentials.get(username).is_some_and(|c| {
             c.user_id == session.user_id && !c.disabled && c.password_hash == verified_hash

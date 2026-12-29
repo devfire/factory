@@ -12,7 +12,7 @@ use factory_api::auth::hash_session_token;
 use factory_api::services::run_stream::RunStreamItem;
 use factory_api::services::runs::RunService;
 use factory_api::services::stream::{SessionRef, StreamHub, StreamLoop, StreamScope};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::events::BroadcastEventBus;
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
@@ -86,7 +86,7 @@ impl RunControlStore for FakeStore {
         _: &IdempotencyKey,
         _: &CreateRunRequest,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
         unimplemented!()
     }
 
@@ -98,18 +98,22 @@ impl RunControlStore for FakeStore {
         _: ApprovalId,
         _: &ApprovalDecision,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError> {
         unimplemented!()
     }
 }
 
 #[async_trait]
 impl RunQueryStore for FakeStore {
-    async fn get_run(&self, _auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError> {
+    async fn get_run(
+        &self,
+        _auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<WorkflowRun, RunStoreError> {
         let mut state = self.state.lock().unwrap();
         if state.fail_get_run_times > 0 {
             state.fail_get_run_times -= 1;
-            return Err(StoreError::Backend {
+            return Err(RunStoreError::Backend {
                 message: "transient db error".to_owned(),
                 source: None,
             });
@@ -119,7 +123,7 @@ impl RunQueryStore for FakeStore {
             .iter()
             .find(|r| r.id == run_id)
             .cloned()
-            .ok_or(StoreError::RunNotFound(run_id))
+            .ok_or(RunStoreError::RunNotFound(run_id))
     }
 
     async fn list_runs(
@@ -127,7 +131,7 @@ impl RunQueryStore for FakeStore {
         _auth: &AuthContext,
         limit: u32,
         _after: Option<factory_core::ports::RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         self.list_runs_calls.fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -140,7 +144,7 @@ impl RunQueryStore for FakeStore {
         _: WorkflowId,
         _: u32,
         _: Option<factory_core::ports::RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         unimplemented!()
     }
 
@@ -149,7 +153,7 @@ impl RunQueryStore for FakeStore {
         _: &AuthContext,
         _: &Sha256Hex,
         _: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         unimplemented!()
     }
 
@@ -157,7 +161,7 @@ impl RunQueryStore for FakeStore {
         &self,
         _auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, RunStoreError> {
         self.count_snapshot_shas_calls
             .fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
@@ -172,7 +176,11 @@ impl RunQueryStore for FakeStore {
         Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
     }
 
-    async fn list_tasks(&self, _: &AuthContext, _: RunId) -> Result<Vec<WorkflowTask>, StoreError> {
+    async fn list_tasks(
+        &self,
+        _: &AuthContext,
+        _: RunId,
+    ) -> Result<Vec<WorkflowTask>, RunStoreError> {
         unimplemented!()
     }
 
@@ -180,7 +188,7 @@ impl RunQueryStore for FakeStore {
         &self,
         _: &AuthContext,
         _: RunId,
-    ) -> Result<Vec<TaskAttempt>, StoreError> {
+    ) -> Result<Vec<TaskAttempt>, RunStoreError> {
         Ok(Vec::new())
     }
 
@@ -188,7 +196,7 @@ impl RunQueryStore for FakeStore {
         &self,
         _: &AuthContext,
         _: RunId,
-    ) -> Result<Option<ApprovalRequest>, StoreError> {
+    ) -> Result<Option<ApprovalRequest>, RunStoreError> {
         unimplemented!()
     }
 
@@ -198,7 +206,7 @@ impl RunQueryStore for FakeStore {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         let mut state = self.state.lock().unwrap();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let batch: Vec<RunEvent> = state
@@ -224,7 +232,7 @@ impl RunQueryStore for FakeStore {
         _: &AuthContext,
         _: RunId,
         _: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         unimplemented!()
     }
 }
@@ -237,7 +245,7 @@ impl WorkflowStore for FakeStore {
         _: &IdempotencyKey,
         _: &CreateWorkflowRequest,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowDetail>, RunStoreError> {
         unimplemented!()
     }
     async fn create_workflow_revision_idempotent(
@@ -247,7 +255,7 @@ impl WorkflowStore for FakeStore {
         _: &IdempotencyKey,
         _: &CreateWorkflowRevisionRequest,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRevision>, RunStoreError> {
         unimplemented!()
     }
     async fn update_workflow_metadata(
@@ -256,7 +264,7 @@ impl WorkflowStore for FakeStore {
         _: WorkflowId,
         _: &UpdateWorkflowMetadataRequest,
         _: DateTime<Utc>,
-    ) -> Result<Workflow, StoreError> {
+    ) -> Result<Workflow, RunStoreError> {
         unimplemented!()
     }
     async fn archive_workflow(
@@ -264,14 +272,14 @@ impl WorkflowStore for FakeStore {
         _: &AuthContext,
         _: WorkflowId,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         unimplemented!()
     }
     async fn get_workflow(
         &self,
         _: &AuthContext,
         _: WorkflowId,
-    ) -> Result<WorkflowDetail, StoreError> {
+    ) -> Result<WorkflowDetail, RunStoreError> {
         unimplemented!()
     }
     async fn list_workflows(
@@ -280,7 +288,7 @@ impl WorkflowStore for FakeStore {
         _name: Option<&str>,
         limit: u32,
         after: Option<factory_core::ports::WorkflowListCursor>,
-    ) -> Result<Vec<Workflow>, StoreError> {
+    ) -> Result<Vec<Workflow>, RunStoreError> {
         self.list_workflows_calls.fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -309,7 +317,7 @@ impl WorkflowStore for FakeStore {
         _: WorkflowId,
         _: u32,
         _: Option<u32>,
-    ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
+    ) -> Result<Vec<WorkflowRevisionSummary>, RunStoreError> {
         unimplemented!()
     }
     async fn get_workflow_revision(
@@ -317,7 +325,7 @@ impl WorkflowStore for FakeStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-    ) -> Result<WorkflowRevision, StoreError> {
+    ) -> Result<WorkflowRevision, RunStoreError> {
         unimplemented!()
     }
     async fn list_runs_for_workflow(
@@ -325,7 +333,7 @@ impl WorkflowStore for FakeStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         unimplemented!()
     }
 }

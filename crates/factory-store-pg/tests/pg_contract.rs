@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{IdentityStoreError, RunStoreError};
 use factory_core::identity::{ExternalIdentity, GroupSync, IdentityStore, TenantRole};
 use factory_core::identity_admin::IdentityAdminStore;
 use factory_core::ids::{
@@ -75,7 +75,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         .await;
     assert!(matches!(
         conflict,
-        Err(StoreError::IdempotencyConflict { .. })
+        Err(RunStoreError::IdempotencyConflict { .. })
     ));
 
     // Two workers concurrently claim: exactly one wins via FOR UPDATE SKIP LOCKED.
@@ -149,7 +149,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         )
         .await
         .unwrap_err();
-    assert!(matches!(stale_err, StoreError::StaleLease { .. }));
+    assert!(matches!(stale_err, RunStoreError::StaleLease { .. }));
 
     // Valid fenced commit transitions DraftPlan -> WaitForApproval.
     store
@@ -216,7 +216,7 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(self_err, StoreError::Forbidden { .. }),
+        matches!(self_err, RunStoreError::Forbidden { .. }),
         "{self_err:?}"
     );
 
@@ -421,7 +421,7 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
         )
         .await
         .unwrap_err();
-    assert!(matches!(stale, StoreError::StaleLease { .. }));
+    assert!(matches!(stale, RunStoreError::StaleLease { .. }));
     let status: String = sqlx::query_scalar("SELECT status FROM task_attempts WHERE id = $1")
         .bind(attempt.id.as_uuid())
         .fetch_one(&pool_clone)
@@ -480,7 +480,10 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
         )
         .await
         .unwrap_err();
-    assert!(matches!(mismatched, StoreError::InvalidTransition { .. }));
+    assert!(matches!(
+        mismatched,
+        RunStoreError::InvalidTransition { .. }
+    ));
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -600,7 +603,7 @@ async fn pg_disabling_last_usable_admin_refused_when_other_admin_cannot_sign_in(
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::IdentityConflict { .. }),
+        matches!(err, IdentityStoreError::IdentityConflict { .. }),
         "{err:?}"
     );
 }
@@ -685,7 +688,7 @@ async fn pg_agent_limit_start(
     n: u32,
     kind: AttemptKind,
     now: chrono::DateTime<Utc>,
-) -> Result<factory_core::model::TaskAttempt, StoreError> {
+) -> Result<factory_core::model::TaskAttempt, RunStoreError> {
     store
         .record_attempt_started(
             &factory_core::ports::LeaseFence {
@@ -761,7 +764,7 @@ async fn pg_max_agent_invocations_counts_only_agent_attempts(pool: PgPool) {
             .unwrap();
     }
     let refused = pg_agent_limit_start(&store, &claimed, 5, AttemptKind::Agent, now).await;
-    assert!(matches!(refused, Err(StoreError::BudgetExceeded { .. })));
+    assert!(matches!(refused, Err(RunStoreError::BudgetExceeded { .. })));
 
     // Run B: an agent attempt that failed in pre-flight never started
     // the harness, so the next agent attempt is still within budget.

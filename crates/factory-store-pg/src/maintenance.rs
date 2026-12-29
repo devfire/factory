@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
 use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunEventKind, RunStatus, TaskStatus};
 use factory_core::ports::SweepReport;
@@ -10,7 +10,9 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{due_in, map_sqlx_err, push_event_tx, run_status_values, set_run_status_tx, task_status_values};
+use crate::db::{
+    due_in, map_sqlx_err, push_event_tx, run_status_values, set_run_status_tx, task_status_values,
+};
 use crate::mapping::{DueTaskRow, ExpiredApprovalRow, ExpiredLeaseRow};
 use crate::retry::retry_on_deadlock;
 use crate::transitions::{RunMetricsDelta, apply_run_metrics_tx};
@@ -20,7 +22,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         batch_limit: u32,
-    ) -> Result<SweepReport, StoreError> {
+    ) -> Result<SweepReport, RunStoreError> {
         let limit = i64::from(batch_limit.clamp(1, 500));
         let mut report = SweepReport::default();
 
@@ -41,7 +43,7 @@ impl PgStore {
     pub(crate) async fn next_maintenance_due_inner(
         &self,
         now: DateTime<Utc>,
-    ) -> Result<Option<std::time::Duration>, StoreError> {
+    ) -> Result<Option<std::time::Duration>, RunStoreError> {
         let millis: Option<i64> = sqlx::query_scalar(
             "SELECT (EXTRACT(EPOCH FROM LEAST( \
                  (SELECT MIN(lease_expires_at) - NOW() FROM workflow_tasks \
@@ -77,7 +79,7 @@ impl PgStore {
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let (requeued, unknown) =
             retry_on_deadlock(|| self.reclaim_expired_leases_once(now, limit)).await?;
         // Counted at commit: a later sweep step may still fail.
@@ -95,7 +97,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         limit: i64,
-    ) -> Result<(u64, u64), StoreError> {
+    ) -> Result<(u64, u64), RunStoreError> {
         let (mut requeued, mut unknown) = (0, 0);
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut expired = sqlx::query_as::<_, ExpiredLeaseRow>(
@@ -133,10 +135,12 @@ impl PgStore {
         tx: &mut Transaction<'_, Postgres>,
         row: &ExpiredLeaseRow,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, RunStoreError> {
         let tid = TaskId::from_uuid(row.id);
         let rid = RunId::from_uuid(row.run_id);
-        let policy = IdempotencyPolicy::from_str(row.idempotency_policy.as_str())?;
+        let policy = IdempotencyPolicy::from_str(row.idempotency_policy.as_str()).map_err(|e| {
+            factory_core::error::RunStoreError::from(factory_core::error::SharedStoreError::from(e))
+        })?;
 
         self.charge_reclaimed_active_time(
             tx,
@@ -234,7 +238,7 @@ impl PgStore {
         started_at: Option<DateTime<Utc>>,
         last_heartbeat_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let Some((started_at, last_heartbeat_at)) = started_at.zip(last_heartbeat_at) else {
             return Ok(());
         };
@@ -259,7 +263,7 @@ impl PgStore {
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         report.promoted_retries +=
             retry_on_deadlock(|| self.promote_due_retries_once(now, limit)).await?;
         Ok(())
@@ -269,7 +273,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         limit: i64,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, RunStoreError> {
         let mut promoted = 0;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut due = sqlx::query_as::<_, DueTaskRow>(
@@ -324,7 +328,7 @@ impl PgStore {
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         report.expired_approvals +=
             retry_on_deadlock(|| self.expire_pending_approvals_once(now, limit)).await?;
         Ok(())
@@ -334,7 +338,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         limit: i64,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, RunStoreError> {
         let mut expired = 0;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let mut approvals = sqlx::query_as::<_, ExpiredApprovalRow>(
@@ -417,7 +421,7 @@ impl PgStore {
         now: DateTime<Utc>,
         limit: i64,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let runs: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM workflow_runs WHERE status = ANY($3) \
              AND wall_clock_deadline_at <= $1 ORDER BY wall_clock_deadline_at ASC LIMIT $2",
@@ -446,7 +450,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         run_uuid: Uuid,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, RunStoreError> {
         let rid = RunId::from_uuid(run_uuid);
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let _approval_ids: Vec<Uuid> = sqlx::query_scalar(

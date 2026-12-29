@@ -4,7 +4,7 @@
 use super::{
     CompleteTaskTransition, FailTaskTransition, LeaseFence, ScheduleRetryTransition, SweepReport,
 };
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::ids::{AttemptId, ExternalExecutionId, WorkerId};
 use crate::model::{
     AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, OutputChunk, TaskAttempt,
@@ -42,17 +42,21 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         worker_id: &WorkerId,
         lease_ttl: Duration,
         now: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError>;
+    ) -> Result<Option<ClaimedTask>, RunStoreError>;
 
     /// Renews a task's lease if `(lease_owner, lease_epoch)` still match.
-    async fn renew_lease(&self, fence: &LeaseFence, lease_ttl: Duration) -> Result<(), StoreError>;
+    async fn renew_lease(
+        &self,
+        fence: &LeaseFence,
+        lease_ttl: Duration,
+    ) -> Result<(), RunStoreError>;
 
     /// Persists execution intent before launching an external harness.
     ///
     /// `kind` says whether this attempt invokes an agent; only `Agent`
     /// attempts count toward `max_agent_invocations`. Implementations may
     /// commit a run/task failure before returning
-    /// `Err(StoreError::BudgetExceeded)` (the budget check and failure
+    /// `Err(RunStoreError::BudgetExceeded)` (the budget check and failure
     /// commit are one transaction); callers must not retry the call as if
     /// nothing was recorded.
     async fn record_attempt_started(
@@ -61,16 +65,16 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         external_id: &ExternalExecutionId,
         kind: AttemptKind,
         now: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError>;
+    ) -> Result<TaskAttempt, RunStoreError>;
 
     /// Records the completion of a `TaskAttempt` only while the caller's lease
     /// still holds the task and the attempt is still `running`; otherwise
-    /// returns `StoreError::StaleLease` without touching the attempt row.
+    /// returns `RunStoreError::StaleLease` without touching the attempt row.
     async fn record_attempt_finished(
         &self,
         finish: FinishAttemptRequest,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RunStoreError>;
 
     /// Records the resolved skills (`[{"name", "sha256"}]`) mounted for a
     /// running attempt, fenced by `(lease_owner, lease_epoch)`. The
@@ -81,7 +85,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         _attempt_id: AttemptId,
         _fence: &LeaseFence,
         _skills: &[crate::skill::ResolvedSkillRef],
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -93,7 +97,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         _attempt_id: AttemptId,
         _fence: &LeaseFence,
         _servers: &[crate::mcp::ResolvedMcpServerRef],
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -107,7 +111,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         _fence: &LeaseFence,
         _chunks: &[OutputChunk],
         _keep_bytes: usize,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -120,7 +124,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         cost_usd: CostUsd,
         llm_debits: &[(uuid::Uuid, CostUsd)],
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RunStoreError>;
 
     /// Atomically commits a fenced task completion, optional output revision,
     /// next task / approval gate / run finish, and appends `run_events`.
@@ -128,7 +132,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         &self,
         transition: CompleteTaskTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RunStoreError>;
 
     /// Atomically fails a fenced task and its run. `OutcomeUnknown` records
     /// on the task that side effects may have happened; the run still fails,
@@ -137,7 +141,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         &self,
         failure: FailTaskTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RunStoreError>;
 
     /// Atomically transitions a fenced running task to `RetryScheduled` with `next_run_at`,
     /// or fails the task and its run when the run budget is already spent.
@@ -145,7 +149,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         &self,
         retry: ScheduleRetryTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RunStoreError>;
 
     /// Runs atomic maintenance sweeps (no leader election): reclaim expired leases, promote
     /// due retries, expire pending approvals, and enforce `wall_clock_deadline_at`.
@@ -153,12 +157,12 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         &self,
         now: DateTime<Utc>,
         batch_limit: u32,
-    ) -> Result<SweepReport, StoreError>;
+    ) -> Result<SweepReport, RunStoreError>;
 
     /// How long until [`Self::sweep_maintenance`] next has something to
     /// reclaim, promote or expire; `None` when nothing is scheduled.
     async fn next_maintenance_due(
         &self,
         now: DateTime<Utc>,
-    ) -> Result<Option<Duration>, StoreError>;
+    ) -> Result<Option<Duration>, RunStoreError>;
 }

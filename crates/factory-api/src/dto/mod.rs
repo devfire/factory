@@ -42,7 +42,11 @@ where
 {
     <Option<T> as serde::Deserialize>::deserialize(deserializer)?
         .map(Some)
-        .ok_or_else(|| serde::de::Error::custom("null is not allowed for this field; omit it to leave it unchanged"))
+        .ok_or_else(|| {
+            serde::de::Error::custom(
+                "null is not allowed for this field; omit it to leave it unchanged",
+            )
+        })
 }
 
 pub use auth::{

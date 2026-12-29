@@ -13,7 +13,7 @@ use factory_api::mcp_oauth_client::{
     HttpMcpTokenRefresher, McpOAuthHttpClient, exchange_authorization_code, register_dynamic_client,
 };
 use factory_core::egress::EgressNetworkPolicy;
-use factory_core::error::StoreError;
+use factory_core::error::McpStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::McpServerId;
 use factory_core::mcp::{
@@ -76,7 +76,7 @@ impl McpAdminStore for FakeMcp {
         auth: &AuthContext,
         new: &NewMcpServer,
         _now: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         let r = record(auth, new);
         self.servers
             .lock()
@@ -88,7 +88,7 @@ impl McpAdminStore for FakeMcp {
         &self,
         auth: &AuthContext,
         id: McpServerId,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
+    ) -> Result<Option<McpServerRecord>, McpStoreError> {
         Ok(self
             .servers
             .lock()
@@ -100,7 +100,7 @@ impl McpAdminStore for FakeMcp {
     async fn list_mcp_servers(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<McpServerRecord>, StoreError> {
+    ) -> Result<Vec<McpServerRecord>, McpStoreError> {
         Ok(self
             .servers
             .lock()
@@ -116,12 +116,12 @@ impl McpAdminStore for FakeMcp {
         id: McpServerId,
         patch: &McpServerPatch,
         _now: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         let mut g = self.servers.lock().unwrap();
         let r = g
             .values_mut()
             .find(|r| r.id == id && r.tenant_id == auth.tenant_id)
-            .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
+            .ok_or(McpStoreError::McpServerNotFound(id.as_uuid()))?;
         // Mirror the real store: OAuth resets only on an actual change.
         let resets = patch
             .endpoint_url
@@ -158,7 +158,7 @@ impl McpAdminStore for FakeMcp {
         _auth: &AuthContext,
         id: McpServerId,
         _now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         Ok(self.servers.lock().unwrap().remove(&id.as_uuid()).is_some())
     }
     async fn clear_mcp_oauth_tokens(
@@ -166,7 +166,7 @@ impl McpAdminStore for FakeMcp {
         _auth: &AuthContext,
         _id: McpServerId,
         _now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), McpStoreError> {
         *self.clear_calls.lock().unwrap() += 1;
         Ok(())
     }
@@ -174,7 +174,7 @@ impl McpAdminStore for FakeMcp {
         &self,
         _auth: &AuthContext,
         wf: Uuid,
-    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+    ) -> Result<Vec<WorkflowMcpBinding>, McpStoreError> {
         Ok(self
             .bindings
             .lock()
@@ -191,12 +191,12 @@ impl McpAdminStore for FakeMcp {
         sid: McpServerId,
         tools: Option<Vec<String>>,
         _now: DateTime<Utc>,
-    ) -> Result<WorkflowMcpBinding, StoreError> {
+    ) -> Result<WorkflowMcpBinding, McpStoreError> {
         factory_core::mcp::validate_binding_ceiling(tools.as_deref())?;
         let name = self
             .get_mcp_server(auth, sid)
             .await?
-            .ok_or(StoreError::McpServerNotFound(sid.as_uuid()))?
+            .ok_or(McpStoreError::McpServerNotFound(sid.as_uuid()))?
             .name
             .as_str()
             .to_owned();
@@ -215,7 +215,7 @@ impl McpAdminStore for FakeMcp {
         wf: Uuid,
         sid: McpServerId,
         _now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let mut g = self.bindings.lock().unwrap();
         let before = g.len();
         g.retain(|b| !(b.workflow_id == wf && b.mcp_server_id == sid));
@@ -227,7 +227,7 @@ impl McpAdminStore for FakeMcp {
         wf: Uuid,
         bindings: &[WorkflowMcpBinding],
         _now: DateTime<Utc>,
-    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+    ) -> Result<Vec<WorkflowMcpBinding>, McpStoreError> {
         for b in bindings {
             factory_core::mcp::validate_binding_ceiling(b.allowed_tools.as_deref())?;
         }
@@ -642,16 +642,25 @@ async fn discovery_accepts_root_prm_naming_origin() {
         .respond_with(ResponseTemplate::new(401))
         .mount(&server)
         .await;
-    Mock::given(method("GET")).and(path("/.well-known/oauth-protected-resource"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"resource": base, "authorization_servers":[format!("{base}/as")]})))
-        .mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"resource": base, "authorization_servers":[format!("{base}/as")]}),
+        ))
+        .mount(&server)
+        .await;
     Mock::given(method("GET")).and(path("/.well-known/oauth-authorization-server/as"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"issuer": format!("{base}/as"), "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"), "code_challenge_methods_supported":["S256"]})))
         .mount(&server).await;
     let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
     let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
-        &test_client(&server), &endpoint, None, None,
-    ).await.unwrap();
+        &test_client(&server),
+        &endpoint,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(plan.resource, base);
 }
 

@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{McpExecutionDeps, non_retryable, retryable};
-use crate::error::{HarnessError, StoreError};
+use crate::error::{HarnessError, McpStoreError, StoreError};
 use crate::llm_crypto::canonical_mcp_aad;
 use crate::mcp::{McpOAuthSecretBundle, McpServerRecord};
 use crate::mcp_oauth::{McpRefreshError, McpTokenRefreshRequest, McpTokenRefresher};
@@ -75,7 +75,9 @@ impl LeasedRefresh<'_> {
                         summary.clone(),
                     )
                     .await
-                    .map_err(|e| e.as_harness_error("failed to record MCP refresh failure"))?;
+                    .map_err(|e| {
+                        StoreError::from(e).as_harness_error("failed to record MCP refresh failure")
+                    })?;
                 return Err(non_retryable(format!("MCP server `{name}` {summary}")));
             }
             Err(McpRefreshError::Transient { reason }) => {
@@ -99,7 +101,9 @@ impl LeasedRefresh<'_> {
                 bundle.has_refresh_token(),
             )
             .await
-            .map_err(|e| e.as_harness_error("failed to commit refreshed MCP tokens"))?;
+            .map_err(|e| {
+                StoreError::from(e).as_harness_error("failed to commit refreshed MCP tokens")
+            })?;
         Ok(committed.then_some(CommittedToken {
             access_token: bundle.access_token,
             expires_at: new_tokens.token_expires_at,
@@ -149,7 +153,7 @@ impl LeasedRefresh<'_> {
         key_id: &str,
         expires_at: Option<DateTime<Utc>>,
         has_refresh_token: bool,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let mut attempt = 1;
         loop {
             let commit = self.deps.store.commit_refreshed_oauth_tokens(
@@ -163,7 +167,7 @@ impl LeasedRefresh<'_> {
                 has_refresh_token,
             );
             let result = timeout_at(self.deadline, commit).await.unwrap_or_else(|_| {
-                Err(StoreError::Backend {
+                Err(McpStoreError::Backend {
                     message: "commit did not finish within the refresh lease".to_owned(),
                     source: None,
                 })

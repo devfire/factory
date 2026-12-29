@@ -7,8 +7,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::client::{
-    ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, redacted_url,
-    summarize_body,
+    ClientError, FactoryClient, MAX_JSON_RESPONSE_BYTES, redacted_url, summarize_body,
 };
 use crate::dto::{
     DeviceCodeResponse as DeviceCodeWire, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
@@ -35,9 +34,13 @@ pub struct DeviceCodeResponse {
 /// its `Debug` output is redacted.
 #[derive(Debug, Clone)]
 pub enum DeviceTokenOutcome {
-    Authorized { access_token: SecretString },
+    Authorized {
+        access_token: SecretString,
+    },
     Pending,
-    SlowDown { interval_secs: i64 },
+    SlowDown {
+        interval_secs: i64,
+    },
     Expired,
     Consumed,
     InvalidGrant,
@@ -92,9 +95,7 @@ impl FactoryClient {
         };
         let (status, bytes) = match self.post_device(&url, &request).await {
             Ok(pair) => pair,
-            Err(ClientError::Transport(err))
-                if err.is_connect() || err.is_timeout() =>
-            {
+            Err(ClientError::Transport(err)) if err.is_connect() || err.is_timeout() => {
                 return Ok(DeviceTokenOutcome::Temporary);
             }
             Err(error) => return Err(error),
@@ -159,8 +160,8 @@ impl FactoryClient {
                 })?;
             let status = resp.status();
             let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
-            .await
-            .map_err(|e| crate::client::map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
+                .await
+                .map_err(|e| crate::client::map_body_error(MAX_JSON_RESPONSE_BYTES, e))?;
             Ok((status, bytes))
         })
         .await
@@ -309,7 +310,6 @@ mod tests {
             "expected DeadlineExceeded, got: {err:?}"
         );
     }
-
 
     #[tokio::test]
     async fn device_token_poll_maps_temporarily_unavailable_as_temporary() {

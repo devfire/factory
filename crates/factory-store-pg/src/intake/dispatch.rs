@@ -2,7 +2,7 @@
 //! enforcing per-repository `max_concurrent_runs` and live authorization.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{IntakeStoreError, SharedStoreError};
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{CommitSha, IdempotencyKey, RepositoryId, WorkItemId};
 use factory_core::intake::{
@@ -35,7 +35,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<DispatchCandidate>, StoreError> {
+    ) -> Result<Vec<DispatchCandidate>, IntakeStoreError> {
         let limit = i64::from(limit.clamp(1, 200));
         let rows = sqlx::query_as::<_, CandidateRow>(
             "WITH repo_active AS ( \
@@ -81,7 +81,7 @@ impl PgStore {
                     repository_id: RepositoryId::from_uuid(r.repository_id),
                     target_ref: r.target_ref,
                     dispatch_error_count: u32::try_from(r.dispatch_error_count).map_err(|_| {
-                        StoreError::Decode {
+                        IntakeStoreError::Decode {
                             entity: "work_item",
                             message: format!(
                                 "negative dispatch_error_count: {}",
@@ -103,7 +103,7 @@ impl PgStore {
         candidate: &DispatchCandidate,
         base_commit_sha: &CommitSha,
         now: DateTime<Utc>,
-    ) -> Result<DispatchOutcome, StoreError> {
+    ) -> Result<DispatchOutcome, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         // 1. Lock repository FOR NO KEY UPDATE (does not block FK checks).
@@ -257,7 +257,7 @@ impl PgStore {
                 sod_blocked_user_id: *sod_blocked_user_id,
             },
             (None, WorkItemCreator::User { .. }) => {
-                return Err(StoreError::InvalidTransition {
+                return Err(IntakeStoreError::InvalidTransition {
                     reason: "missing resolved user auth for user-created work item".to_owned(),
                 });
             }
@@ -284,7 +284,14 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
 
-        sync_outbox_tx(&mut tx, item.tenant_id, item.id, &item.source_kind, item.external_issue_number).await?;
+        sync_outbox_tx(
+            &mut tx,
+            item.tenant_id,
+            item.id,
+            &item.source_kind,
+            item.external_issue_number,
+        )
+        .await?;
 
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(DispatchOutcome::Dispatched(run.id))
@@ -297,7 +304,7 @@ impl PgStore {
         next_dispatch_at: DateTime<Utc>,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         sqlx::query(
             "UPDATE work_items \
              SET dispatch_error_count = dispatch_error_count + 1, \
@@ -321,7 +328,7 @@ impl PgStore {
         id: WorkItemId,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row: Option<(String, Option<i64>)> = sqlx::query_as(
             "UPDATE work_items \
@@ -342,7 +349,9 @@ impl PgStore {
             let issue_num = issue_num.and_then(|n| u64::try_from(n).ok());
             sync_outbox_tx(&mut tx, tenant_id, id, &kind, issue_num).await?;
         }
-        tx.commit().await.map_err(map_sqlx_err)
+        tx.commit()
+            .await
+            .map_err(|e| IntakeStoreError::from(map_sqlx_err(e)))
     }
 }
 
@@ -351,7 +360,7 @@ impl PgStore {
 async fn inactive_automation_tx(
     tx: &mut Transaction<'_, Postgres>,
     item: &WorkItem,
-) -> Result<Option<&'static str>, StoreError> {
+) -> Result<Option<&'static str>, SharedStoreError> {
     let checks = [
         (
             item.rule_id.map(|id| id.as_uuid()),
@@ -391,7 +400,7 @@ async fn fail_locked_item_tx(
     external_issue_number: Option<u64>,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "UPDATE work_items SET status = 'failed', status_detail = $1, updated_at = $2 \
          WHERE tenant_id = $3 AND id = $4",
@@ -412,7 +421,7 @@ async fn resolve_live_user_auth_tx(
     tenant_id: Uuid,
     user_id: Uuid,
     fallback_login: &str,
-) -> Result<Option<AuthContext>, StoreError> {
+) -> Result<Option<AuthContext>, SharedStoreError> {
     // Reject disabled local accounts (`local_credentials.disabled_at IS NOT NULL`).
     let disabled: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM local_credentials WHERE user_id = $1 AND disabled_at IS NOT NULL)",
@@ -440,7 +449,7 @@ async fn resolve_live_user_auth_tx(
     let Some((role_str, tenant_slug)) = row else {
         return Ok(None);
     };
-    let role = TenantRole::parse(&role_str).ok_or_else(|| StoreError::Decode {
+    let role = TenantRole::parse(&role_str).ok_or_else(|| SharedStoreError::Decode {
         entity: "tenant_membership",
         message: format!("unknown role {role_str:?}"),
         source: None,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use factory_core::identity::AuthContext;
 use factory_core::llm_provider::{
     LlmEnrollmentRegistry, LlmProviderBinding, LlmProviderConnection, LlmProviderKind,
-    LlmProviderPatch, LlmProviderStore, NewLlmProviderConnection, MAX_LLM_PROVIDER_IDS,
+    LlmProviderPatch, LlmProviderStore, MAX_LLM_PROVIDER_IDS, NewLlmProviderConnection,
 };
 use factory_core::ports::Clock;
 use uuid::Uuid;
@@ -267,10 +267,9 @@ impl LlmProviderService {
         mut config: serde_json::Value,
     ) -> Result<LlmProviderConnection, ApiError> {
         auth.require_admin("enrolling LLM provider connections")?;
-        let enrollment = self
-            .enrollments
-            .get(kind.as_str())
-            .ok_or_else(|| ApiError::not_found(format!("unknown LLM provider kind `{}`", kind.as_str())))?;
+        let enrollment = self.enrollments.get(kind.as_str()).ok_or_else(|| {
+            ApiError::not_found(format!("unknown LLM provider kind `{}`", kind.as_str()))
+        })?;
         if enrollment.supports_interactive_login() {
             return Err(ApiError::unprocessable(format!(
                 "provider kind `{}` uses interactive login; use POST /v1/llm-providers/{kind}/authorize",
@@ -288,7 +287,9 @@ impl LlmProviderService {
         // here with high CSPRNG entropy.
         if kind.as_str() == LlmProviderKind::BEDROCK {
             let Some(object) = config.as_object_mut() else {
-                return Err(ApiError::unprocessable("bedrock config must be a JSON object"));
+                return Err(ApiError::unprocessable(
+                    "bedrock config must be a JSON object",
+                ));
             };
             if object.contains_key("external_id") {
                 return Err(ApiError::unprocessable(
@@ -311,7 +312,9 @@ impl LlmProviderService {
             .map_err(|e| ApiError::unprocessable(e.to_string()))?;
         let display_name = match display_name {
             Some(name) if name.contains('\0') => {
-                return Err(ApiError::unprocessable("display_name must not contain NUL bytes"));
+                return Err(ApiError::unprocessable(
+                    "display_name must not contain NUL bytes",
+                ));
             }
             Some(name) if !name.trim().is_empty() && name.len() <= MAX_DISPLAY_NAME_BYTES => name,
             Some(_) => {

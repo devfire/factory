@@ -1,7 +1,7 @@
 //! Fenced task commits: completion, failure, and permanent-error handling.
 
 use super::outcome::TaskCompletion;
-use crate::error::StoreError;
+use crate::error::{RunStoreError, StoreError};
 use crate::model::{ClaimedTask, RetryPolicy, TaskStatus};
 use crate::ports::{CompleteTaskTransition, FailTaskTransition, LeaseFence, RunWorkerStore};
 use chrono::{DateTime, Utc};
@@ -35,10 +35,10 @@ pub(super) async fn retry_transient_commit<F, Fut>(
     policy: &RetryPolicy,
     operation: &str,
     mut op: F,
-) -> Result<(), StoreError>
+) -> Result<(), RunStoreError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(), StoreError>>,
+    Fut: Future<Output = Result<(), RunStoreError>>,
 {
     let max_attempts = policy.max_attempts.max(1);
     let mut attempt: u32 = 1;
@@ -46,7 +46,7 @@ where
     loop {
         match op().await {
             Ok(()) => return Ok(()),
-            Err(StoreError::StaleLease { .. }) if saw_transient => return Ok(()),
+            Err(RunStoreError::StaleLease { .. }) if saw_transient => return Ok(()),
             Err(err) if err.is_transient() && attempt < max_attempts => {
                 saw_transient = true;
                 warn!(
@@ -85,7 +85,8 @@ pub(super) async fn complete_claimed(
     let result = retry_transient_commit(commit_retry, "complete_task_fenced", || {
         store.complete_task_fenced(transition.clone(), now)
     })
-    .await;
+    .await
+    .map_err(Into::into);
     match result {
         Err(err @ StoreError::InvalidData { .. }) => {
             fail_claimed(
@@ -220,6 +221,7 @@ pub(super) async fn fail_claimed_custom(
         store.fail_task_fenced(failure.clone(), now)
     })
     .await
+    .map_err(Into::into)
 }
 
 /// Returns `true` for deterministic transition/domain failures that retrying

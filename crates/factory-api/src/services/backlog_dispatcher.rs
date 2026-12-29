@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::dto::forge_git_ref;
-use factory_core::error::StoreError;
+use factory_core::error::RepositoryStoreError;
 use factory_core::events::{ChangeEvent, ChangeSubscription, ResourceKind, idle_delay, next_wake};
 use factory_core::forge::ForgeConnectApi;
 use factory_core::ids::WorkItemId;
@@ -197,7 +197,7 @@ impl BacklogDispatcher {
             .await
         {
             Ok(grant) => grant,
-            Err(StoreError::RepositoryNotFound(_)) => {
+            Err(RepositoryStoreError::RepositoryNotFound(_)) => {
                 self.fail_permanent(&candidate, "repository archived or disconnected", now)
                     .await;
                 return;

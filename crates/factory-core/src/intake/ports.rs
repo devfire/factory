@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::IntakeStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{CommitSha, IntakeRuleId, RepositoryId, WorkItemId};
 
@@ -26,19 +26,19 @@ pub trait WorkItemStore: Send + Sync + 'static {
         &self,
         item: &NewWorkItem,
         now: DateTime<Utc>,
-    ) -> Result<EnqueueOutcome, StoreError>;
+    ) -> Result<EnqueueOutcome, IntakeStoreError>;
 
     async fn get_work_item(
         &self,
         auth: &AuthContext,
         id: WorkItemId,
-    ) -> Result<WorkItem, StoreError>;
+    ) -> Result<WorkItem, IntakeStoreError>;
 
     async fn list_work_items(
         &self,
         auth: &AuthContext,
         filter: &WorkItemFilter,
-    ) -> Result<Vec<WorkItem>, StoreError>;
+    ) -> Result<Vec<WorkItem>, IntakeStoreError>;
 
     async fn update_work_item(
         &self,
@@ -46,21 +46,21 @@ pub trait WorkItemStore: Send + Sync + 'static {
         id: WorkItemId,
         patch: &WorkItemPatch,
         now: DateTime<Utc>,
-    ) -> Result<WorkItem, StoreError>;
+    ) -> Result<WorkItem, IntakeStoreError>;
 
     async fn cancel_work_item(
         &self,
         auth: &AuthContext,
         id: WorkItemId,
         now: DateTime<Utc>,
-    ) -> Result<WorkItem, StoreError>;
+    ) -> Result<WorkItem, IntakeStoreError>;
 
     async fn retry_work_item(
         &self,
         auth: &AuthContext,
         id: WorkItemId,
         now: DateTime<Utc>,
-    ) -> Result<WorkItem, StoreError>;
+    ) -> Result<WorkItem, IntakeStoreError>;
 
     /// Lock-free scan selecting up to `limit` queued items ranked per repository
     /// so one capped repository cannot starve the candidate pool.
@@ -68,7 +68,7 @@ pub trait WorkItemStore: Send + Sync + 'static {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<DispatchCandidate>, StoreError>;
+    ) -> Result<Vec<DispatchCandidate>, IntakeStoreError>;
 
     /// Atomically locks the repository (`FOR NO KEY UPDATE`), locks the work
     /// item (`FOR UPDATE SKIP LOCKED`), rechecks capacity & authorization, and
@@ -78,12 +78,15 @@ pub trait WorkItemStore: Send + Sync + 'static {
         candidate: &DispatchCandidate,
         base_commit_sha: &CommitSha,
         now: DateTime<Utc>,
-    ) -> Result<DispatchOutcome, StoreError>;
+    ) -> Result<DispatchOutcome, IntakeStoreError>;
 
     /// How long until the next deferred queued item becomes dispatchable.
     /// Items already due are excluded: they wait for capacity, which is
     /// announced as a change.
-    async fn next_dispatch_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError>;
+    async fn next_dispatch_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, IntakeStoreError>;
 
     /// Records a transient dispatch failure and advances `next_dispatch_at`.
     async fn defer_dispatch_retry(
@@ -93,7 +96,7 @@ pub trait WorkItemStore: Send + Sync + 'static {
         next_dispatch_at: DateTime<Utc>,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 
     /// Marks a queued work item permanently failed after an unrecoverable
     /// dispatch or configuration error.
@@ -103,7 +106,7 @@ pub trait WorkItemStore: Send + Sync + 'static {
         id: WorkItemId,
         reason: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 }
 
 /// Tenant-scoped intake rule administration and matching port.
@@ -114,7 +117,7 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         auth: &AuthContext,
         rule: &NewIntakeRule,
         now: DateTime<Utc>,
-    ) -> Result<IntakeRule, StoreError>;
+    ) -> Result<IntakeRule, IntakeStoreError>;
 
     /// Lists active intake rules ordered by `created_at DESC, id DESC`.
     /// `after` is the keyset cursor of the last row of the previous page
@@ -125,13 +128,13 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         repository_id: Option<RepositoryId>,
         limit: u32,
         after: Option<IntakeRuleListCursor>,
-    ) -> Result<Vec<IntakeRule>, StoreError>;
+    ) -> Result<Vec<IntakeRule>, IntakeStoreError>;
 
     async fn get_intake_rule(
         &self,
         auth: &AuthContext,
         id: IntakeRuleId,
-    ) -> Result<IntakeRule, StoreError>;
+    ) -> Result<IntakeRule, IntakeStoreError>;
 
     async fn update_intake_rule(
         &self,
@@ -139,14 +142,14 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         id: IntakeRuleId,
         patch: &IntakeRulePatch,
         now: DateTime<Utc>,
-    ) -> Result<IntakeRule, StoreError>;
+    ) -> Result<IntakeRule, IntakeStoreError>;
 
     async fn archive_intake_rule(
         &self,
         auth: &AuthContext,
         id: IntakeRuleId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 
     /// System-scoped lookup of rules for one repository and trigger kind.
     /// With `include_inactive`, disabled and archived rules are returned too:
@@ -158,7 +161,7 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         repository_id: RepositoryId,
         trigger_kind: TriggerKind,
         include_inactive: bool,
-    ) -> Result<Vec<IntakeRule>, StoreError>;
+    ) -> Result<Vec<IntakeRule>, IntakeStoreError>;
 }
 
 /// Generation-fenced, lease-isolated coalesced status outbox port.
@@ -170,11 +173,11 @@ pub trait StatusOutboxStore: Send + Sync + 'static {
         &self,
         lease_ttl: Duration,
         limit: u32,
-    ) -> Result<Vec<ClaimedOutboxItem>, StoreError>;
+    ) -> Result<Vec<ClaimedOutboxItem>, IntakeStoreError>;
 
     /// How long until a pending entry can next be claimed, on the database
     /// clock: its retry time, or the expiry of another replica's claim.
-    async fn next_outbox_due(&self) -> Result<Option<Duration>, StoreError>;
+    async fn next_outbox_due(&self) -> Result<Option<Duration>, IntakeStoreError>;
 
     /// Marks the claimed generation delivered (and persists `status_comment_id`
     /// if returned, but only while `claim_token` still matches: a reporter
@@ -188,7 +191,7 @@ pub trait StatusOutboxStore: Send + Sync + 'static {
         claimed_generation: i64,
         status_comment_id: Option<i64>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 
     /// Reschedules a failed delivery with backoff when `claim_token` still matches.
     async fn reschedule_retry(
@@ -199,7 +202,7 @@ pub trait StatusOutboxStore: Send + Sync + 'static {
         next_attempt_at: DateTime<Utc>,
         error: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 
     /// Moves an exhausted delivery to `dead_letter` (unless a newer generation arrived).
     async fn mark_dead_letter(
@@ -209,5 +212,5 @@ pub trait StatusOutboxStore: Send + Sync + 'static {
         claimed_generation: i64,
         error: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 }

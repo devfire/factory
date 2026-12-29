@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SkillStoreError;
 use factory_core::ids::Sha256Hex;
 use factory_core::ports::SkillStore;
 use factory_core::skill::{
@@ -120,7 +120,7 @@ async fn create_skill_refuses_past_snapshot_cap(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::InvalidSkill { .. }),
+        matches!(err, SkillStoreError::InvalidSkill { .. }),
         "unexpected error: {err:?}"
     );
 }

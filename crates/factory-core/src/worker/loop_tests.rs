@@ -1,5 +1,5 @@
 use super::*;
-use crate::error::{HarnessError, HarnessErrorKind};
+use crate::error::{HarnessError, HarnessErrorKind, RunStoreError};
 use crate::ids::{AttemptId, ExternalExecutionId, Sha256Hex, StateName, TaskId};
 use crate::model::{AttemptStatus, ClaimedTask, CostUsd, HarnessRequest, TaskAttempt, TaskOutcome};
 use crate::ports::{
@@ -80,11 +80,11 @@ impl StubRunWorkerStore for FlakyStore {
         worker_id: &WorkerId,
         _lease_ttl: Duration,
         _now: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError> {
+    ) -> Result<Option<ClaimedTask>, RunStoreError> {
         self.claim_calls.fetch_add(1, Ordering::SeqCst);
         let next = self.steps.lock().unwrap().pop_front();
         match next {
-            Some(ClaimStep::TransientErr) => Err(StoreError::Backend {
+            Some(ClaimStep::TransientErr) => Err(RunStoreError::Backend {
                 message: "transient db blip".to_owned(),
                 source: None,
             }),
@@ -102,7 +102,7 @@ impl StubRunWorkerStore for FlakyStore {
         &self,
         transition: CompleteTaskTransition,
         _now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let should_panic = self
             .panic_task_ids
             .lock()
@@ -118,7 +118,7 @@ impl StubRunWorkerStore for FlakyStore {
         &self,
         _now: DateTime<Utc>,
         _batch_limit: u32,
-    ) -> Result<SweepReport, StoreError> {
+    ) -> Result<SweepReport, RunStoreError> {
         Ok(SweepReport::default())
     }
 
@@ -126,7 +126,7 @@ impl StubRunWorkerStore for FlakyStore {
         &self,
         _: &crate::ports::LeaseFence,
         _: Duration,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -136,7 +136,7 @@ impl StubRunWorkerStore for FlakyStore {
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
+    ) -> Result<TaskAttempt, RunStoreError> {
         Ok(TaskAttempt {
             id: AttemptId::new(),
             task_id: fence.task_id,
@@ -157,7 +157,7 @@ impl StubRunWorkerStore for FlakyStore {
         cost: CostUsd,
         _: &[(uuid::Uuid, CostUsd)],
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         *self.last_spend_micros.lock().unwrap() = cost.as_micros();
         Ok(())
     }
@@ -166,7 +166,7 @@ impl StubRunWorkerStore for FlakyStore {
         &self,
         finish: FinishAttemptRequest,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         if finish.status == AttemptStatus::Cancelled {
             self.attempts_finished_cancelled
                 .fetch_add(1, Ordering::SeqCst);
@@ -178,7 +178,7 @@ impl StubRunWorkerStore for FlakyStore {
         &self,
         _: FailTaskTransition,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         self.tasks_failed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -187,7 +187,7 @@ impl StubRunWorkerStore for FlakyStore {
         &self,
         _: ScheduleRetryTransition,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         self.retries_scheduled.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

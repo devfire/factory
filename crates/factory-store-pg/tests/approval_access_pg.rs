@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{IdentityStore, TenantRole};
 use factory_core::ids::{
@@ -196,7 +196,7 @@ async fn admins_only_repository_refuses_member_decisions(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(member_err, StoreError::Forbidden { .. }),
+        matches!(member_err, RunStoreError::Forbidden { .. }),
         "{member_err:?}"
     );
     let still_waiting = store.get_run(&auth, run.id).await.unwrap();

@@ -470,10 +470,8 @@ fn work_item_template_values(
 ) -> (String, String, String, String) {
     match origin {
         Some(orig) => {
-            let title = crate::text::truncate_chars(
-                &crate::forge::neutralize_forge_text(&orig.title),
-                140,
-            );
+            let title =
+                crate::text::truncate_chars(&crate::forge::neutralize_forge_text(&orig.title), 140);
             let url = orig.external_url.clone().unwrap_or_default();
             let issue_num = orig.external_issue_number.map_or_default(|n| n.to_string());
             let close_kw = crate::forge::change_request_link_trailer(orig).unwrap_or_default();

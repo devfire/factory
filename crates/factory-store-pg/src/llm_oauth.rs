@@ -3,7 +3,7 @@
 //! the same statement, and bounded expiry purge.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::LlmProviderStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::Sha256Hex;
 use factory_core::llm_provider::{ConsumedLlmAuthRequest, NewLlmAuthRequest};
@@ -18,7 +18,7 @@ impl PgStore {
     pub(crate) async fn create_llm_auth_request_inner(
         &self,
         request: &NewLlmAuthRequest,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), LlmProviderStoreError> {
         sqlx::query(
             "INSERT INTO llm_oauth_auth_requests \
              (state_sha256, code_verifier, provider_kind, tenant_id, user_id, \
@@ -51,7 +51,7 @@ impl PgStore {
         auth: &AuthContext,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError> {
+    ) -> Result<Option<ConsumedLlmAuthRequest>, LlmProviderStoreError> {
         #[derive(FromRow)]
         struct ConsumedRow {
             code_verifier: String,
@@ -104,7 +104,7 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, LlmProviderStoreError> {
         purge_expired_rows(
             &self.pool,
             "llm_oauth_auth_requests",
@@ -113,5 +113,6 @@ impl PgStore {
             limit,
         )
         .await
+        .map_err(Into::into)
     }
 }

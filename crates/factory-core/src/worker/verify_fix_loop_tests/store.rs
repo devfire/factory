@@ -111,7 +111,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         worker_id: &WorkerId,
         _lease_ttl: Duration,
         _now: DateTime<Utc>,
-    ) -> Result<Option<ClaimedTask>, StoreError> {
+    ) -> Result<Option<ClaimedTask>, RunStoreError> {
         let mut s = self.state.lock().unwrap();
         let Some(mut task) = s.ready.pop_front() else {
             return Ok(None);
@@ -135,7 +135,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         &self,
         _: &crate::ports::LeaseFence,
         _: Duration,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -145,7 +145,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
+    ) -> Result<TaskAttempt, RunStoreError> {
         Ok(TaskAttempt {
             id: AttemptId::new(),
             task_id: fence.task_id,
@@ -166,7 +166,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         _: CostUsd,
         _: &[(uuid::Uuid, CostUsd)],
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -174,7 +174,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         &self,
         _: FinishAttemptRequest,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         Ok(())
     }
 
@@ -182,7 +182,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         &self,
         transition: CompleteTaskTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let mut s = self.state.lock().unwrap();
         let run_id = s.run.id;
         for a in transition.artifacts {
@@ -256,7 +256,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         &self,
         transition: FailTaskTransition,
         _: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let mut s = self.state.lock().unwrap();
         s.run.status = RunStatus::Failed {
             error_code: transition.error_code.clone(),
@@ -276,7 +276,7 @@ impl StubArtifactStore for InMemoryLoopStore {
         &self,
         _: &AuthContext,
         _: RunId,
-    ) -> Result<Vec<ArtifactSummary>, StoreError> {
+    ) -> Result<Vec<ArtifactSummary>, RunStoreError> {
         let s = self.state.lock().unwrap();
         Ok(s.artifacts
             .iter()
@@ -293,12 +293,16 @@ impl StubArtifactStore for InMemoryLoopStore {
             .collect())
     }
 
-    async fn get_artifact(&self, _: &AuthContext, id: ArtifactId) -> Result<Artifact, StoreError> {
+    async fn get_artifact(
+        &self,
+        _: &AuthContext,
+        id: ArtifactId,
+    ) -> Result<Artifact, RunStoreError> {
         let s = self.state.lock().unwrap();
         s.artifacts
             .iter()
             .find(|a| a.id == id)
             .cloned()
-            .ok_or(StoreError::ArtifactNotFound(id))
+            .ok_or(RunStoreError::ArtifactNotFound(id))
     }
 }

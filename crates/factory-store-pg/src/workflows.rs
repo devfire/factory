@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, WorkflowId};
@@ -26,7 +26,7 @@ impl PgStore {
         workflow_id: WorkflowId,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let (after_at, after_id) =
             after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
@@ -43,7 +43,9 @@ impl PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(RunRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 }
 
@@ -55,7 +57,7 @@ impl WorkflowStore for PgStore {
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRequest,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowDetail>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowDetail>, RunStoreError> {
         auth.require_admin("creating workflows")?;
         validate_workflow_description(&req.description)?;
         let scope = format!("create_workflow:{}:{}", auth.tenant_id, auth.user_id);
@@ -88,11 +90,11 @@ impl WorkflowStore for PgStore {
 
         if let Err(err) = insert_res {
             if is_active_name_conflict(&err) {
-                return Err(StoreError::WorkflowNameConflict {
+                return Err(RunStoreError::WorkflowNameConflict {
                     name: req.name.clone(),
                 });
             }
-            return Err(map_sqlx_err(err));
+            return Err(map_sqlx_err(err).into());
         }
 
         let layout_json = encode_layout(req.layout.as_ref())?;
@@ -158,7 +160,7 @@ impl WorkflowStore for PgStore {
         idempotency_key: &IdempotencyKey,
         req: &CreateWorkflowRevisionRequest,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRevision>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRevision>, RunStoreError> {
         auth.require_admin("publishing workflow revisions")?;
         let scope = format!(
             "create_workflow_revision:{}:{}:{workflow_id}",
@@ -183,14 +185,14 @@ impl WorkflowStore for PgStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
+        .ok_or(RunStoreError::WorkflowNotFound(workflow_id))?;
 
         let wf = wf_row.into_domain()?;
         if wf.archived_at.is_some() {
-            return Err(StoreError::WorkflowArchived(workflow_id));
+            return Err(RunStoreError::WorkflowArchived(workflow_id));
         }
         if req.name != wf.name {
-            return Err(StoreError::WorkflowNameMismatch {
+            return Err(RunStoreError::WorkflowNameMismatch {
                 workflow_id,
                 expected: wf.name,
                 actual: req.name.clone(),
@@ -199,7 +201,7 @@ impl WorkflowStore for PgStore {
         if let Some(expected) = req.expected_revision
             && expected != wf.latest_revision
         {
-            return Err(StoreError::WorkflowRevisionConflict {
+            return Err(RunStoreError::WorkflowRevisionConflict {
                 workflow_id,
                 expected,
                 actual: wf.latest_revision,
@@ -209,10 +211,10 @@ impl WorkflowStore for PgStore {
         let next_rev =
             wf.latest_revision
                 .checked_add(1)
-                .ok_or_else(|| StoreError::InvalidTransition {
+                .ok_or_else(|| RunStoreError::InvalidTransition {
                     reason: format!("workflow {workflow_id} revision counter overflow"),
                 })?;
-        let next_rev_i32 = i32::try_from(next_rev).map_err(|_| StoreError::InvalidTransition {
+        let next_rev_i32 = i32::try_from(next_rev).map_err(|_| RunStoreError::InvalidTransition {
             reason: format!("workflow {workflow_id} revision counter overflow"),
         })?;
 
@@ -275,7 +277,7 @@ impl WorkflowStore for PgStore {
         workflow_id: WorkflowId,
         req: &UpdateWorkflowMetadataRequest,
         now: DateTime<Utc>,
-    ) -> Result<Workflow, StoreError> {
+    ) -> Result<Workflow, RunStoreError> {
         auth.require_admin("updating workflows")?;
         validate_workflow_description(&req.description)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -288,10 +290,10 @@ impl WorkflowStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some(archived_at) = archived_at else {
-            return Err(StoreError::WorkflowNotFound(workflow_id));
+            return Err(RunStoreError::WorkflowNotFound(workflow_id));
         };
         if archived_at.is_some() {
-            return Err(StoreError::WorkflowArchived(workflow_id));
+            return Err(RunStoreError::WorkflowArchived(workflow_id));
         }
         let row = sqlx::query_as::<_, WorkflowRow>(
             "UPDATE workflows SET description = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4 \
@@ -321,7 +323,7 @@ impl WorkflowStore for PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         auth.require_admin("archiving workflows")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let res = sqlx::query(
@@ -335,7 +337,7 @@ impl WorkflowStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::WorkflowNotFound(workflow_id));
+            return Err(RunStoreError::WorkflowNotFound(workflow_id));
         }
         notify_change_tx(
             &mut tx,
@@ -353,7 +355,7 @@ impl WorkflowStore for PgStore {
         &self,
         auth: &AuthContext,
         workflow_id: WorkflowId,
-    ) -> Result<WorkflowDetail, StoreError> {
+    ) -> Result<WorkflowDetail, RunStoreError> {
         let wf_row = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
              FROM workflows WHERE id = $1 AND tenant_id = $2",
@@ -363,7 +365,7 @@ impl WorkflowStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
+        .ok_or(RunStoreError::WorkflowNotFound(workflow_id))?;
         let workflow = wf_row.into_domain()?;
         let revision = self
             .get_workflow_revision(auth, workflow_id, workflow.latest_revision)
@@ -377,7 +379,7 @@ impl WorkflowStore for PgStore {
         name: Option<&str>,
         limit: u32,
         after: Option<WorkflowListCursor>,
-    ) -> Result<Vec<Workflow>, StoreError> {
+    ) -> Result<Vec<Workflow>, RunStoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
         let (after_at, after_id) =
             after.map_or((None, None), |c| (Some(c.updated_at), Some(c.id.as_uuid())));
@@ -404,11 +406,11 @@ impl WorkflowStore for PgStore {
         workflow_id: WorkflowId,
         limit: u32,
         after: Option<u32>,
-    ) -> Result<Vec<WorkflowRevisionSummary>, StoreError> {
+    ) -> Result<Vec<WorkflowRevisionSummary>, RunStoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
         let after_i32 = after.map(i32::try_from).transpose().map_err(|_| {
-            StoreError::WorkflowRevisionNotFound {
+            RunStoreError::WorkflowRevisionNotFound {
                 workflow_id,
                 revision: after.unwrap_or(u32::MAX),
             }
@@ -436,14 +438,14 @@ impl WorkflowStore for PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         revision: u32,
-    ) -> Result<WorkflowRevision, StoreError> {
+    ) -> Result<WorkflowRevision, RunStoreError> {
         let rev_i32 =
-            i32::try_from(revision).map_err(|_| StoreError::WorkflowRevisionNotFound {
+            i32::try_from(revision).map_err(|_| RunStoreError::WorkflowRevisionNotFound {
                 workflow_id,
                 revision,
             })?;
         if rev_i32 < 1 {
-            return Err(StoreError::WorkflowRevisionNotFound {
+            return Err(RunStoreError::WorkflowRevisionNotFound {
                 workflow_id,
                 revision,
             });
@@ -458,7 +460,7 @@ impl WorkflowStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::WorkflowRevisionNotFound {
+        .ok_or(RunStoreError::WorkflowRevisionNotFound {
             workflow_id,
             revision,
         })?;
@@ -470,7 +472,7 @@ impl WorkflowStore for PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let limit_i64 = i64::from(limit.clamp(1, 500));
         let rows = sqlx::query_as::<_, RunSummaryRow>(run_summary_query!(
@@ -482,6 +484,8 @@ impl WorkflowStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(RunSummaryRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 }

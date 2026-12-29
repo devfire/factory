@@ -7,11 +7,10 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, RunId};
 use factory_core::model::{
-    AttemptErrorKind, AttemptKind, AttemptStatus, RunEventKind, RunLimits, TaskAttempt,
-    TaskStatus,
+    AttemptErrorKind, AttemptKind, AttemptStatus, RunEventKind, RunLimits, TaskAttempt, TaskStatus,
 };
 use factory_core::ports::{FinishAttemptRequest, LeaseFence};
 use factory_dsl::TaskErrorCode;
@@ -25,7 +24,7 @@ impl PgStore {
         &self,
         fence: &LeaseFence,
         lease_ttl: Duration,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let task_id = fence.task_id;
         let lease_owner = &fence.lease_owner;
         let lease_epoch = fence.lease_epoch;
@@ -54,7 +53,7 @@ impl PgStore {
         external_id: &ExternalExecutionId,
         kind: AttemptKind,
         now: DateTime<Utc>,
-    ) -> Result<TaskAttempt, StoreError> {
+    ) -> Result<TaskAttempt, RunStoreError> {
         let task_id = fence.task_id;
         let lease_owner = &fence.lease_owner;
         let lease_epoch = fence.lease_epoch;
@@ -104,14 +103,8 @@ impl PgStore {
             .await
             .map_err(map_sqlx_err)?;
 
-            crate::transitions::fail_run_budget_exceeded_tx(
-                &mut tx,
-                run_id,
-                task_id,
-                &reason,
-                now,
-            )
-            .await?;
+            crate::transitions::fail_run_budget_exceeded_tx(&mut tx, run_id, task_id, &reason, now)
+                .await?;
 
             push_event_tx(
                 &mut tx,
@@ -128,7 +121,7 @@ impl PgStore {
             .await?;
 
             tx.commit().await.map_err(map_sqlx_err)?;
-            return Err(StoreError::BudgetExceeded { reason });
+            return Err(RunStoreError::BudgetExceeded { reason });
         }
 
         let cnt: i32 =
@@ -188,11 +181,11 @@ impl PgStore {
         attempt_id: factory_core::ids::AttemptId,
         fence: &LeaseFence,
         skills: &[factory_core::skill::ResolvedSkillRef],
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let task_id = fence.task_id;
         let lease_owner = &fence.lease_owner;
         let lease_epoch = fence.lease_epoch;
-        let skills_json = serde_json::to_value(skills).map_err(|e| StoreError::Backend {
+        let skills_json = serde_json::to_value(skills).map_err(|e| RunStoreError::Backend {
             message: format!("attempt skills serialize failed: {e}"),
             source: Some(Box::new(e)),
         })?;
@@ -218,7 +211,7 @@ impl PgStore {
         &self,
         finish: FinishAttemptRequest,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let FinishAttemptRequest {
             attempt_id,
             fence,

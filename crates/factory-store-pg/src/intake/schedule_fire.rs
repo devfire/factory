@@ -3,7 +3,7 @@
 //! `schedules (FOR UPDATE SKIP LOCKED)` -> `work_items`.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IntakeStoreError;
 use factory_core::intake::{
     CronSchedule, DueSchedule, EnqueueOutcome, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES,
     MisfirePolicy, NewWorkItem, OverlapPolicy, SCHEDULE_MISFIRE_GRACE, Schedule, WorkItemCreator,
@@ -59,7 +59,7 @@ impl PgStore {
         &self,
         due: &DueSchedule,
         now: DateTime<Utc>,
-    ) -> Result<FireOutcome, StoreError> {
+    ) -> Result<FireOutcome, IntakeStoreError> {
         match self.try_fire(due, now).await {
             Err(err) if !err.is_transient() => self.record_fire_failure(due, &err, now).await,
             other => other,
@@ -70,7 +70,7 @@ impl PgStore {
         &self,
         due: &DueSchedule,
         now: DateTime<Utc>,
-    ) -> Result<FireOutcome, StoreError> {
+    ) -> Result<FireOutcome, IntakeStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_repository_tx(&mut tx, due.tenant_id, due.repository_id).await?;
         let row = sqlx::query_as::<_, ScheduleRow>(&format!(
@@ -94,7 +94,7 @@ impl PgStore {
         let next = CronSchedule::parse(&schedule.spec.cron_expr)
             .ok()
             .and_then(|cron| cron.next_after(now.max(due.scheduled_for)))
-            .ok_or_else(|| StoreError::InvalidIntakeRequest {
+            .ok_or_else(|| IntakeStoreError::InvalidIntakeRequest {
                 reason: "stored cron expression never fires".to_owned(),
             })?;
 
@@ -121,7 +121,7 @@ impl PgStore {
                     (FireOutcome::SkippedOverlap, "skipped_overlap", None)
                 }
                 EnqueueOutcome::BacklogFull => {
-                    return Err(StoreError::WorkItemConflict {
+                    return Err(IntakeStoreError::WorkItemConflict {
                         reason: "tenant reached max active work items".to_owned(),
                     });
                 }
@@ -187,10 +187,10 @@ impl PgStore {
     async fn record_fire_failure(
         &self,
         due: &DueSchedule,
-        err: &StoreError,
+        err: &IntakeStoreError,
         now: DateTime<Utc>,
-    ) -> Result<FireOutcome, StoreError> {
-        let counts = !matches!(err, StoreError::WorkItemConflict { .. });
+    ) -> Result<FireOutcome, IntakeStoreError> {
+        let counts = !matches!(err, IntakeStoreError::WorkItemConflict { .. });
         let current: Option<(String, i32)> = sqlx::query_as(
             "SELECT cron_expr, consecutive_failures FROM schedules WHERE tenant_id = $1 AND id = $2",
         )

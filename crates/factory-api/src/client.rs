@@ -30,8 +30,7 @@ pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// a rendered prompt of up to 64 KiB — with room for JSON escaping, plus
 /// envelope slack. Runs and schedules carry only one 64 KiB prompt per item
 /// and stay well under this; skills use their own bound of the same order.
-pub(crate) const MAX_LIST_RESPONSE_BYTES: usize =
-    200 * 2 * 64 * 1024 * 2 + 1024 * 1024;
+pub(crate) const MAX_LIST_RESPONSE_BYTES: usize = 200 * 2 * 64 * 1024 * 2 + 1024 * 1024;
 /// Upper bound on `GET /v1/runs/{run_id}/plan` JSON responses: a legitimate
 /// `MAX_ARTIFACT_BYTES` plan plus JSON string escaping, the bound workflow
 /// YAML (at most 64 KiB, escaped), and `PlanResponse` envelope metadata.
@@ -387,8 +386,8 @@ impl FactoryClient {
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
         factory_egress::read_body_capped(resp, MAX_ARTIFACT_BYTES)
-        .await
-        .map_err(|e| map_body_error(MAX_ARTIFACT_BYTES, e))
+            .await
+            .map_err(|e| map_body_error(MAX_ARTIFACT_BYTES, e))
     }
 
     /// Validates a workflow via `POST /v1/workflows/validate`.
@@ -502,7 +501,8 @@ impl FactoryClient {
         &self,
         url: &Url,
     ) -> Result<Resp, ClientError> {
-        self.get_json_url_with_cap(url, MAX_LIST_RESPONSE_BYTES).await
+        self.get_json_url_with_cap(url, MAX_LIST_RESPONSE_BYTES)
+            .await
     }
 
     pub(crate) async fn get_json_url_with_cap<Resp: DeserializeOwned>(
@@ -555,8 +555,7 @@ impl FactoryClient {
         let headers = headers.to_vec();
         let (resp, _) = self
             .send_with_retry_status(Method::POST, &url, None, |builder| {
-                let mut builder =
-                    builder.header(reqwest::header::CONTENT_TYPE, "application/json");
+                let mut builder = builder.header(reqwest::header::CONTENT_TYPE, "application/json");
                 for (name, value) in &headers {
                     builder = builder.header(*name, *value);
                 }
@@ -623,11 +622,9 @@ impl FactoryClient {
         Req: Serialize + ?Sized,
     {
         let (resp, saw_retryable_failure) = self
-            .send_with_retry_status(method.clone(), url, idempotency_key, |builder| {
-                match body {
-                    Some(payload) => builder.json(payload),
-                    None => builder,
-                }
+            .send_with_retry_status(method.clone(), url, idempotency_key, |builder| match body {
+                Some(payload) => builder.json(payload),
+                None => builder,
             })
             .await?;
         let status = resp.status();
@@ -658,8 +655,7 @@ impl FactoryClient {
     ) -> reqwest::RequestBuilder {
         let mut builder = self.http.request(method, url.clone()).timeout(timeout);
         if let Some(api_key) = &self.api_key {
-            builder =
-                builder.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
+            builder = builder.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
         }
         if let Some(key) = idempotency_key {
             builder = builder.header(IDEMPOTENCY_KEY_HEADER.as_str(), key.as_str());
@@ -721,10 +717,9 @@ impl FactoryClient {
                     // Only a `409` needs its body to decide retryability
                     // (the idempotency-in-progress marker).
                     if status == StatusCode::CONFLICT {
-                        let bytes =
-                            factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
-                                .await
-                                .unwrap_or_default();
+                        let bytes = factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
+                            .await
+                            .unwrap_or_default();
                         let problem = serde_json::from_slice::<ProblemDetails>(&bytes).ok();
                         if !is_retryable_status(status, problem.as_ref()) {
                             return Err(status_error(status, &method, url, &bytes));
@@ -733,8 +728,8 @@ impl FactoryClient {
                             return Err(status_error(status, &method, url, &bytes));
                         }
                         saw_retryable_failure = true;
-                        let delay = retry_after
-                            .unwrap_or_else(|| self.policy.backoff_delay(attempt));
+                        let delay =
+                            retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
                         if !sleep_within_deadline(delay, deadline).await {
                             return Err(status_error(status, &method, url, &bytes));
                         }
@@ -742,8 +737,8 @@ impl FactoryClient {
                     }
                     if is_retryable_status(status, None) && attempt < max_attempts {
                         saw_retryable_failure = true;
-                        let delay = retry_after
-                            .unwrap_or_else(|| self.policy.backoff_delay(attempt));
+                        let delay =
+                            retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
                         if !sleep_within_deadline(delay, deadline).await {
                             let bytes =
                                 factory_egress::read_body_capped(resp, MAX_JSON_RESPONSE_BYTES)
@@ -867,10 +862,7 @@ async fn sleep_within_deadline(delay: Duration, deadline: Instant) -> bool {
 }
 
 /// Maps the shared capped-reader failure onto [`ClientError`].
-pub(crate) fn map_body_error(
-    max_bytes: usize,
-    err: factory_egress::BodyReadError,
-) -> ClientError {
+pub(crate) fn map_body_error(max_bytes: usize, err: factory_egress::BodyReadError) -> ClientError {
     match err {
         factory_egress::BodyReadError::TooLarge => ClientError::ResponseTooLarge { max_bytes },
         factory_egress::BodyReadError::Failed(e) => ClientError::Transport(e),

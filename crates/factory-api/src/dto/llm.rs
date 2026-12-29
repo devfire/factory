@@ -98,7 +98,11 @@ pub struct PatchLlmProviderRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_length = 1, max_length = 128)]
     pub display_name: Option<String>,
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(value_type = bool)]
     pub enabled: Option<bool>,
     /// Present-with-null clears the policy expiry.
@@ -117,7 +121,11 @@ pub struct PatchLlmProviderRequest {
     #[schema(value_type = Option<i64>, minimum = 0)]
     pub spend_ceiling_micros_usd: Option<Option<i64>>,
     /// Non-secret federation config replacement (validated per kind enrollment).
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(value_type = Object)]
     pub config_json: Option<serde_json::Value>,
 }

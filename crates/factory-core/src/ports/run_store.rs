@@ -1,6 +1,6 @@
 //! Run ports for the request plane: control-plane writes and read queries.
 
-use crate::error::StoreError;
+use crate::error::RunStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, TaskId, WorkflowId};
 use crate::model::{
@@ -34,7 +34,7 @@ pub trait RunControlStore: Send + Sync + 'static {
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError>;
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError>;
 
     /// Atomically resolves the approval gate `approval_id` under
     /// `(approval:{tenant_id}:{user_id}:{run_id}, key)` and schedules either
@@ -53,7 +53,7 @@ pub trait RunControlStore: Send + Sync + 'static {
         approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError>;
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError>;
 }
 
 /// Keyset cursor for run lists ordered by `created_at DESC, id DESC`:
@@ -67,7 +67,11 @@ pub struct RunListCursor {
 /// Tenant-scoped run read port.
 #[async_trait]
 pub trait RunQueryStore: Send + Sync + 'static {
-    async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
+    async fn get_run(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<WorkflowRun, RunStoreError>;
 
     /// Lists runs ordered by `created_at DESC, id DESC`. `after` is the
     /// keyset cursor of the last row of the previous page (`None` for
@@ -78,10 +82,10 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError>;
+    ) -> Result<Vec<WorkflowRun>, RunStoreError>;
 
     /// The newest runs started from one saved workflow, newest first.
-    /// Returns [`StoreError::WorkflowNotFound`] for a workflow the tenant
+    /// Returns [`RunStoreError::WorkflowNotFound`] for a workflow the tenant
     /// does not have.
     async fn list_workflow_runs(
         &self,
@@ -89,7 +93,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         workflow_id: WorkflowId,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError>;
+    ) -> Result<Vec<WorkflowRun>, RunStoreError>;
 
     /// Lists the tenant's newest runs like [`Self::list_runs`], without
     /// loading `workflow_yaml`/`prompt`.
@@ -100,7 +104,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         let runs = self.list_runs(auth, limit, None).await?;
         Ok(runs.into_iter().map(RunSummary::from).collect())
     }
@@ -112,7 +116,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_sha256: &Sha256Hex,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError>;
+    ) -> Result<Vec<RunSummary>, RunStoreError>;
 
     /// Counts distinct `workflow_sha256` values among the tenant's newest
     /// `limit` runs whose `workflow_id IS NULL` (inline snapshots), without
@@ -128,7 +132,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, RunStoreError> {
         let runs = self.list_runs(auth, limit, None).await?;
         let distinct = runs
             .iter()
@@ -142,7 +146,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<WorkflowTask>, StoreError>;
+    ) -> Result<Vec<WorkflowTask>, RunStoreError>;
 
     /// Lists all attempts of a run's tasks, oldest first per task.
     ///
@@ -152,11 +156,11 @@ pub trait RunQueryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<TaskAttempt>, StoreError>;
+    ) -> Result<Vec<TaskAttempt>, RunStoreError>;
 
     /// Fetches one task of a run without loading the run's other tasks.
     ///
-    /// Returns [`StoreError::TaskNotFound`] when the task is not in the
+    /// Returns [`RunStoreError::TaskNotFound`] when the task is not in the
     /// run (or the run is not in `auth.tenant_id`). The default derives
     /// the result from [`Self::list_tasks`]; stores with a dedicated
     /// single-row query override it.
@@ -165,19 +169,19 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: RunId,
         task_id: TaskId,
-    ) -> Result<WorkflowTask, StoreError> {
+    ) -> Result<WorkflowTask, RunStoreError> {
         self.list_tasks(auth, run_id)
             .await?
             .into_iter()
             .find(|t| t.id == task_id)
-            .ok_or(StoreError::TaskNotFound(task_id))
+            .ok_or(RunStoreError::TaskNotFound(task_id))
     }
 
     async fn get_latest_approval(
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Option<ApprovalRequest>, StoreError>;
+    ) -> Result<Option<ApprovalRequest>, RunStoreError>;
 
     /// Lists append-only run events strictly after `after_seq`, bounded to `1..=MAX_EVENTS_PAGE_QUERY`.
     ///
@@ -191,7 +195,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError>;
+    ) -> Result<Vec<RunEvent>, RunStoreError>;
 
     /// Live output of a run's steps with `seq > after_seq`, oldest first.
     /// The default has none, for stores that record no live output.
@@ -201,7 +205,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         _run_id: RunId,
         _after_seq: i64,
         _limit: u32,
-    ) -> Result<Vec<LiveOutputChunk>, StoreError> {
+    ) -> Result<Vec<LiveOutputChunk>, RunStoreError> {
         Ok(Vec::new())
     }
 
@@ -212,5 +216,5 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: RunId,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError>;
+    ) -> Result<Vec<RunEvent>, RunStoreError>;
 }

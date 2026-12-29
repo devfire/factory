@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IntakeStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
 use factory_core::intake::{
@@ -22,23 +22,23 @@ use crate::intake::schedule_rows::{SCHEDULE_COLUMNS, ScheduleRow};
 use crate::repositories::lock_repository_tx;
 
 /// The first occurrence of `cron_expr` after `now`.
-fn first_fire(cron_expr: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, StoreError> {
+fn first_fire(cron_expr: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, IntakeStoreError> {
     CronSchedule::parse(cron_expr)
         .map_err(|e| e.to_string())
         .and_then(|cron| {
             cron.next_after(now)
                 .ok_or_else(|| "cron never fires".to_owned())
         })
-        .map_err(|reason| StoreError::InvalidIntakeRequest { reason })
+        .map_err(|reason| IntakeStoreError::InvalidIntakeRequest { reason })
 }
 
-fn write_error(err: sqlx::Error, name: &str) -> StoreError {
+fn write_error(err: sqlx::Error, name: &str) -> IntakeStoreError {
     if is_unique_violation(&err, None) {
-        StoreError::ScheduleConflict {
+        IntakeStoreError::ScheduleConflict {
             reason: format!("a schedule named `{name}` already exists for this repository"),
         }
     } else {
-        map_sqlx_err(err)
+        IntakeStoreError::from(map_sqlx_err(err))
     }
 }
 
@@ -78,7 +78,7 @@ impl ScheduleStore for PgStore {
         auth: &AuthContext,
         spec: &ScheduleSpec,
         now: DateTime<Utc>,
-    ) -> Result<Schedule, StoreError> {
+    ) -> Result<Schedule, IntakeStoreError> {
         auth.require_admin("creating schedules")?;
         validate_work_item_run_inputs(&spec.prompt, &spec.verify_command, &spec.limits)?;
         let next_fire_at = first_fire(&spec.cron_expr, now)?;
@@ -94,7 +94,7 @@ impl ScheduleStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if u64::try_from(count).unwrap_or(u64::MAX) >= MAX_SCHEDULES_PER_TENANT {
-            return Err(StoreError::ScheduleConflict {
+            return Err(IntakeStoreError::ScheduleConflict {
                 reason: format!("tenant reached max {MAX_SCHEDULES_PER_TENANT} schedules"),
             });
         }
@@ -130,7 +130,7 @@ impl ScheduleStore for PgStore {
         .await
         .map_err(|e| write_error(e, &spec.name))?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_domain()
+        row.into_domain().map_err(Into::into)
     }
 
     async fn list_schedules(
@@ -139,7 +139,7 @@ impl ScheduleStore for PgStore {
         repository_id: Option<RepositoryId>,
         limit: u32,
         after: Option<ScheduleListCursor>,
-    ) -> Result<Vec<Schedule>, StoreError> {
+    ) -> Result<Vec<Schedule>, IntakeStoreError> {
         let (after_at, after_id) =
             after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, ScheduleRow>(&format!(
@@ -157,14 +157,16 @@ impl ScheduleStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(ScheduleRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn get_schedule(
         &self,
         auth: &AuthContext,
         id: ScheduleId,
-    ) -> Result<Schedule, StoreError> {
+    ) -> Result<Schedule, IntakeStoreError> {
         sqlx::query_as::<_, ScheduleRow>(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules \
              WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL"
@@ -174,8 +176,9 @@ impl ScheduleStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::ScheduleNotFound(id))?
+        .ok_or(IntakeStoreError::ScheduleNotFound(id))?
         .into_domain()
+        .map_err(Into::into)
     }
 
     async fn update_schedule(
@@ -184,7 +187,7 @@ impl ScheduleStore for PgStore {
         id: ScheduleId,
         patch: &SchedulePatch,
         now: DateTime<Utc>,
-    ) -> Result<Schedule, StoreError> {
+    ) -> Result<Schedule, IntakeStoreError> {
         auth.require_admin("updating schedules")?;
         // The repository is immutable, so it can be read before locking and
         // then locked first, matching the canonical lock order.
@@ -200,7 +203,7 @@ impl ScheduleStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::ScheduleNotFound(id))?
+        .ok_or(IntakeStoreError::ScheduleNotFound(id))?
         .into_domain()?;
 
         let was_enabled = current.spec.enabled;
@@ -285,7 +288,7 @@ impl ScheduleStore for PgStore {
         .await
         .map_err(|e| write_error(e, &spec.name))?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_domain()
+        row.into_domain().map_err(Into::into)
     }
 
     async fn archive_schedule(
@@ -293,7 +296,7 @@ impl ScheduleStore for PgStore {
         auth: &AuthContext,
         id: ScheduleId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IntakeStoreError> {
         auth.require_admin("deleting schedules")?;
         let res = sqlx::query(
             "UPDATE schedules SET archived_at = $1, enabled = false, updated_at = $1 \
@@ -306,7 +309,7 @@ impl ScheduleStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::ScheduleNotFound(id));
+            return Err(IntakeStoreError::ScheduleNotFound(id));
         }
         Ok(())
     }
@@ -315,7 +318,7 @@ impl ScheduleStore for PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<DueSchedule>, StoreError> {
+    ) -> Result<Vec<DueSchedule>, IntakeStoreError> {
         let rows: Vec<(Uuid, Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
             "SELECT id, tenant_id, repository_id, next_fire_at FROM schedules \
              WHERE enabled = true AND archived_at IS NULL AND next_fire_at <= $1 \
@@ -340,7 +343,10 @@ impl ScheduleStore for PgStore {
             .collect())
     }
 
-    async fn next_schedule_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError> {
+    async fn next_schedule_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, IntakeStoreError> {
         // `GREATEST` ignores a `NULL` retry time.
         let millis: Option<i64> = sqlx::query_scalar(
             "SELECT (EXTRACT(EPOCH FROM MIN(GREATEST(next_fire_at, retry_at)) - $1) * 1000)::BIGINT \
@@ -357,7 +363,7 @@ impl ScheduleStore for PgStore {
         &self,
         due: &DueSchedule,
         now: DateTime<Utc>,
-    ) -> Result<FireOutcome, StoreError> {
+    ) -> Result<FireOutcome, IntakeStoreError> {
         self.fire_schedule_inner(due, now).await
     }
 }

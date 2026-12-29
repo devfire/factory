@@ -105,7 +105,8 @@ pub(super) async fn route_task_failure(
                 "schedule_retry_fenced",
                 || deps.store.schedule_retry_fenced(retry.clone(), ctx.now),
             )
-            .await;
+            .await
+            .map_err(Into::into);
         }
     }
     if failure.allow_catch
@@ -139,6 +140,7 @@ pub(super) async fn route_task_failure(
             .fail_task_fenced(failure_transition.clone(), ctx.now)
     })
     .await
+    .map_err(Into::into)
 }
 
 /// Parameters for routing a caught task error to a DSL `Catch` target state.

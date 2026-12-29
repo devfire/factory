@@ -7,14 +7,14 @@ use crate::db::map_sqlx_err;
 fn decode_run_status_rejects_unknown_and_missing_approval_id() {
     assert!(matches!(
         decode_run_status("bogus", &serde_json::json!({})),
-        Err(StoreError::Decode {
+        Err(SharedStoreError::Decode {
             entity: "run_status",
             ..
         })
     ));
     assert!(matches!(
         decode_run_status("waiting_approval", &serde_json::json!({})),
-        Err(StoreError::Decode {
+        Err(SharedStoreError::Decode {
             entity: "run_status",
             ..
         })
@@ -24,22 +24,22 @@ fn decode_run_status_rejects_unknown_and_missing_approval_id() {
 #[test]
 fn decode_errors_surface_typed_store_error() {
     assert!(matches!(
-        StoreError::from(TaskStatus::from_str("corrupt_status").unwrap_err()),
-        StoreError::Decode {
+        SharedStoreError::from(TaskStatus::from_str("corrupt_status").unwrap_err()),
+        SharedStoreError::Decode {
             entity: "task_status",
             ..
         }
     ));
     assert!(matches!(
-        StoreError::from(IdempotencyPolicy::from_str("bogus").unwrap_err()),
-        StoreError::Decode {
+        SharedStoreError::from(IdempotencyPolicy::from_str("bogus").unwrap_err()),
+        SharedStoreError::Decode {
             entity: "idempotency_policy",
             ..
         }
     ));
     assert!(matches!(
-        StoreError::from(ApprovalStatus::from_str("bogus").unwrap_err()),
-        StoreError::Decode {
+        SharedStoreError::from(ApprovalStatus::from_str("bogus").unwrap_err()),
+        SharedStoreError::Decode {
             entity: "approval_status",
             ..
         }
@@ -56,13 +56,13 @@ fn decode_errors_surface_typed_store_error() {
     };
     assert!(matches!(
         bad_size.into_domain(),
-        Err(StoreError::Decode {
+        Err(SharedStoreError::Decode {
             entity: "artifact_summary",
             ..
         })
     ));
     let col_err = map_sqlx_err(sqlx::Error::ColumnNotFound("renamed_col".to_owned()));
-    assert!(matches!(col_err, StoreError::Decode { .. }));
+    assert!(matches!(col_err, SharedStoreError::Decode { .. }));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn negative_counters_are_decode_errors() {
     for row in [run_row(-1, 0), run_row(0, -1)] {
         assert!(matches!(
             row.into_domain(),
-            Err(StoreError::Decode {
+            Err(SharedStoreError::Decode {
                 entity: "workflow_run",
                 ..
             })
@@ -126,7 +126,7 @@ fn negative_counters_are_decode_errors() {
     for row in [task_row(0), task_row(-1)] {
         assert!(matches!(
             row.into_domain(),
-            Err(StoreError::Decode {
+            Err(SharedStoreError::Decode {
                 entity: "workflow_task",
                 ..
             })

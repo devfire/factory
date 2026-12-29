@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{McpStoreError, RunStoreError, SharedStoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{AttemptId, McpServerId, RunId};
 use factory_core::mcp::{
@@ -26,7 +26,7 @@ impl McpExecutionStore for PgStore {
         &self,
         tenant_id: Uuid,
         run_id: RunId,
-    ) -> Result<Vec<RunMcpServerSnapshotEntry>, StoreError> {
+    ) -> Result<Vec<RunMcpServerSnapshotEntry>, McpStoreError> {
         #[derive(FromRow)]
         struct Row {
             mcp_server_id: Uuid,
@@ -48,13 +48,13 @@ impl McpExecutionStore for PgStore {
                     mcp_server_id: McpServerId::from_uuid(r.mcp_server_id),
                     name: r.name,
                     transport: factory_core::mcp::McpTransport::from_str(r.transport.as_str())
-                        .map_err(StoreError::from)?,
+                        .map_err(SharedStoreError::from)?,
                     endpoint_url: factory_core::mcp::McpEndpointUrl::parse(&r.endpoint_url)
-                        .map_err(|e| StoreError::InvalidMcpServer {
+                        .map_err(|e| McpStoreError::InvalidMcpServer {
                             reason: e.to_string(),
                         })?,
                     auth_mode: McpAuthMode::from_str(r.auth_mode.as_str())
-                        .map_err(StoreError::from)?,
+                        .map_err(SharedStoreError::from)?,
                     connected_by_user_id: r.connected_by_user_id,
                     oauth_client_id: r.oauth_client_id,
                     oauth_resource: r.oauth_resource,
@@ -70,7 +70,7 @@ impl McpExecutionStore for PgStore {
         &self,
         tenant_id: Uuid,
         mcp_server_id: McpServerId,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
+    ) -> Result<Option<McpServerRecord>, McpStoreError> {
         let row = sqlx::query_as::<_, McpServerRow>(&format!(
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2"
         ))
@@ -79,7 +79,9 @@ impl McpExecutionStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        row.map(McpServerRow::into_record).transpose()
+        row.map(McpServerRow::into_record)
+            .transpose()
+            .map_err(McpStoreError::from)
     }
 
     async fn try_claim_oauth_refresh_lease(
@@ -88,7 +90,7 @@ impl McpExecutionStore for PgStore {
         mcp_server_id: McpServerId,
         expected_generation: i64,
         lease_ttl_secs: i64,
-    ) -> Result<Option<DateTime<Utc>>, StoreError> {
+    ) -> Result<Option<DateTime<Utc>>, McpStoreError> {
         let lease: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE mcp_servers SET refresh_lease_until = NOW() + ($4 * INTERVAL '1 second') \
              WHERE tenant_id=$1 AND id=$2 AND enabled=true AND secret_encrypted IS NOT NULL \
@@ -110,7 +112,7 @@ impl McpExecutionStore for PgStore {
         key_id: String,
         token_expires_at: Option<DateTime<Utc>>,
         has_refresh_token: bool,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let res = sqlx::query(
             "UPDATE mcp_servers SET secret_encrypted=$5, key_id=$6, token_expires_at=$7, has_refresh_token=$8, \
              last_auth_error=NULL, refresh_lease_until=NULL, token_generation=token_generation+1, auth_status='connected', updated_at=NOW() \
@@ -128,7 +130,7 @@ impl McpExecutionStore for PgStore {
         expected_generation: i64,
         expected_lease_until: DateTime<Utc>,
         error_summary: String,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let res = sqlx::query(
             "UPDATE mcp_servers SET last_auth_error=$5, auth_status='refresh_failed', refresh_lease_until=NULL, updated_at=NOW() \
              WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4")
@@ -143,7 +145,7 @@ impl McpExecutionStore for PgStore {
         mcp_server_id: McpServerId,
         expected_generation: i64,
         expected_lease_until: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         let res = sqlx::query(
             "UPDATE mcp_servers SET refresh_lease_until=NULL \
              WHERE tenant_id=$1 AND id=$2 AND token_generation=$3 AND refresh_lease_until=$4",
@@ -174,14 +176,14 @@ struct BoundRow {
 }
 
 impl BoundRow {
-    fn check_connected(&self) -> Result<(), StoreError> {
+    fn check_connected(&self) -> Result<(), McpStoreError> {
         if !self.enabled {
-            return Err(StoreError::InvalidMcpServer {
+            return Err(McpStoreError::InvalidMcpServer {
                 reason: format!("MCP server `{}` is disabled", self.name),
             });
         }
         if self.auth_mode == "oauth2" && !self.has_secret {
-            return Err(StoreError::McpServerNotConnected(self.mcp_server_id));
+            return Err(McpStoreError::McpServerNotConnected(self.mcp_server_id));
         }
         Ok(())
     }
@@ -191,7 +193,7 @@ impl BoundRow {
         tenant_id: Uuid,
         run_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), SharedStoreError> {
         let meta: Option<factory_core::mcp::McpOAuthMetadata> = if self
             .oauth_config_json
             .as_object()
@@ -250,7 +252,7 @@ impl PgStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         params: &RunMcpSnapshotParams<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), McpStoreError> {
         let RunMcpSnapshotParams {
             tenant_id,
             caller,
@@ -270,7 +272,7 @@ impl PgStore {
             match caller {
                 Some(auth) => auth.require_admin("attaching MCP servers to inline runs")?,
                 None => {
-                    return Err(StoreError::Forbidden {
+                    return Err(McpStoreError::Forbidden {
                         reason: "system-originated runs cannot attach inline MCP servers"
                             .to_owned(),
                     });
@@ -291,7 +293,7 @@ impl PgStore {
         if is_saved {
             for (name, step_tools) in &refs {
                 let Some(bound) = bound_rows.iter().find(|r| &r.name == name) else {
-                    return Err(StoreError::InvalidMcpServer {
+                    return Err(McpStoreError::InvalidMcpServer {
                         reason: format!("MCP server `{name}` is not bound to this workflow"),
                     });
                 };
@@ -303,9 +305,9 @@ impl PgStore {
                         if let factory_core::mcp::McpValidationError::ToolOutsideBindingCeiling(t) =
                             &e
                         {
-                            StoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
+                            McpStoreError::McpToolOutsideBindingCeiling { tool: t.clone() }
                         } else {
-                            StoreError::InvalidMcpServer {
+                            McpStoreError::InvalidMcpServer {
                                 reason: e.to_string(),
                             }
                         }
@@ -330,7 +332,7 @@ impl PgStore {
         };
         for id in mcp_server_ids {
             let Some(row) = attached_rows.iter().find(|r| &r.mcp_server_id == id) else {
-                return Err(StoreError::McpServerNotFound(*id));
+                return Err(McpStoreError::McpServerNotFound(*id));
             };
             row.check_connected()?;
             if !snapshots.iter().any(|s| s.mcp_server_id == *id) {
@@ -343,7 +345,7 @@ impl PgStore {
                 .iter()
                 .find(|(name, _)| !attached_rows.iter().any(|r| &r.name == name))
         {
-            return Err(StoreError::InvalidMcpServer {
+            return Err(McpStoreError::InvalidMcpServer {
                 reason: format!("MCP server `{name}` is not in mcp_server_ids for this inline run"),
             });
         }
@@ -358,11 +360,11 @@ impl PgStore {
         attempt_id: AttemptId,
         fence: &LeaseFence,
         servers: &[ResolvedMcpServerRef],
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let task_id = fence.task_id;
         let lease_owner = &fence.lease_owner;
         let lease_epoch = fence.lease_epoch;
-        let json = serde_json::to_value(servers).map_err(|e| StoreError::Backend {
+        let json = serde_json::to_value(servers).map_err(|e| RunStoreError::Backend {
             message: format!("attempt mcp servers serialize failed: {e}"),
             source: Some(Box::new(e)),
         })?;

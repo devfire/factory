@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::llm_provider::LlmProviderConnection;
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -28,7 +28,7 @@ pub(crate) async fn fetch_run_connections(
     pool: &sqlx::PgPool,
     tenant_id: Uuid,
     run_id: Uuid,
-) -> Result<Vec<LlmProviderConnection>, StoreError> {
+) -> Result<Vec<LlmProviderConnection>, SharedStoreError> {
     let snapshot = sqlx::query_as::<_, RunProviderRow>(
         "SELECT llm_provider_id, kind, created_at FROM run_llm_providers \
          WHERE tenant_id = $1 AND run_id = $2 ORDER BY created_at, llm_provider_id",

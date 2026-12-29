@@ -440,7 +440,8 @@ async fn status_comment_marker_on_second_page_is_updated_not_duplicated() {
 async fn secondary_rate_limits_are_transient() {
     for response in [
         ResponseTemplate::new(403).insert_header("retry-after", "60"),
-        ResponseTemplate::new(403).set_body_json(json!({ "message": "You have exceeded a secondary rate limit" })),
+        ResponseTemplate::new(403)
+            .set_body_json(json!({ "message": "You have exceeded a secondary rate limit" })),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -504,5 +505,8 @@ async fn commit_author_lookup_is_authenticated() {
         .await
         .unwrap();
     assert_eq!(author.name, "factory-test[bot]");
-    assert_eq!(author.email, "123+factory-test[bot]@users.noreply.github.com");
+    assert_eq!(
+        author.email,
+        "123+factory-test[bot]@users.noreply.github.com"
+    );
 }

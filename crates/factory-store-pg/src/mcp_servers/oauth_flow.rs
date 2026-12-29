@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::McpStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::McpServerId;
 use factory_core::mcp::{
@@ -20,7 +20,7 @@ impl McpOAuthFlowStore for PgStore {
     async fn create_mcp_oauth_request(
         &self,
         request: &NewMcpOAuthRequest,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), McpStoreError> {
         let m = &request.oauth_metadata;
         sqlx::query(
             "INSERT INTO mcp_oauth_auth_requests (state_sha256, code_verifier, mcp_server_id, tenant_id, user_id, issuer, resource, authorization_endpoint, token_endpoint, registration_endpoint, client_id, client_profile, token_endpoint_auth_method, scopes_requested, authorization_response_iss_parameter_supported, oauth_config_generation, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)")
@@ -40,7 +40,7 @@ impl McpOAuthFlowStore for PgStore {
         auth: &AuthContext,
         state_sha256: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<ConsumedMcpOAuthRequest>, StoreError> {
+    ) -> Result<Option<ConsumedMcpOAuthRequest>, McpStoreError> {
         #[derive(FromRow)]
         struct Row {
             tenant_id: uuid::Uuid,
@@ -92,7 +92,7 @@ impl McpOAuthFlowStore for PgStore {
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, McpStoreError> {
         purge_expired_rows(
             &self.pool,
             "mcp_oauth_auth_requests",
@@ -101,6 +101,7 @@ impl McpOAuthFlowStore for PgStore {
             limit,
         )
         .await
+        .map_err(McpStoreError::from)
     }
 
     async fn store_mcp_oauth_tokens(
@@ -109,7 +110,7 @@ impl McpOAuthFlowStore for PgStore {
         id: McpServerId,
         tokens: &StoreMcpOAuthTokens,
         now: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         auth.require_admin("storing MCP OAuth tokens")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let existing = sqlx::query_as::<_, McpServerRow>(&format!(
@@ -120,11 +121,11 @@ impl McpOAuthFlowStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
+        .ok_or(McpStoreError::McpServerNotFound(id.as_uuid()))?;
         // Tokens were issued for the configuration the login started from; saving
         // them on a reconfigured server would send them to another endpoint.
         if existing.oauth_config_generation != tokens.expected_config_generation {
-            return Err(StoreError::McpServerConfigChanged(id.as_uuid()));
+            return Err(McpStoreError::McpServerConfigChanged(id.as_uuid()));
         }
         let was_connected = existing.secret_encrypted.is_some();
         // Never write oauth_scopes / oauth_client_profile here: they are the
@@ -154,6 +155,6 @@ impl McpOAuthFlowStore for PgStore {
         )
         .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_record()
+        row.into_record().map_err(McpStoreError::from)
     }
 }

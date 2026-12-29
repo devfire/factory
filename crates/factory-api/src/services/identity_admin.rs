@@ -10,7 +10,8 @@
 use std::sync::Arc;
 
 use factory_core::identity::{
-    AuthContext, IdentityStore, MembershipAuditCursor, MembershipAuditEvent, ProviderKind, TenantRole,
+    AuthContext, IdentityStore, MembershipAuditCursor, MembershipAuditEvent, ProviderKind,
+    TenantRole,
 };
 use factory_core::identity_admin::{LocalUser, PasswordChange, RemovedMembership, TenantMember};
 use factory_core::local_auth::{hash_password, normalize_username, validate_password};

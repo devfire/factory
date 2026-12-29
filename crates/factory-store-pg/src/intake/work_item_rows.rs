@@ -1,7 +1,7 @@
 //! Row decoding and transactional helpers shared across work-item persistence.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{IntakeStoreError, SharedStoreError};
 use factory_core::ids::{
     IntakeRuleId, IntakeSourceId, RepositoryId, RunId, ScheduleId, WorkItemId, WorkflowId,
 };
@@ -70,8 +70,8 @@ pub(crate) const WORK_ITEM_COLUMNS: &str = "id, tenant_id, repository_id, rule_i
     next_dispatch_at, created_at, updated_at";
 
 impl WorkItemRow {
-    pub(crate) fn into_domain(self) -> Result<WorkItem, StoreError> {
-        let dec = |msg: String| StoreError::Decode {
+    pub(crate) fn into_domain(self) -> Result<WorkItem, SharedStoreError> {
+        let dec = |msg: String| SharedStoreError::Decode {
             entity: "work_item",
             message: msg,
             source: None,
@@ -170,7 +170,7 @@ pub(crate) async fn check_active_enqueue_preconditions_tx(
     prompt: &str,
     verify_command: &[String],
     limits: &LimitCeiling,
-) -> Result<bool, StoreError> {
+) -> Result<bool, IntakeStoreError> {
     let _limits = validate_work_item_run_inputs(prompt, verify_command, limits)?;
     // Canonical lock order: repositories FOR SHARE first, preventing a race
     // with repository archiving that would strand a new item in `queued`.
@@ -192,7 +192,7 @@ pub(crate) async fn check_active_enqueue_preconditions_tx(
 async fn check_enqueue_preconditions_tx(
     tx: &mut Transaction<'_, Postgres>,
     item: &NewWorkItem,
-) -> Result<bool, StoreError> {
+) -> Result<bool, IntakeStoreError> {
     check_active_enqueue_preconditions_tx(
         tx,
         item.tenant_id,
@@ -211,7 +211,7 @@ pub(crate) async fn enqueue_work_item_tx(
     tx: &mut Transaction<'_, Postgres>,
     item: &NewWorkItem,
     now: DateTime<Utc>,
-) -> Result<EnqueueOutcome, StoreError> {
+) -> Result<EnqueueOutcome, IntakeStoreError> {
     // A redelivered trigger for an already-active issue must deduplicate
     // even when the tenant is at the cap (#317.7): check the active
     // duplicate before the preconditions (cap included).
@@ -228,7 +228,7 @@ pub(crate) async fn enqueue_work_item_tx(
     let issue_num_i64 = item
         .external_issue_number
         .map(|n| {
-            i64::try_from(n).map_err(|_| StoreError::InvalidIntakeRequest {
+            i64::try_from(n).map_err(|_| IntakeStoreError::InvalidIntakeRequest {
                 reason: format!("external_issue_number {n} out of range"),
             })
         })
@@ -291,7 +291,14 @@ pub(crate) async fn enqueue_work_item_tx(
 
         if let Some(row) = inserted {
             let created = row.into_domain()?;
-            sync_outbox_tx(tx, created.tenant_id, created.id, &created.source_kind, created.external_issue_number).await?;
+            sync_outbox_tx(
+                tx,
+                created.tenant_id,
+                created.id,
+                &created.source_kind,
+                created.external_issue_number,
+            )
+            .await?;
             return Ok(EnqueueOutcome::Enqueued(Box::new(created)));
         }
 
@@ -302,7 +309,7 @@ pub(crate) async fn enqueue_work_item_tx(
             return Ok(EnqueueOutcome::Deduplicated(existing_id));
         }
     }
-    Err(StoreError::WorkItemConflict {
+    Err(IntakeStoreError::WorkItemConflict {
         reason: "concurrent work item deduplication conflict".to_owned(),
     })
 }
@@ -312,7 +319,7 @@ async fn find_active_dedup_id_tx(
     tenant_id: Uuid,
     repository_id: RepositoryId,
     dedup_key: &str,
-) -> Result<Option<WorkItemId>, StoreError> {
+) -> Result<Option<WorkItemId>, SharedStoreError> {
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM work_items \
          WHERE tenant_id = $1 AND repository_id = $2 AND external_dedup_key = $3 \
@@ -336,10 +343,12 @@ pub(crate) async fn notify_cancelled_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     cancelled: &[(Uuid, String, Option<i64>)],
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     for (id, source_kind, issue_number) in cancelled {
         let work_item_id = WorkItemId::from_uuid(*id);
-        let Some(kind) = WorkSourceKind::parse(source_kind) else { continue };
+        let Some(kind) = WorkSourceKind::parse(source_kind) else {
+            continue;
+        };
         let issue_number = issue_number.and_then(|n| u64::try_from(n).ok());
         sync_outbox_tx(tx, tenant_id, work_item_id, &kind, issue_number).await?;
     }
@@ -352,7 +361,7 @@ pub(crate) async fn cancel_pending_for_repository_tx(
     repository_id: RepositoryId,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     let cancelled: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
         "UPDATE work_items \
          SET status = 'cancelled', status_detail = $1, updated_at = $2 \
@@ -377,7 +386,7 @@ pub(crate) async fn cancel_pending_for_connection_tx(
     connection_id: Uuid,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     let cancelled: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(
         "UPDATE work_items w \
          SET status = 'cancelled', status_detail = $1, updated_at = $2 \

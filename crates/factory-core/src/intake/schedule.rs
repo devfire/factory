@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::IntakeStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{RepositoryId, ScheduleId, WorkItemId, WorkflowId};
 use crate::model::LimitCeiling;
@@ -162,7 +162,7 @@ pub trait ScheduleStore: Send + Sync + 'static {
         auth: &AuthContext,
         spec: &ScheduleSpec,
         now: DateTime<Utc>,
-    ) -> Result<Schedule, StoreError>;
+    ) -> Result<Schedule, IntakeStoreError>;
 
     /// Lists active schedules ordered by `created_at DESC, id DESC`.
     /// `after` is the keyset cursor of the last row of the previous page
@@ -173,13 +173,13 @@ pub trait ScheduleStore: Send + Sync + 'static {
         repository_id: Option<RepositoryId>,
         limit: u32,
         after: Option<ScheduleListCursor>,
-    ) -> Result<Vec<Schedule>, StoreError>;
+    ) -> Result<Vec<Schedule>, IntakeStoreError>;
 
     async fn get_schedule(
         &self,
         auth: &AuthContext,
         id: ScheduleId,
-    ) -> Result<Schedule, StoreError>;
+    ) -> Result<Schedule, IntakeStoreError>;
 
     async fn update_schedule(
         &self,
@@ -187,24 +187,27 @@ pub trait ScheduleStore: Send + Sync + 'static {
         id: ScheduleId,
         patch: &SchedulePatch,
         now: DateTime<Utc>,
-    ) -> Result<Schedule, StoreError>;
+    ) -> Result<Schedule, IntakeStoreError>;
 
     async fn archive_schedule(
         &self,
         auth: &AuthContext,
         id: ScheduleId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IntakeStoreError>;
 
     /// Lock-free scan of enabled schedules due at `now`, oldest first.
     async fn list_due_schedules(
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<Vec<DueSchedule>, StoreError>;
+    ) -> Result<Vec<DueSchedule>, IntakeStoreError>;
 
     /// How long until the next enabled schedule fires or retries.
-    async fn next_schedule_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, StoreError>;
+    async fn next_schedule_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Duration>, IntakeStoreError>;
 
     /// Fires one schedule in its own transaction, at most once per occurrence
     /// across all replicas. `Err` means a transient failure worth retrying.
@@ -212,5 +215,5 @@ pub trait ScheduleStore: Send + Sync + 'static {
         &self,
         due: &DueSchedule,
         now: DateTime<Utc>,
-    ) -> Result<FireOutcome, StoreError>;
+    ) -> Result<FireOutcome, IntakeStoreError>;
 }

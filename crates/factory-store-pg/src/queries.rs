@@ -3,7 +3,7 @@ use std::str::FromStr;
 use async_trait::async_trait;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{RunStoreError, SharedStoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId, WorkflowId};
 use factory_core::model::{
@@ -35,21 +35,27 @@ struct AttemptRow {
 }
 
 impl AttemptRow {
-    fn into_domain(self) -> Result<TaskAttempt, StoreError> {
-        let status = AttemptStatus::from_str(self.status.as_str())?;
+    fn into_domain(self) -> Result<TaskAttempt, RunStoreError> {
+        let status = AttemptStatus::from_str(self.status.as_str())
+            .map_err(|e| RunStoreError::from(SharedStoreError::from(e)))?;
         let error_kind = self
             .error_kind
             .as_deref()
-            .map(AttemptErrorKind::from_str)
+            .map(|s| {
+                AttemptErrorKind::from_str(s)
+                    .map_err(|e| RunStoreError::from(SharedStoreError::from(e)))
+            })
             .transpose()?;
         let cost_usd = self.cost_usd.map(CostUsd::try_from_micros).transpose()?;
         Ok(TaskAttempt {
             id: AttemptId::from_uuid(self.id),
             task_id: TaskId::from_uuid(self.task_id),
-            attempt_number: u32::try_from(self.attempt_number).map_err(|_| StoreError::Decode {
-                entity: "task_attempt",
-                message: format!("invalid attempt_number: {}", self.attempt_number),
-                source: None,
+            attempt_number: u32::try_from(self.attempt_number).map_err(|_| {
+                RunStoreError::Decode {
+                    entity: "task_attempt",
+                    message: format!("invalid attempt_number: {}", self.attempt_number),
+                    source: None,
+                }
             })?,
             external_execution_id: ExternalExecutionId::parse(&self.external_execution_id)?,
             status,
@@ -68,7 +74,7 @@ impl RunQueryStore for PgStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<WorkflowRun, StoreError> {
+    ) -> Result<WorkflowRun, RunStoreError> {
         let row = sqlx::query_as::<_, RunRow>(
             "SELECT * FROM workflow_runs WHERE id = $1 AND tenant_id = $2",
         )
@@ -77,8 +83,8 @@ impl RunQueryStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::RunNotFound(run_id))?;
-        row.into_domain()
+        .ok_or(RunStoreError::RunNotFound(run_id))?;
+        row.into_domain().map_err(Into::into)
     }
 
     async fn list_runs(
@@ -86,7 +92,7 @@ impl RunQueryStore for PgStore {
         auth: &AuthContext,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
         let limit_i64 = i64::from(limit.min(500));
         let (after_at, after_id) =
             after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
@@ -100,14 +106,16 @@ impl RunQueryStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(RunRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn list_run_summaries(
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         let rows = sqlx::query_as::<_, RunSummaryRow>(run_summary_query!(
             "WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2"
         ))
@@ -116,7 +124,9 @@ impl RunQueryStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(RunSummaryRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn list_runs_by_workflow_sha(
@@ -124,7 +134,7 @@ impl RunQueryStore for PgStore {
         auth: &AuthContext,
         workflow_sha256: &Sha256Hex,
         limit: u32,
-    ) -> Result<Vec<RunSummary>, StoreError> {
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         let rows = sqlx::query_as::<_, RunSummaryRow>(run_summary_query!(
             "WHERE tenant_id = $1 AND workflow_sha256 = $2 ORDER BY created_at DESC LIMIT $3"
         ))
@@ -134,14 +144,16 @@ impl RunQueryStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(RunSummaryRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn count_distinct_inline_snapshot_shas(
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, RunStoreError> {
         let limit_i64 = i64::from(limit.min(500));
         // Bounded subquery + COUNT(DISTINCT): only the sha column leaves
         // the DB, never workflow_yaml/prompt for up to 500 runs.
@@ -163,7 +175,7 @@ impl RunQueryStore for PgStore {
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<WorkflowTask>, StoreError> {
+    ) -> Result<Vec<WorkflowTask>, RunStoreError> {
         let rows = sqlx::query_as::<_, TaskRow>(
             "SELECT t.* FROM workflow_tasks t \
              JOIN workflow_runs r ON r.id = t.run_id \
@@ -175,14 +187,16 @@ impl RunQueryStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(TaskRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn list_attempts(
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Vec<TaskAttempt>, StoreError> {
+    ) -> Result<Vec<TaskAttempt>, RunStoreError> {
         let rows = sqlx::query_as::<_, AttemptRow>(
             "SELECT a.id, a.task_id, a.attempt_number, a.external_execution_id, a.status, \
              a.exit_code, a.cost_usd, a.error_kind, a.started_at, a.finished_at \
@@ -205,7 +219,7 @@ impl RunQueryStore for PgStore {
         auth: &AuthContext,
         run_id: RunId,
         task_id: TaskId,
-    ) -> Result<WorkflowTask, StoreError> {
+    ) -> Result<WorkflowTask, RunStoreError> {
         let row = sqlx::query_as::<_, TaskRow>(
             "SELECT t.* FROM workflow_tasks t \
              JOIN workflow_runs r ON r.id = t.run_id \
@@ -217,15 +231,15 @@ impl RunQueryStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::TaskNotFound(task_id))?;
-        row.into_domain()
+        .ok_or(RunStoreError::TaskNotFound(task_id))?;
+        row.into_domain().map_err(Into::into)
     }
 
     async fn get_latest_approval(
         &self,
         auth: &AuthContext,
         run_id: RunId,
-    ) -> Result<Option<ApprovalRequest>, StoreError> {
+    ) -> Result<Option<ApprovalRequest>, RunStoreError> {
         let row = sqlx::query_as::<_, ApprovalRow>(
             "SELECT a.* FROM approval_requests a \
              JOIN workflow_runs r ON r.id = a.run_id \
@@ -237,7 +251,8 @@ impl RunQueryStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        row.map(ApprovalRow::into_domain).transpose()
+        row.map(|row| row.into_domain().map_err(Into::into))
+            .transpose()
     }
 
     async fn list_events(
@@ -246,7 +261,7 @@ impl RunQueryStore for PgStore {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_EVENTS_PAGE_QUERY));
         let rows = sqlx::query_as::<_, EventRow>(
             "SELECT e.seq, e.run_id, e.task_id, e.event_type, e.payload_json, e.created_at \
@@ -262,7 +277,9 @@ impl RunQueryStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(EventRow::into_domain).collect()
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn list_recent_events(
@@ -270,7 +287,7 @@ impl RunQueryStore for PgStore {
         auth: &AuthContext,
         run_id: RunId,
         limit: u32,
-    ) -> Result<Vec<RunEvent>, StoreError> {
+    ) -> Result<Vec<RunEvent>, RunStoreError> {
         let rows = sqlx::query_as::<_, EventRow>(
             "SELECT e.seq, e.run_id, e.task_id, e.event_type, e.payload_json, e.created_at \
              FROM run_events e \
@@ -284,7 +301,10 @@ impl RunQueryStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().rev().map(EventRow::into_domain).collect()
+        rows.into_iter()
+            .rev()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn list_workflow_runs(
@@ -293,8 +313,9 @@ impl RunQueryStore for PgStore {
         workflow_id: WorkflowId,
         limit: u32,
         after: Option<RunListCursor>,
-    ) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.list_workflow_runs_inner(auth, workflow_id, limit, after).await
+    ) -> Result<Vec<WorkflowRun>, RunStoreError> {
+        self.list_workflow_runs_inner(auth, workflow_id, limit, after)
+            .await
     }
 
     async fn list_task_output(
@@ -303,7 +324,8 @@ impl RunQueryStore for PgStore {
         run_id: RunId,
         after_seq: i64,
         limit: u32,
-    ) -> Result<Vec<LiveOutputChunk>, StoreError> {
-        self.list_task_output_inner(auth, run_id, after_seq, limit).await
+    ) -> Result<Vec<LiveOutputChunk>, RunStoreError> {
+        self.list_task_output_inner(auth, run_id, after_seq, limit)
+            .await
     }
 }

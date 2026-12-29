@@ -333,10 +333,7 @@ pub trait ForgeTaskApi: fmt::Debug + Send + Sync + 'static {
     /// The bot identity commits are authored as. token is an installation
     /// token when one is already minted, so the lookup is authenticated
     /// (anonymous calls fail on private GHES and share a 60 req/h quota).
-    async fn commit_author(
-        &self,
-        token: Option<&ForgeToken>,
-    ) -> Result<CommitAuthor, ForgeError>;
+    async fn commit_author(&self, token: Option<&ForgeToken>) -> Result<CommitAuthor, ForgeError>;
 
     /// Returns the open change request for the head branch, creating it if
     /// there is none. `trailer` is appended to a created request's body.

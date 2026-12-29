@@ -1,7 +1,7 @@
 //! Row decoding for `schedules`.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::SharedStoreError;
 use factory_core::ids::{RepositoryId, ScheduleId, WorkflowId};
 use factory_core::intake::{MisfirePolicy, OverlapPolicy, Schedule, ScheduleSpec, WorkPriority};
 use sqlx::FromRow;
@@ -42,8 +42,8 @@ pub(super) const SCHEDULE_COLUMNS: &str = "id, tenant_id, repository_id, workflo
     next_fire_at, retry_at, last_fired_at, \
     consecutive_failures, last_error, created_at, updated_at";
 
-fn decode_err(message: String) -> StoreError {
-    StoreError::Decode {
+fn decode_err(message: String) -> SharedStoreError {
+    SharedStoreError::Decode {
         entity: "schedule",
         message,
         source: None,
@@ -51,7 +51,7 @@ fn decode_err(message: String) -> StoreError {
 }
 
 impl ScheduleRow {
-    pub(super) fn into_domain(self) -> Result<Schedule, StoreError> {
+    pub(super) fn into_domain(self) -> Result<Schedule, SharedStoreError> {
         let verify_command =
             decode_json(self.verify_command_json, "schedule", "verify_command_json")?;
         let limits = decode_json(self.limits_json, "schedule", "limits_json")?;

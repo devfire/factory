@@ -4,7 +4,7 @@
 //! sweep works through a backlog instead of removing one small batch.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::identity::IdentityStore;
 use factory_core::llm_provider::LlmProviderStore as _;
 use factory_core::mcp::McpOAuthFlowStore as _;
@@ -29,17 +29,26 @@ impl PgStore {
         &self,
         now: DateTime<Utc>,
         report: &mut SweepReport,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let batch = u32::try_from(PRUNE_BATCH).unwrap_or(u32::MAX);
-        report.expired_sessions = self.purge_identity_transients(now, batch).await?;
+        report.expired_sessions = self
+            .purge_identity_transients(now, batch)
+            .await
+            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
         self.purge_expired_llm_auth_requests(now, batch)
-            .await?;
-        self.purge_expired_mcp_oauth_requests(now, batch).await?;
+            .await
+            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
+        self.purge_expired_mcp_oauth_requests(now, batch)
+            .await
+            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
         report.pruned_idempotency_keys = in_batches(|| self.prune_idempotency_keys(now)).await?;
         in_batches(|| self.prune_webhook_deliveries(now)).await?;
         in_batches(|| self.prune_schedule_firings(now)).await?;
         in_batches(|| self.prune_task_output(now)).await?;
-        report.pruned_skill_blobs = self.prune_skill_blobs(batch).await?;
+        report.pruned_skill_blobs = self
+            .prune_skill_blobs(batch)
+            .await
+            .map_err(|e| crate::db::into_run_store_error(e.into()))?;
         Ok(())
     }
 
@@ -48,7 +57,7 @@ impl PgStore {
     /// only abandoned if its transaction never completed it; without
     /// pruning it would block the key as `IdempotencyInProgress` forever).
     /// Batched and bounded by `created_at`, mirroring the session purge.
-    async fn prune_idempotency_keys(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn prune_idempotency_keys(&self, now: DateTime<Utc>) -> Result<u64, RunStoreError> {
         // `checked_sub_signed` overflow: prune nothing rather than everything.
         let Some(completed_before) = now.checked_sub_signed(IDEMPOTENCY_COMPLETED_RETENTION) else {
             return Ok(0);
@@ -77,7 +86,7 @@ impl PgStore {
 
     /// Prunes `schedule_firings` older than 30 days in bounded batches. A
     /// schedule's `next_fire_at` only moves forward, so old rows guard nothing.
-    async fn prune_schedule_firings(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn prune_schedule_firings(&self, now: DateTime<Utc>) -> Result<u64, RunStoreError> {
         let Some(cutoff) = now.checked_sub_signed(chrono::TimeDelta::days(30)) else {
             return Ok(0);
         };
@@ -97,7 +106,7 @@ impl PgStore {
     }
 
     /// Prunes `webhook_deliveries` older than 180 days in bounded batches.
-    async fn prune_webhook_deliveries(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
+    async fn prune_webhook_deliveries(&self, now: DateTime<Utc>) -> Result<u64, RunStoreError> {
         let Some(cutoff) = now.checked_sub_signed(WEBHOOK_DELIVERY_RETENTION) else {
             return Ok(0);
         };
@@ -121,10 +130,10 @@ impl PgStore {
 
 /// Repeats `prune` until it removes less than a full batch, and returns how
 /// many rows went.
-async fn in_batches<F, Fut>(mut prune: F) -> Result<u64, StoreError>
+async fn in_batches<F, Fut>(mut prune: F) -> Result<u64, RunStoreError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<u64, StoreError>>,
+    Fut: Future<Output = Result<u64, RunStoreError>>,
 {
     let mut total = 0;
     for _ in 0..MAX_PRUNE_BATCHES {

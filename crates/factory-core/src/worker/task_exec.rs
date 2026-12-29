@@ -14,7 +14,7 @@ use super::lease::LeaseHeartbeater;
 use super::live_output::LiveOutput;
 use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
 use crate::dsl_exec;
-use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::error::{HarnessError, HarnessErrorKind, RunStoreError, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
     AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand,
@@ -56,11 +56,11 @@ async fn finish_failed_attempt(
     .await
     {
         Ok(()) => {}
-        Err(StoreError::StaleLease { .. }) => {
+        Err(RunStoreError::StaleLease { .. }) => {
             let _ = heartbeater.stop_and_check_lost().await;
             return Ok(true);
         }
-        Err(err) => return Err(err),
+        Err(err) => return Err(err.into()),
     }
     Ok(heartbeater.stop_and_check_lost().await)
 }
@@ -182,7 +182,7 @@ pub(super) async fn execute_dsl_task_state(
         .await
     {
         Ok(attempt) => attempt,
-        Err(StoreError::BudgetExceeded { reason }) => {
+        Err(RunStoreError::BudgetExceeded { reason }) => {
             warn!(
                 run_id = %run_id,
                 task_id = %task_id,
@@ -194,7 +194,7 @@ pub(super) async fn execute_dsl_task_state(
         Err(err) if err.is_transient() => {
             return retry_transient_preflight(deps, claimed, workflow, task_state, 0, &err).await;
         }
-        Err(err) => return Err(err),
+        Err(err) => return Err(err.into()),
     };
 
     // Heartbeater starts NOW, before any pre-flight I/O (artifact loads,
@@ -408,7 +408,7 @@ pub(super) async fn execute_dsl_task_state(
             )
             .await
             {
-                Err(err)
+                Err(err.into())
             } else {
                 handle_task_outcome(
                     deps,
@@ -473,6 +473,7 @@ async fn record_spend(
         },
     )
     .await
+    .map_err(Into::into)
 }
 
 /// Clamps the configured step timeout to the remaining wall-clock and

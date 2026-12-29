@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::Utc;
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{CommitSha, IdempotencyKey};
 use factory_core::model::{CreateRunRequest, RunLimits, RunTarget, RunWorkflowSource};
 use factory_core::ports::{RunControlStore, RunQueryStore};
@@ -37,7 +37,7 @@ async fn bare_https_url_cannot_start_a_publishing_workflow(pool: PgPool) {
         .unwrap_err();
 
     assert!(
-        matches!(error, StoreError::InvalidRepositoryRequest { .. }),
+        matches!(error, RunStoreError::InvalidRepositoryRequest { .. }),
         "{error}"
     );
     assert_eq!(store.list_runs(&auth, 10, None).await.unwrap().len(), 0);

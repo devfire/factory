@@ -30,9 +30,7 @@ pub(crate) fn keyset_page<T>(
 ) -> (Vec<T>, Option<String>) {
     let has_more = usize::try_from(limit).is_ok_and(|l| items.len() > l);
     items.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    let next_cursor = has_more
-        .then(|| items.last().map(encode_cursor))
-        .flatten();
+    let next_cursor = has_more.then(|| items.last().map(encode_cursor)).flatten();
     (items, next_cursor)
 }
 
@@ -65,7 +63,9 @@ pub(crate) fn decode_workflow_cursor(
 pub(crate) fn encode_workflow_cursor(workflow: &Workflow) -> String {
     format!(
         "{}|{}",
-        workflow.updated_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
+        workflow
+            .updated_at
+            .to_rfc3339_opts(SecondsFormat::Nanos, true),
         workflow.id.as_uuid()
     )
 }
@@ -268,7 +268,9 @@ mod tests {
         let at = Utc.timestamp_nanos(1_700_000_000_123_456_789);
         let cursor = WorkflowListCursor {
             updated_at: at,
-            id: WorkflowId::from_uuid(Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+            id: WorkflowId::from_uuid(
+                Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
+            ),
         };
         let workflow = Workflow {
             id: cursor.id,
@@ -281,7 +283,10 @@ mod tests {
             updated_at: at,
         };
         let encoded = encode_workflow_cursor(&workflow);
-        assert_eq!(decode_workflow_cursor(Some(&encoded)).unwrap(), Some(cursor));
+        assert_eq!(
+            decode_workflow_cursor(Some(&encoded)).unwrap(),
+            Some(cursor)
+        );
         assert_eq!(decode_workflow_cursor(None).unwrap(), None);
         assert!(decode_workflow_cursor(Some("garbage")).is_err());
     }
@@ -290,7 +295,9 @@ mod tests {
     fn skill_cursor_round_trips_a_name_with_separator() {
         let cursor = SkillListCursor {
             name: "a|b-skill".to_owned(),
-            id: SkillId::from_uuid(Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+            id: SkillId::from_uuid(
+                Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
+            ),
         };
         let skill = Skill {
             id: cursor.id,

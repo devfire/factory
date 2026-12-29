@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{RunStoreError, SharedStoreError, StoreError};
 use factory_core::events::ChangeEvent;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, StateName, TaskId};
 use factory_core::intake::WorkItemStatus;
@@ -14,7 +14,101 @@ use uuid::Uuid;
 use crate::events::PG_EVENTS_CHANNEL;
 use crate::mapping::{IdempotencyKeyRow, encode_run_status};
 
-pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
+/// Composes a foreign store error into the run area: shared and run variants
+/// keep their identity; another area's variants have no run equivalent, so
+/// they surface as invalid data carrying the original message.
+pub(crate) fn into_run_store_error(err: StoreError) -> RunStoreError {
+    match err {
+        StoreError::Domain(inner) => RunStoreError::Domain(inner),
+        StoreError::Decode {
+            entity,
+            message,
+            source,
+        } => RunStoreError::Decode {
+            entity,
+            message,
+            source,
+        },
+        StoreError::InvalidData { message } => RunStoreError::InvalidData { message },
+        StoreError::Backend { message, source } => RunStoreError::Backend { message, source },
+        StoreError::Forbidden { reason } => RunStoreError::Forbidden { reason },
+        StoreError::IdempotencyConflict { scope, key } => {
+            RunStoreError::IdempotencyConflict { scope, key }
+        }
+        StoreError::IdempotencyInProgress { scope, key } => {
+            RunStoreError::IdempotencyInProgress { scope, key }
+        }
+        StoreError::InvalidTransition { reason } => RunStoreError::InvalidTransition { reason },
+        StoreError::BudgetExceeded { reason } => RunStoreError::BudgetExceeded { reason },
+        StoreError::StaleLease { task_id, expected } => {
+            RunStoreError::StaleLease { task_id, expected }
+        }
+        StoreError::RunNotFound(inner) => RunStoreError::RunNotFound(inner),
+        StoreError::TaskNotFound(inner) => RunStoreError::TaskNotFound(inner),
+        StoreError::ApprovalNotFound(inner) => RunStoreError::ApprovalNotFound(inner),
+        StoreError::ArtifactNotFound(inner) => RunStoreError::ArtifactNotFound(inner),
+        StoreError::WorkflowNotFound(inner) => RunStoreError::WorkflowNotFound(inner),
+        StoreError::WorkflowRevisionNotFound {
+            workflow_id,
+            revision,
+        } => RunStoreError::WorkflowRevisionNotFound {
+            workflow_id,
+            revision,
+        },
+        StoreError::WorkflowNameConflict { name } => RunStoreError::WorkflowNameConflict { name },
+        StoreError::WorkflowRevisionConflict {
+            workflow_id,
+            expected,
+            actual,
+        } => RunStoreError::WorkflowRevisionConflict {
+            workflow_id,
+            expected,
+            actual,
+        },
+        StoreError::WorkflowArchived(inner) => RunStoreError::WorkflowArchived(inner),
+        StoreError::RepositoryNotFound(inner) => RunStoreError::RepositoryNotFound(inner),
+        StoreError::InvalidRepositoryRequest { reason } => {
+            RunStoreError::InvalidRepositoryRequest { reason }
+        }
+        StoreError::WorkflowNameMismatch {
+            workflow_id,
+            expected,
+            actual,
+        } => RunStoreError::WorkflowNameMismatch {
+            workflow_id,
+            expected,
+            actual,
+        },
+        other @ (StoreError::TenantNotFound(_)
+        | StoreError::IdentityNotFound(_)
+        | StoreError::IdentityConflict { .. }
+        | StoreError::ForgeConnectionNotFound(_)
+        | StoreError::RepositoryConflict { .. }
+        | StoreError::WorkItemNotFound(_)
+        | StoreError::WorkItemConflict { .. }
+        | StoreError::IntakeRuleNotFound(_)
+        | StoreError::IntakeRuleConflict { .. }
+        | StoreError::ScheduleNotFound(_)
+        | StoreError::ScheduleConflict { .. }
+        | StoreError::InvalidIntakeRequest { .. }
+        | StoreError::LlmProviderNotFound(_)
+        | StoreError::LlmProviderConflict { .. }
+        | StoreError::SkillNotFound(_)
+        | StoreError::SkillNameConflict { .. }
+        | StoreError::InvalidSkill { .. }
+        | StoreError::McpServerNotFound(_)
+        | StoreError::McpServerNameConflict { .. }
+        | StoreError::InvalidMcpServer { .. }
+        | StoreError::McpServerNotConnected(_)
+        | StoreError::McpServerConfigChanged(_)
+        | StoreError::McpServerNotBound(_)
+        | StoreError::McpToolOutsideBindingCeiling { .. }) => RunStoreError::InvalidData {
+            message: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn map_sqlx_err(err: sqlx::Error) -> SharedStoreError {
     if matches!(
         err,
         sqlx::Error::ColumnNotFound(_)
@@ -22,17 +116,17 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
             | sqlx::Error::ColumnIndexOutOfBounds { .. }
             | sqlx::Error::Decode(_)
     ) {
-        StoreError::Decode {
+        SharedStoreError::Decode {
             entity: "pg_row",
             message: err.to_string(),
             source: Some(Box::new(err)),
         }
     } else if sqlstate(&err).is_some_and(|code| is_data_exception_sqlstate(&code)) {
-        StoreError::InvalidData {
+        SharedStoreError::InvalidData {
             message: format!("postgres error: {err}"),
         }
     } else {
-        StoreError::Backend {
+        SharedStoreError::Backend {
             message: format!("postgres error: {err}"),
             source: Some(Box::new(err)),
         }
@@ -41,8 +135,8 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> StoreError {
 
 /// Single definition of the JSON-encoding helper shared by intake and
 /// repository persistence.
-pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<serde_json::Value, StoreError> {
-    serde_json::to_value(value).map_err(|e| StoreError::Backend {
+pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<serde_json::Value, SharedStoreError> {
+    serde_json::to_value(value).map_err(|e| SharedStoreError::Backend {
         message: format!("serialize failed: {e}"),
         source: Some(Box::new(e)),
     })
@@ -62,8 +156,8 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
     value: serde_json::Value,
     entity: &'static str,
     column: &str,
-) -> Result<T, StoreError> {
-    serde_json::from_value(value).map_err(|e| StoreError::Decode {
+) -> Result<T, SharedStoreError> {
+    serde_json::from_value(value).map_err(|e| SharedStoreError::Decode {
         entity,
         message: format!("invalid {column}: {e}"),
         source: Some(Box::new(e)),
@@ -72,7 +166,10 @@ pub(crate) fn decode_json<T: DeserializeOwned>(
 
 /// DB strings for the active run-status list, for `status = ANY($n)` binds.
 pub(crate) fn run_status_values() -> Vec<String> {
-    RunStatus::ACTIVE_DB_STR.iter().map(|s| (*s).to_owned()).collect()
+    RunStatus::ACTIVE_DB_STR
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 
 /// DB strings for the open task-status list, for `status = ANY($n)` binds.
@@ -121,8 +218,8 @@ pub(crate) fn checked_deadline(
     now: DateTime<Utc>,
     ttl: std::time::Duration,
     what: &str,
-) -> Result<DateTime<Utc>, StoreError> {
-    let secs = i64::try_from(ttl.as_secs()).map_err(|_| StoreError::InvalidTransition {
+) -> Result<DateTime<Utc>, SharedStoreError> {
+    let secs = i64::try_from(ttl.as_secs()).map_err(|_| SharedStoreError::InvalidTransition {
         reason: format!("{what} duration out of range: {ttl:?}"),
     })?;
     let ttl = chrono::Duration::try_seconds(secs)
@@ -131,11 +228,11 @@ pub(crate) fn checked_deadline(
             let subsec = chrono::Duration::nanoseconds(i64::from(ttl.subsec_nanos()));
             d.checked_add(&subsec)
         })
-        .ok_or_else(|| StoreError::InvalidTransition {
+        .ok_or_else(|| SharedStoreError::InvalidTransition {
             reason: format!("{what} duration out of range: {ttl:?}"),
         })?;
     now.checked_add_signed(ttl)
-        .ok_or_else(|| StoreError::InvalidTransition {
+        .ok_or_else(|| SharedStoreError::InvalidTransition {
             reason: format!("{what} deadline out of range"),
         })
 }
@@ -148,14 +245,14 @@ pub(crate) fn due_in(millis: Option<i64>) -> Option<std::time::Duration> {
 
 /// `ttl` for `NOW() + $n * INTERVAL '1 microsecond'`. Lease expiry is written
 /// and judged on the database clock only.
-pub(crate) fn lease_ttl_micros(ttl: std::time::Duration) -> Result<i64, StoreError> {
-    i64::try_from(ttl.as_micros()).map_err(|_| StoreError::InvalidTransition {
+pub(crate) fn lease_ttl_micros(ttl: std::time::Duration) -> Result<i64, SharedStoreError> {
+    i64::try_from(ttl.as_micros()).map_err(|_| SharedStoreError::InvalidTransition {
         reason: format!("lease duration out of range: {ttl:?}"),
     })
 }
 
-pub(crate) fn fingerprint_json<T: Serialize>(value: &T) -> Result<Sha256Hex, StoreError> {
-    let bytes = serde_json::to_vec(value).map_err(|e| StoreError::Backend {
+pub(crate) fn fingerprint_json<T: Serialize>(value: &T) -> Result<Sha256Hex, SharedStoreError> {
+    let bytes = serde_json::to_vec(value).map_err(|e| SharedStoreError::Backend {
         message: format!("fingerprint serialization failed: {e}"),
         source: Some(Box::new(e)),
     })?;
@@ -169,8 +266,8 @@ pub(crate) fn fingerprint_json<T: Serialize>(value: &T) -> Result<Sha256Hex, Sto
 pub(crate) async fn notify_change_tx(
     tx: &mut Transaction<'_, Postgres>,
     event: &ChangeEvent,
-) -> Result<(), StoreError> {
-    let payload = serde_json::to_string(event).map_err(|e| StoreError::Backend {
+) -> Result<(), SharedStoreError> {
+    let payload = serde_json::to_string(event).map_err(|e| SharedStoreError::Backend {
         message: format!("change event serialization failed: {e}"),
         source: Some(Box::new(e)),
     })?;
@@ -190,7 +287,7 @@ pub(crate) async fn push_event_tx(
     event_type: RunEventKind,
     payload_json: serde_json::Value,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     // Allocate seq from the per-run counter while holding the
     // workflow_runs row lock. This is the ONLY way events are inserted, so
     // per-run seq order always matches commit order: a concurrent writer for
@@ -209,7 +306,7 @@ pub(crate) async fn push_event_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?
-    .ok_or(StoreError::RunNotFound(run_id))?;
+    .ok_or(RunStoreError::RunNotFound(run_id))?;
 
     sqlx::query(
         "INSERT INTO run_events (seq, run_id, task_id, event_type, payload_json, created_at) \
@@ -254,7 +351,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     fingerprint: &Sha256Hex,
     now: DateTime<Utc>,
     cached_label: &str,
-) -> Result<IdempotencyClaim<T>, StoreError> {
+) -> Result<IdempotencyClaim<T>, SharedStoreError> {
     // Insert, then resolve the existing row. `prune_idempotency_keys`
     // may delete an expired row between the conflicting insert and the
     // SELECT, so `fetch_optional` + one insert retry: a `None` is a
@@ -294,7 +391,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
         // A second miss means another claimant owns the key.
         attempt += 1;
         if attempt > 1 {
-            return Err(StoreError::IdempotencyInProgress {
+            return Err(SharedStoreError::IdempotencyInProgress {
                 scope: scope.to_owned(),
                 key: idempotency_key.as_str().to_owned(),
             });
@@ -302,7 +399,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     };
 
     if existing.request_fingerprint != fingerprint.as_str() {
-        return Err(StoreError::IdempotencyConflict {
+        return Err(SharedStoreError::IdempotencyConflict {
             scope: scope.to_owned(),
             key: idempotency_key.as_str().to_owned(),
         });
@@ -311,7 +408,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
     if existing.state == "completed"
         && let Some(val) = existing.response_json
     {
-        let cached: T = serde_json::from_value(val).map_err(|e| StoreError::Decode {
+        let cached: T = serde_json::from_value(val).map_err(|e| SharedStoreError::Decode {
             entity: "idempotency_key",
             message: format!("cached {cached_label} decode failed: {e}"),
             source: Some(Box::new(e)),
@@ -319,7 +416,7 @@ pub(crate) async fn claim_idempotency_tx<T: DeserializeOwned>(
         return Ok(IdempotencyClaim::Replay(cached));
     }
 
-    Err(StoreError::IdempotencyInProgress {
+    Err(SharedStoreError::IdempotencyInProgress {
         scope: scope.to_owned(),
         key: idempotency_key.as_str().to_owned(),
     })
@@ -331,8 +428,8 @@ pub(crate) async fn complete_idempotency_tx<T: Serialize>(
     idempotency_key: &IdempotencyKey,
     response: &T,
     label: &str,
-) -> Result<(), StoreError> {
-    let response_json = serde_json::to_value(response).map_err(|e| StoreError::Backend {
+) -> Result<(), SharedStoreError> {
+    let response_json = serde_json::to_value(response).map_err(|e| SharedStoreError::Backend {
         message: format!("{label} serialize failed: {e}"),
         source: Some(Box::new(e)),
     })?;
@@ -361,7 +458,7 @@ pub(crate) async fn insert_workflow_task_tx(
     input_revision_id: Option<Uuid>,
     input_json: serde_json::Value,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), SharedStoreError> {
     sqlx::query(
         "INSERT INTO workflow_tasks ( \
             id, run_id, state_name, visit_index, status, idempotency_policy, \
@@ -392,7 +489,7 @@ pub(crate) async fn set_run_status_tx(
     run_id: RunId,
     status: &RunStatus,
     now: DateTime<Utc>,
-) -> Result<bool, StoreError> {
+) -> Result<bool, SharedStoreError> {
     let (status_str, detail_json) = encode_run_status(status);
     let res = sqlx::query(
         "UPDATE workflow_runs \
@@ -419,7 +516,7 @@ pub(crate) async fn purge_expired_rows(
     pk_col: &'static str,
     now: DateTime<Utc>,
     limit: u32,
-) -> Result<u64, StoreError> {
+) -> Result<u64, SharedStoreError> {
     let bounded = i64::from(limit.clamp(1, 500));
     let sql = format!(
         "DELETE FROM {table} WHERE {pk_col} IN ( \
@@ -444,10 +541,10 @@ pub(crate) async fn run_idempotent_tx<T, F>(
     now: DateTime<Utc>,
     label: &str,
     op: F,
-) -> Result<IdempotentOutcome<T>, StoreError>
+) -> Result<IdempotentOutcome<T>, RunStoreError>
 where
     T: Serialize + DeserializeOwned,
-    F: AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, StoreError>,
+    F: AsyncFnOnce(&mut Transaction<'_, Postgres>) -> Result<T, RunStoreError>,
 {
     let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
     if let IdempotencyClaim::Replay(cached) =
@@ -475,7 +572,7 @@ mod tests {
         assert_eq!(deadline, now + chrono::Duration::milliseconds(500));
         assert!(matches!(
             checked_deadline(now, Duration::from_secs(u64::MAX), "lease"),
-            Err(StoreError::InvalidTransition { .. })
+            Err(SharedStoreError::InvalidTransition { .. })
         ));
     }
 }

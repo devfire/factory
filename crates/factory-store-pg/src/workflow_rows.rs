@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{Sha256Hex, WorkflowId};
 use factory_core::model::{Workflow, WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary};
 use sqlx::{FromRow, Postgres, Transaction};
@@ -22,7 +22,7 @@ pub(crate) struct WorkflowRow {
 }
 
 impl WorkflowRow {
-    pub(crate) fn into_domain(self) -> Result<Workflow, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<Workflow, RunStoreError> {
         Ok(Workflow {
             id: WorkflowId::from_uuid(self.id),
             name: self.name,
@@ -48,12 +48,12 @@ pub(crate) struct RevisionRow {
 }
 
 impl RevisionRow {
-    pub(crate) fn into_domain(self) -> Result<WorkflowRevision, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRevision, RunStoreError> {
         let layout = self
             .layout_json
             .map(serde_json::from_value::<WorkflowLayout>)
             .transpose()
-            .map_err(|e| StoreError::Decode {
+            .map_err(|e| RunStoreError::Decode {
                 entity: "workflow_revision",
                 message: format!("invalid layout_json: {e}"),
                 source: Some(Box::new(e)),
@@ -79,7 +79,7 @@ pub(crate) struct RevisionSummaryRow {
 }
 
 impl RevisionSummaryRow {
-    pub(crate) fn into_domain(self) -> Result<WorkflowRevisionSummary, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRevisionSummary, RunStoreError> {
         Ok(WorkflowRevisionSummary {
             revision: decode_revision("workflow_revision", self.revision)?,
             workflow_sha256: Sha256Hex::parse(&self.workflow_sha256)?,
@@ -89,15 +89,15 @@ impl RevisionSummaryRow {
     }
 }
 
-pub(crate) fn decode_revision(entity: &'static str, raw: i32) -> Result<u32, StoreError> {
+pub(crate) fn decode_revision(entity: &'static str, raw: i32) -> Result<u32, RunStoreError> {
     if raw < 1 {
-        return Err(StoreError::Decode {
+        return Err(RunStoreError::Decode {
             entity,
             message: format!("invalid revision number: {raw}"),
             source: None,
         });
     }
-    u32::try_from(raw).map_err(|_| StoreError::Decode {
+    u32::try_from(raw).map_err(|_| RunStoreError::Decode {
         entity,
         message: format!("invalid revision number: {raw}"),
         source: None,
@@ -106,11 +106,11 @@ pub(crate) fn decode_revision(entity: &'static str, raw: i32) -> Result<u32, Sto
 
 pub(crate) fn encode_layout(
     layout: Option<&WorkflowLayout>,
-) -> Result<Option<serde_json::Value>, StoreError> {
+) -> Result<Option<serde_json::Value>, RunStoreError> {
     layout
         .map(serde_json::to_value)
         .transpose()
-        .map_err(|e| StoreError::Backend {
+        .map_err(|e| RunStoreError::Backend {
             message: format!("workflow layout serialize failed: {e}"),
             source: Some(Box::new(e)),
         })
@@ -135,7 +135,7 @@ pub(crate) async fn resolve_saved_workflow_tx(
     tenant_id: Uuid,
     workflow_id: WorkflowId,
     requested_revision: Option<u32>,
-) -> Result<ResolvedSavedWorkflow, StoreError> {
+) -> Result<ResolvedSavedWorkflow, RunStoreError> {
     let row = sqlx::query_as::<_, (String, i32, Option<DateTime<Utc>>)>(
         "SELECT name, latest_revision, archived_at FROM workflows WHERE id = $1 AND tenant_id = $2 FOR SHARE",
     )
@@ -144,20 +144,20 @@ pub(crate) async fn resolve_saved_workflow_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?
-    .ok_or(StoreError::WorkflowNotFound(workflow_id))?;
+    .ok_or(RunStoreError::WorkflowNotFound(workflow_id))?;
 
     let (workflow_name, latest_raw, archived_at) = row;
     if archived_at.is_some() {
-        return Err(StoreError::WorkflowArchived(workflow_id));
+        return Err(RunStoreError::WorkflowArchived(workflow_id));
     }
     let latest = decode_revision("workflow", latest_raw)?;
     let revision = requested_revision.unwrap_or(latest);
-    let rev_i32 = i32::try_from(revision).map_err(|_| StoreError::WorkflowRevisionNotFound {
+    let rev_i32 = i32::try_from(revision).map_err(|_| RunStoreError::WorkflowRevisionNotFound {
         workflow_id,
         revision,
     })?;
     if rev_i32 < 1 {
-        return Err(StoreError::WorkflowRevisionNotFound {
+        return Err(RunStoreError::WorkflowRevisionNotFound {
             workflow_id,
             revision,
         });
@@ -172,7 +172,7 @@ pub(crate) async fn resolve_saved_workflow_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_err)?
-    .ok_or(StoreError::WorkflowRevisionNotFound {
+    .ok_or(RunStoreError::WorkflowRevisionNotFound {
         workflow_id,
         revision,
     })?;
@@ -189,7 +189,7 @@ pub(crate) async fn ensure_workflow_exists<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let exists: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2")
             .bind(workflow_id.as_uuid())
@@ -198,7 +198,7 @@ pub(crate) async fn ensure_workflow_exists<'e, E: sqlx::PgExecutor<'e>>(
             .await
             .map_err(map_sqlx_err)?;
     if exists.is_none() {
-        return Err(StoreError::WorkflowNotFound(workflow_id));
+        return Err(RunStoreError::WorkflowNotFound(workflow_id));
     }
     Ok(())
 }
@@ -212,7 +212,7 @@ pub(crate) async fn lock_workflow_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let exists: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM workflows WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(workflow_id.as_uuid())
@@ -221,7 +221,7 @@ pub(crate) async fn lock_workflow_tx(
             .await
             .map_err(map_sqlx_err)?;
     if exists.is_none() {
-        return Err(StoreError::WorkflowNotFound(workflow_id));
+        return Err(RunStoreError::WorkflowNotFound(workflow_id));
     }
     Ok(())
 }

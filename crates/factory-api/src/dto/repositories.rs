@@ -270,21 +270,41 @@ impl From<RunLimitsPatchDto> for RunLimitsApiDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRepositoryRequest {
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(schema_with = schema::environment)]
     pub environment: Option<BTreeMap<String, String>>,
     /// Field-by-field ceiling change: omitted ceilings stay, explicit null clears one.
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(value_type = RunLimitsPatchDto)]
     pub limits: Option<RunLimitsPatchDto>,
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(value_type = RunAccessDto)]
     pub run_access: Option<RunAccessDto>,
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(value_type = WorkflowPolicyDto)]
     pub workflow_policy: Option<WorkflowPolicyDto>,
     /// Maximum active runs before backlog dispatch pauses (`1..=50`).
-    #[serde(default, deserialize_with = "super::non_null_option", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(value_type = u32, minimum = 1, maximum = 50)]
     pub max_concurrent_runs: Option<u32>,
 }

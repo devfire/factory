@@ -256,10 +256,7 @@ async fn skills_sign_in_page_carries_security_headers() {
         res.headers().get(header::CACHE_CONTROL).unwrap(),
         "no-store"
     );
-    assert_eq!(
-        res.headers().get(header::X_FRAME_OPTIONS).unwrap(),
-        "DENY"
-    );
+    assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
 }
 
 #[tokio::test]

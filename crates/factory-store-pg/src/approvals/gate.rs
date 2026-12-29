@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::{ArtifactId, CommitSha, RunId, Sha256Hex, StateName};
 use factory_core::model::ApprovalBinding;
 use factory_dsl::WaitForApprovalState;
@@ -25,7 +25,7 @@ pub(super) async fn enter_next_gate_tx(
     input_revision_id: Option<Uuid>,
     wait: &WaitForApprovalState,
     now: DateTime<Utc>,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let (base_commit_sha, workflow_sha256, wall_clock_deadline_at): (
         String,
         String,
@@ -49,7 +49,7 @@ pub(super) async fn enter_next_gate_tx(
     .await
     .map_err(map_sqlx_err)?;
     let Some((plan_artifact_id, plan_sha256)) = plan else {
-        return Err(StoreError::InvalidTransition {
+        return Err(RunStoreError::InvalidTransition {
             reason: format!(
                 "wait_for_approval artifact `{}` was not produced",
                 wait.plan_artifact

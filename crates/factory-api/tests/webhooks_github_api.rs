@@ -433,14 +433,8 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     for issue_num in [46_u64, 47] {
         let payload =
             issue_labeled_payload(901, 9010, 7001, "ghalice", "User", issue_num, "factory");
-        let (st, res) = send_webhook(
-            r,
-            &format!("d-issue-{issue_num}"),
-            "issues",
-            &payload,
-            true,
-        )
-        .await;
+        let (st, res) =
+            send_webhook(r, &format!("d-issue-{issue_num}"), "issues", &payload, true).await;
         assert_eq!(st, 200, "{res}");
         assert_eq!(res["outcome"], "accepted", "{res}");
     }

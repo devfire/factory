@@ -1,6 +1,6 @@
 //! Tenant-owned forge connections and repositories (issue #145).
 
-use crate::error::StoreError;
+use crate::error::RepositoryStoreError;
 use crate::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
 use crate::identity::AuthContext;
 use crate::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
@@ -188,7 +188,7 @@ pub trait RepositoryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         request: &ForgeConnectRequest,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RepositoryStoreError>;
 
     /// Deletes and returns the unexpired request for `state_sha256`, only if
     /// `auth` is the user and tenant that started it.
@@ -197,7 +197,7 @@ pub trait RepositoryStore: Send + Sync + 'static {
         auth: &AuthContext,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ForgeConnectRequest>, StoreError>;
+    ) -> Result<Option<ForgeConnectRequest>, RepositoryStoreError>;
 
     /// Connects an installation. One already connected to any tenant is a
     /// conflict.
@@ -207,18 +207,18 @@ pub trait RepositoryStore: Send + Sync + 'static {
         host: &str,
         installation: &VerifiedInstallation,
         now: DateTime<Utc>,
-    ) -> Result<ForgeConnection, StoreError>;
+    ) -> Result<ForgeConnection, RepositoryStoreError>;
 
     async fn list_connections(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<ForgeConnection>, StoreError>;
+    ) -> Result<Vec<ForgeConnection>, RepositoryStoreError>;
 
     async fn get_connection(
         &self,
         auth: &AuthContext,
         id: ForgeConnectionId,
-    ) -> Result<ForgeConnection, StoreError>;
+    ) -> Result<ForgeConnection, RepositoryStoreError>;
 
     /// Disconnects and archives the connection's repositories.
     async fn disconnect(
@@ -226,14 +226,14 @@ pub trait RepositoryStore: Send + Sync + 'static {
         auth: &AuthContext,
         id: ForgeConnectionId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RepositoryStoreError>;
 
     async fn create_repository(
         &self,
         auth: &AuthContext,
         repository: &NewRepository,
         now: DateTime<Utc>,
-    ) -> Result<Repository, StoreError>;
+    ) -> Result<Repository, RepositoryStoreError>;
 
     /// Lists repositories ordered by `owner ASC, name ASC, id ASC`.
     /// `after` is the keyset cursor of the last row of the previous page
@@ -243,7 +243,7 @@ pub trait RepositoryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
         after: Option<RepositoryListCursor>,
-    ) -> Result<Vec<Repository>, StoreError>;
+    ) -> Result<Vec<Repository>, RepositoryStoreError>;
 
     /// Active registered repositories among `forge_repository_ids`, for
     /// discovery filtering without loading a capped list.
@@ -251,13 +251,13 @@ pub trait RepositoryStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         forge_repository_ids: &[i64],
-    ) -> Result<Vec<Repository>, StoreError>;
+    ) -> Result<Vec<Repository>, RepositoryStoreError>;
 
     async fn get_repository(
         &self,
         auth: &AuthContext,
         id: RepositoryId,
-    ) -> Result<Repository, StoreError>;
+    ) -> Result<Repository, RepositoryStoreError>;
 
     /// Applies `patch` atomically: a concurrent update of other settings is
     /// kept.
@@ -267,14 +267,14 @@ pub trait RepositoryStore: Send + Sync + 'static {
         id: RepositoryId,
         patch: RepositorySettingsPatch,
         now: DateTime<Utc>,
-    ) -> Result<Repository, StoreError>;
+    ) -> Result<Repository, RepositoryStoreError>;
 
     async fn archive_repository(
         &self,
         auth: &AuthContext,
         id: RepositoryId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), RepositoryStoreError>;
 
     /// Worker plane: the grant for a claimed task's repository. Fails once
     /// the repository is archived or its connection removed.
@@ -282,7 +282,7 @@ pub trait RepositoryStore: Send + Sync + 'static {
         &self,
         tenant_id: Uuid,
         id: RepositoryId,
-    ) -> Result<RepositoryGrant, StoreError>;
+    ) -> Result<RepositoryGrant, RepositoryStoreError>;
 }
 
 #[cfg(test)]

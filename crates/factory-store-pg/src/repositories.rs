@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{RepositoryStoreError, SharedStoreError};
 use factory_core::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
@@ -36,13 +36,14 @@ struct ConnectionRow {
 }
 
 impl ConnectionRow {
-    fn into_domain(self) -> Result<ForgeConnection, StoreError> {
-        let account_type =
-            ForgeAccountType::parse(&self.account_type).ok_or_else(|| StoreError::Decode {
+    fn into_domain(self) -> Result<ForgeConnection, SharedStoreError> {
+        let account_type = ForgeAccountType::parse(&self.account_type).ok_or_else(|| {
+            SharedStoreError::Decode {
                 entity: "forge_connection",
                 message: format!("unknown account_type {:?}", self.account_type),
                 source: None,
-            })?;
+            }
+        })?;
         Ok(ForgeConnection {
             id: ForgeConnectionId::from_uuid(self.id),
             host: self.host,
@@ -83,8 +84,8 @@ pub(crate) fn decode_repository_settings(
     run_users: Vec<Uuid>,
     workflow_policy: &str,
     max_concurrent_runs: i32,
-) -> Result<RepositorySettings, StoreError> {
-    let unknown = |column: &str, value: &str| StoreError::Decode {
+) -> Result<RepositorySettings, SharedStoreError> {
+    let unknown = |column: &str, value: &str| SharedStoreError::Decode {
         entity: "repository",
         message: format!("unknown {column} {value:?}"),
         source: None,
@@ -101,7 +102,7 @@ pub(crate) fn decode_repository_settings(
         decode_json(environment_json, "repository", "environment_json")?;
     let limits: LimitCeiling = decode_json(limits_json, "repository", "limits_json")?;
     let max_concurrent_runs =
-        u32::try_from(max_concurrent_runs).map_err(|_| StoreError::Decode {
+        u32::try_from(max_concurrent_runs).map_err(|_| SharedStoreError::Decode {
             entity: "repository",
             message: format!("invalid max_concurrent_runs {max_concurrent_runs}"),
             source: None,
@@ -115,7 +116,7 @@ pub(crate) fn decode_repository_settings(
     })
 }
 impl RepositoryRow {
-    pub(crate) fn into_domain(self) -> Result<Repository, StoreError> {
+    pub(crate) fn into_domain(self) -> Result<Repository, SharedStoreError> {
         let settings = decode_repository_settings(
             self.environment_json,
             self.limits_json,
@@ -157,15 +158,16 @@ pub(crate) async fn lock_repository_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     id: RepositoryId,
-) -> Result<Repository, StoreError> {
+) -> Result<Repository, RepositoryStoreError> {
     sqlx::query_as::<_, RepositoryRow>(select_repository!("AND r.id = $2 FOR SHARE OF r"))
         .bind(tenant_id)
         .bind(id.as_uuid())
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::RepositoryNotFound(id))?
+        .ok_or(RepositoryStoreError::RepositoryNotFound(id))?
         .into_domain()
+        .map_err(Into::into)
 }
 
 /// Locks an active repository `FOR NO KEY UPDATE` during backlog dispatch so
@@ -175,7 +177,7 @@ pub(crate) async fn lock_repository_for_no_key_update_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     id: RepositoryId,
-) -> Result<Option<Repository>, StoreError> {
+) -> Result<Option<Repository>, SharedStoreError> {
     sqlx::query_as::<_, RepositoryRow>(select_repository!("AND r.id = $2 FOR NO KEY UPDATE OF r"))
         .bind(tenant_id)
         .bind(id.as_uuid())
@@ -193,8 +195,8 @@ async fn write_references_tx(
     tenant_id: Uuid,
     repository_id: Uuid,
     settings: &RepositorySettings,
-) -> Result<(), StoreError> {
-    let invalid = |reason: &str| StoreError::InvalidRepositoryRequest {
+) -> Result<(), RepositoryStoreError> {
+    let invalid = |reason: &str| RepositoryStoreError::InvalidRepositoryRequest {
         reason: reason.to_owned(),
     };
     sqlx::query("DELETE FROM repository_run_users WHERE tenant_id = $1 AND repository_id = $2")
@@ -233,7 +235,7 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         request: &ForgeConnectRequest,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RepositoryStoreError> {
         auth.require_admin("connecting a GitHub App installation")?;
         sqlx::query("DELETE FROM forge_connect_requests WHERE expires_at <= $1")
             .bind(request.created_at)
@@ -262,7 +264,7 @@ impl RepositoryStore for PgStore {
         auth: &AuthContext,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ForgeConnectRequest>, StoreError> {
+    ) -> Result<Option<ForgeConnectRequest>, RepositoryStoreError> {
         let row: Option<(String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "DELETE FROM forge_connect_requests \
              WHERE state_sha256 = $1 AND tenant_id = $2 AND user_id = $3 AND expires_at > $4 \
@@ -293,7 +295,7 @@ impl RepositoryStore for PgStore {
         host: &str,
         installation: &VerifiedInstallation,
         now: DateTime<Utc>,
-    ) -> Result<ForgeConnection, StoreError> {
+    ) -> Result<ForgeConnection, RepositoryStoreError> {
         auth.require_admin("connecting a GitHub App installation")?;
         let id = ForgeConnectionId::new();
         let inserted = sqlx::query(
@@ -323,17 +325,19 @@ impl RepositoryStore for PgStore {
                 account_type: installation.account_type,
                 created_at: now,
             }),
-            Err(err) if is_unique_violation(&err, None) => Err(StoreError::RepositoryConflict {
-                reason: "this installation is already connected".to_owned(),
-            }),
-            Err(err) => Err(map_sqlx_err(err)),
+            Err(err) if is_unique_violation(&err, None) => {
+                Err(RepositoryStoreError::RepositoryConflict {
+                    reason: "this installation is already connected".to_owned(),
+                })
+            }
+            Err(err) => Err(RepositoryStoreError::from(map_sqlx_err(err))),
         }
     }
 
     async fn list_connections(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<ForgeConnection>, StoreError> {
+    ) -> Result<Vec<ForgeConnection>, RepositoryStoreError> {
         sqlx::query_as::<_, ConnectionRow>(
             "SELECT id, host, installation_id, account_id, account_login, account_type, created_at \
              FROM forge_connections WHERE tenant_id = $1 AND disconnected_at IS NULL \
@@ -345,7 +349,7 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .into_iter()
-        .map(ConnectionRow::into_domain)
+        .map(|row| row.into_domain().map_err(Into::into))
         .collect()
     }
 
@@ -353,7 +357,7 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         id: ForgeConnectionId,
-    ) -> Result<ForgeConnection, StoreError> {
+    ) -> Result<ForgeConnection, RepositoryStoreError> {
         sqlx::query_as::<_, ConnectionRow>(
             "SELECT id, host, installation_id, account_id, account_login, account_type, created_at \
              FROM forge_connections WHERE tenant_id = $1 AND id = $2 AND disconnected_at IS NULL",
@@ -363,8 +367,9 @@ impl RepositoryStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::ForgeConnectionNotFound(id))?
+        .ok_or(RepositoryStoreError::ForgeConnectionNotFound(id))?
         .into_domain()
+        .map_err(Into::into)
     }
 
     async fn disconnect(
@@ -372,7 +377,7 @@ impl RepositoryStore for PgStore {
         auth: &AuthContext,
         id: ForgeConnectionId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RepositoryStoreError> {
         auth.require_admin("disconnecting a GitHub App installation")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let updated = sqlx::query(
@@ -386,7 +391,7 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if updated.rows_affected() == 0 {
-            return Err(StoreError::ForgeConnectionNotFound(id));
+            return Err(RepositoryStoreError::ForgeConnectionNotFound(id));
         }
         sqlx::query(
             "UPDATE repositories SET archived_at = $1, updated_at = $1 \
@@ -406,7 +411,9 @@ impl RepositoryStore for PgStore {
             now,
         )
         .await?;
-        tx.commit().await.map_err(map_sqlx_err)
+        tx.commit()
+            .await
+            .map_err(|e| RepositoryStoreError::from(map_sqlx_err(e)))
     }
 
     async fn create_repository(
@@ -414,7 +421,7 @@ impl RepositoryStore for PgStore {
         auth: &AuthContext,
         repository: &NewRepository,
         now: DateTime<Utc>,
-    ) -> Result<Repository, StoreError> {
+    ) -> Result<Repository, RepositoryStoreError> {
         auth.require_admin("registering repositories")?;
         let NewRepository {
             connection_id,
@@ -437,10 +444,12 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if connected.is_none() {
-            return Err(StoreError::ForgeConnectionNotFound(*connection_id));
+            return Err(RepositoryStoreError::ForgeConnectionNotFound(
+                *connection_id,
+            ));
         }
         let max_concurrent_runs = i32::try_from(settings.max_concurrent_runs).map_err(|_| {
-            StoreError::InvalidRepositoryRequest {
+            RepositoryStoreError::InvalidRepositoryRequest {
                 reason: "max_concurrent_runs out of range".to_owned(),
             }
         })?;
@@ -469,11 +478,11 @@ impl RepositoryStore for PgStore {
         .await;
         if let Err(err) = inserted {
             return Err(if is_unique_violation(&err, None) {
-                StoreError::RepositoryConflict {
+                RepositoryStoreError::RepositoryConflict {
                     reason: format!("{owner}/{name} is already registered"),
                 }
             } else {
-                map_sqlx_err(err)
+                RepositoryStoreError::from(map_sqlx_err(err))
             });
         }
         write_references_tx(&mut tx, auth.tenant_id, id.as_uuid(), settings).await?;
@@ -487,7 +496,7 @@ impl RepositoryStore for PgStore {
         auth: &AuthContext,
         limit: u32,
         after: Option<RepositoryListCursor>,
-    ) -> Result<Vec<Repository>, StoreError> {
+    ) -> Result<Vec<Repository>, RepositoryStoreError> {
         let (after_owner, after_name, after_id) = after.map_or((None, None, None), |c| {
             (Some(c.owner), Some(c.name), Some(c.id.as_uuid()))
         });
@@ -504,7 +513,7 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .into_iter()
-        .map(RepositoryRow::into_domain)
+        .map(|row| row.into_domain().map_err(Into::into))
         .collect()
     }
 
@@ -512,7 +521,7 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         forge_repository_ids: &[i64],
-    ) -> Result<Vec<Repository>, StoreError> {
+    ) -> Result<Vec<Repository>, RepositoryStoreError> {
         if forge_repository_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -525,7 +534,7 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?
         .into_iter()
-        .map(RepositoryRow::into_domain)
+        .map(|row| row.into_domain().map_err(Into::into))
         .collect()
     }
 
@@ -533,15 +542,16 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         id: RepositoryId,
-    ) -> Result<Repository, StoreError> {
+    ) -> Result<Repository, RepositoryStoreError> {
         sqlx::query_as::<_, RepositoryRow>(select_repository!("AND r.id = $2"))
             .bind(auth.tenant_id)
             .bind(id.as_uuid())
             .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx_err)?
-            .ok_or(StoreError::RepositoryNotFound(id))?
+            .ok_or(RepositoryStoreError::RepositoryNotFound(id))?
             .into_domain()
+            .map_err(Into::into)
     }
 
     async fn update_repository(
@@ -550,7 +560,7 @@ impl RepositoryStore for PgStore {
         id: RepositoryId,
         patch: RepositorySettingsPatch,
         now: DateTime<Utc>,
-    ) -> Result<Repository, StoreError> {
+    ) -> Result<Repository, RepositoryStoreError> {
         auth.require_admin("updating repositories")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let locked: Option<i32> = sqlx::query_scalar(
@@ -563,7 +573,7 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if locked.is_none() {
-            return Err(StoreError::RepositoryNotFound(id));
+            return Err(RepositoryStoreError::RepositoryNotFound(id));
         }
         // Read in a second statement: one that waited for the lock would still
         // see the run users from before the update it waited for.
@@ -571,7 +581,7 @@ impl RepositoryStore for PgStore {
         let settings = patch.apply(current.settings);
         write_references_tx(&mut tx, auth.tenant_id, id.as_uuid(), &settings).await?;
         let max_concurrent_runs = i32::try_from(settings.max_concurrent_runs).map_err(|_| {
-            StoreError::InvalidRepositoryRequest {
+            RepositoryStoreError::InvalidRepositoryRequest {
                 reason: "max_concurrent_runs out of range".to_owned(),
             }
         })?;
@@ -602,7 +612,7 @@ impl RepositoryStore for PgStore {
         auth: &AuthContext,
         id: RepositoryId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RepositoryStoreError> {
         auth.require_admin("removing repositories")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let updated = sqlx::query(
@@ -616,18 +626,20 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if updated.rows_affected() == 0 {
-            return Err(StoreError::RepositoryNotFound(id));
+            return Err(RepositoryStoreError::RepositoryNotFound(id));
         }
         cancel_pending_for_repository_tx(&mut tx, auth.tenant_id, id, "repository archived", now)
             .await?;
-        tx.commit().await.map_err(map_sqlx_err)
+        tx.commit()
+            .await
+            .map_err(|e| RepositoryStoreError::from(map_sqlx_err(e)))
     }
 
     async fn repository_grant(
         &self,
         tenant_id: Uuid,
         id: RepositoryId,
-    ) -> Result<RepositoryGrant, StoreError> {
+    ) -> Result<RepositoryGrant, RepositoryStoreError> {
         let row: Option<(String, i64, i64, String, String)> = sqlx::query_as(
             "SELECT c.host, c.installation_id, r.forge_repository_id, r.owner, r.name \
              FROM repositories r \
@@ -641,7 +653,7 @@ impl RepositoryStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let (host, installation_id, forge_repository_id, owner, name) =
-            row.ok_or(StoreError::RepositoryNotFound(id))?;
+            row.ok_or(RepositoryStoreError::RepositoryNotFound(id))?;
         Ok(RepositoryGrant {
             host,
             installation_id,

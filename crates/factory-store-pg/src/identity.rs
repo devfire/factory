@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::IdentityStoreError;
 use factory_core::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
     IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode,
@@ -28,7 +28,7 @@ impl IdentityStore for PgStore {
         identity: &ExternalIdentity,
         groups: &[GroupSync],
         now: DateTime<Utc>,
-    ) -> Result<SyncOutcome, StoreError> {
+    ) -> Result<SyncOutcome, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let outcome = sync_login_in_tx(&mut tx, provider, identity, groups, now).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -39,7 +39,7 @@ impl IdentityStore for PgStore {
         &self,
         token_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ResolvedSession>, StoreError> {
+    ) -> Result<Option<ResolvedSession>, IdentityStoreError> {
         let row = sqlx::query_as::<_, ResolvedRow>(
             "SELECT s.user_id, s.tenant_id, t.slug AS tenant_slug, m.role, s.kind, s.expires_at, \
                     COALESCE((SELECT i.external_login FROM identities i \
@@ -71,7 +71,7 @@ impl IdentityStore for PgStore {
         }))
     }
 
-    async fn create_session(&self, session: &NewSession) -> Result<(), StoreError> {
+    async fn create_session(&self, session: &NewSession) -> Result<(), IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         insert_session(&mut tx, session).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -82,7 +82,7 @@ impl IdentityStore for PgStore {
         &self,
         token_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         sqlx::query("UPDATE sessions SET revoked_at = $2 WHERE token_sha256 = $1")
             .bind(token_sha256.as_str())
             .bind(now)
@@ -97,7 +97,7 @@ impl IdentityStore for PgStore {
         old_token_sha256: &Sha256Hex,
         new_session: &NewSession,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Serialize with a concurrent revoke of this user's sessions: a
         // rotation must not insert a session the revoke already passed.
@@ -120,12 +120,12 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some((old_user_id, old_expires_at)) = old else {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "session not found".to_owned(),
             });
         };
         if old_user_id != new_session.user_id {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "not a tenant member".to_owned(),
             });
         }
@@ -139,7 +139,7 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if !is_member {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "not a tenant member".to_owned(),
             });
         }
@@ -156,7 +156,10 @@ impl IdentityStore for PgStore {
         Ok(())
     }
 
-    async fn create_auth_request(&self, request: &NewAuthRequest) -> Result<(), StoreError> {
+    async fn create_auth_request(
+        &self,
+        request: &NewAuthRequest,
+    ) -> Result<(), IdentityStoreError> {
         sqlx::query(
             "INSERT INTO oauth_auth_requests (state_sha256, code_verifier, next, expires_at, created_at) \
              VALUES ($1, $2, $3, $4, $5)",
@@ -176,7 +179,7 @@ impl IdentityStore for PgStore {
         &self,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ConsumedAuthRequest>, StoreError> {
+    ) -> Result<Option<ConsumedAuthRequest>, IdentityStoreError> {
         #[derive(FromRow)]
         struct ConsumedRow {
             code_verifier: String,
@@ -198,7 +201,7 @@ impl IdentityStore for PgStore {
         }))
     }
 
-    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), StoreError> {
+    async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), IdentityStoreError> {
         sqlx::query(
             "INSERT INTO oauth_device_codes \
                  (device_code_sha256, user_code, interval_secs, next_poll_at, expires_at, created_at) \
@@ -219,7 +222,7 @@ impl IdentityStore for PgStore {
     async fn get_device_code_by_user_code(
         &self,
         user_code: &str,
-    ) -> Result<Option<DeviceCodeInfo>, StoreError> {
+    ) -> Result<Option<DeviceCodeInfo>, IdentityStoreError> {
         let row = sqlx::query_as::<_, DeviceCodeRow>(
             "SELECT user_code, expires_at, interval_secs, next_poll_at, \
                     authorized_at, consumed_at, user_id, tenant_id \
@@ -245,7 +248,7 @@ impl IdentityStore for PgStore {
         user_id: Uuid,
         tenant_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, IdentityStoreError> {
         let res = sqlx::query(
             "UPDATE oauth_device_codes \
              SET authorized_at = $2, user_id = $3, tenant_id = $4 \
@@ -267,7 +270,7 @@ impl IdentityStore for PgStore {
         device_code_sha256: &Sha256Hex,
         new_session: &NewSession,
         now: DateTime<Utc>,
-    ) -> Result<DevicePoll, StoreError> {
+    ) -> Result<DevicePoll, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row = sqlx::query_as::<_, DeviceCodeRow>(
             "SELECT user_code, expires_at, interval_secs, next_poll_at, \
@@ -294,7 +297,7 @@ impl IdentityStore for PgStore {
             // fall back to them (FK violation / 500). Reject cleanly and
             // verify the approved pair still holds a membership.
             let (Some(uid), Some(tid)) = (row.user_id, row.tenant_id) else {
-                return Err(StoreError::Forbidden {
+                return Err(IdentityStoreError::Forbidden {
                     reason: "device code authorization is incomplete".to_owned(),
                 });
             };
@@ -310,7 +313,7 @@ impl IdentityStore for PgStore {
             .await
             .map_err(map_sqlx_err)?;
             if !is_member {
-                return Err(StoreError::Forbidden {
+                return Err(IdentityStoreError::Forbidden {
                     reason: "device code approver is not a tenant member".to_owned(),
                 });
             }
@@ -361,7 +364,7 @@ impl IdentityStore for PgStore {
     async fn list_user_tenants(
         &self,
         user_id: Uuid,
-    ) -> Result<Vec<TenantMembershipInfo>, StoreError> {
+    ) -> Result<Vec<TenantMembershipInfo>, IdentityStoreError> {
         let rows = sqlx::query_as::<_, MembershipRow>(&format!(
             "SELECT m.tenant_id, t.slug, t.display_name, t.kind, m.role \
                  FROM tenant_memberships m JOIN tenants t ON t.id = m.tenant_id \
@@ -372,7 +375,7 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         rows.into_iter()
-            .map(TenantMembershipInfo::try_from)
+            .map(|row| TenantMembershipInfo::try_from(row).map_err(Into::into))
             .collect()
     }
 
@@ -383,7 +386,7 @@ impl IdentityStore for PgStore {
         subject: &str,
         role: TenantRole,
         now: DateTime<Utc>,
-    ) -> Result<Uuid, StoreError> {
+    ) -> Result<Uuid, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let tenant_id: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM tenants WHERE slug = $1 OR id::text = $1 ORDER BY slug ASC LIMIT 1",
@@ -393,7 +396,7 @@ impl IdentityStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         let Some(tenant_id) = tenant_id else {
-            return Err(StoreError::TenantNotFound(tenant_ref.to_owned()));
+            return Err(IdentityStoreError::TenantNotFound(tenant_ref.to_owned()));
         };
         // Keep the existing user for this identity if there is one; only a
         // first-ever grant creates a user (login snapshot stays NULL).
@@ -432,9 +435,9 @@ impl IdentityStore for PgStore {
         actor: &AuthContext,
         target_user_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, IdentityStoreError> {
         if actor.user_id == target_user_id {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "cannot revoke own sessions (use logout)".to_owned(),
             });
         }
@@ -456,7 +459,7 @@ impl IdentityStore for PgStore {
             .and_then(TenantRole::parse)
             .is_some_and(|r| r.is_admin())
         {
-            return Err(StoreError::Forbidden {
+            return Err(IdentityStoreError::Forbidden {
                 reason: "revoking sessions requires tenant admin role".to_owned(),
             });
         }
@@ -482,7 +485,7 @@ impl IdentityStore for PgStore {
         actor: &AuthContext,
         limit: u32,
         after: Option<MembershipAuditCursor>,
-    ) -> Result<Vec<MembershipAuditEvent>, StoreError> {
+    ) -> Result<Vec<MembershipAuditEvent>, IdentityStoreError> {
         type AuditRow = (
             i64,
             Uuid,
@@ -518,7 +521,7 @@ impl IdentityStore for PgStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<SyncOutcome, StoreError> {
+    ) -> Result<SyncOutcome, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let outcome = sync_login_in_tx(
             &mut tx,
@@ -551,7 +554,10 @@ impl IdentityStore for PgStore {
         Ok(outcome)
     }
 
-    async fn local_password_hash(&self, username: &str) -> Result<Option<String>, StoreError> {
+    async fn local_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, IdentityStoreError> {
         sqlx::query_scalar(
             "SELECT password_hash FROM local_credentials \
              WHERE username = $1 AND disabled_at IS NULL",
@@ -559,7 +565,7 @@ impl IdentityStore for PgStore {
         .bind(username)
         .fetch_optional(&self.pool)
         .await
-        .map_err(map_sqlx_err)
+        .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
     }
 
     async fn insert_local_user_if_absent(
@@ -567,7 +573,7 @@ impl IdentityStore for PgStore {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, IdentityStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         // Fast path check inside the transaction; the INSERT below is the
         // race arbiter (ON CONFLICT DO NOTHING), so two first-start replicas
@@ -612,18 +618,18 @@ impl IdentityStore for PgStore {
         Ok(inserted > 0)
     }
 
-    async fn has_local_user(&self) -> Result<bool, StoreError> {
+    async fn has_local_user(&self) -> Result<bool, IdentityStoreError> {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_credentials)")
             .fetch_one(&self.pool)
             .await
-            .map_err(map_sqlx_err)
+            .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
     }
 
     async fn purge_identity_transients(
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<u64, IdentityStoreError> {
         let sessions =
             purge_expired_rows(&self.pool, "sessions", "token_sha256", now, limit).await?;
         purge_expired_rows(

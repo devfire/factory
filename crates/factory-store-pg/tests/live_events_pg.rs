@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::events::{ChangeEvent, ChangeSubscription, EventBus, ResourceKind};
 use factory_core::ids::{CommitSha, ExternalExecutionId, IdempotencyKey, LeaseEpoch, WorkerId};
 use factory_core::model::{
@@ -140,7 +140,7 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
         )
         .await;
     assert!(
-        matches!(stale, Err(StoreError::StaleLease { .. })),
+        matches!(stale, Err(RunStoreError::StaleLease { .. })),
         "{stale:?}"
     );
     let other = WorkerId::parse("w2").unwrap();
@@ -158,7 +158,7 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
         )
         .await;
     assert!(
-        matches!(stale, Err(StoreError::StaleLease { .. })),
+        matches!(stale, Err(RunStoreError::StaleLease { .. })),
         "{stale:?}"
     );
 

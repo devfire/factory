@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::IntakeStoreError;
 use crate::forge::RepositoryGrant;
 use crate::identity::AuthContext;
 use crate::ids::{IntakeRuleId, RepositoryId, WorkItemId};
@@ -143,7 +143,7 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
         &self,
         installation_id: i64,
         forge_repository_id: i64,
-    ) -> Result<Option<WebhookRepoTarget>, StoreError>;
+    ) -> Result<Option<WebhookRepoTarget>, IntakeStoreError>;
 
     /// Resolves a GitHub numeric user ID to an active Factory [`AuthContext`]
     /// inside `tenant_id`, requiring an active membership and a non-disabled
@@ -152,7 +152,7 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
         &self,
         tenant_id: Uuid,
         github_user_id: i64,
-    ) -> Result<Option<AuthContext>, StoreError>;
+    ) -> Result<Option<AuthContext>, IntakeStoreError>;
 
     /// Atomically checks/records `delivery` (deduplicating by both
     /// `(source_scope, delivery_id)` and `(source_scope, body_sha256)`, while
@@ -168,7 +168,7 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
         delivery: &WebhookDeliveryRecord,
         work_item: Option<&NewWorkItem>,
         now: DateTime<Utc>,
-    ) -> Result<WebhookIngestOutcome, StoreError>;
+    ) -> Result<WebhookIngestOutcome, IntakeStoreError>;
 
     /// Atomically checks/records `delivery` and cancels any pre-run active work
     /// item matching `(tenant_id, repository_id, dedup_key)` in the SAME
@@ -186,7 +186,7 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
         reason: &str,
         rule_ids: Option<&[IntakeRuleId]>,
         now: DateTime<Utc>,
-    ) -> Result<WebhookIngestOutcome, StoreError>;
+    ) -> Result<WebhookIngestOutcome, IntakeStoreError>;
 
     /// Loads the work item, repository grant, and linked run's status/PR URL
     /// for rendering a coalesced status notification.
@@ -194,5 +194,5 @@ pub trait WebhookDeliveryStore: Send + Sync + 'static {
         &self,
         tenant_id: Uuid,
         work_item_id: WorkItemId,
-    ) -> Result<Option<OutboxRenderContext>, StoreError>;
+    ) -> Result<Option<OutboxRenderContext>, IntakeStoreError>;
 }

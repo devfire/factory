@@ -1,6 +1,6 @@
 //! Task skill resolution from the run snapshot.
 
-use crate::error::{HarnessError, StoreError};
+use crate::error::HarnessError;
 use crate::model::{ClaimedTask, HarnessCommand, HarnessRequest, TaskAttempt};
 use crate::skill::{
     MAX_MOUNTED_SKILLS, MAX_TOTAL_MOUNTED_SKILL_BYTES, MaterializedSkill, ResolvedSkillRef,
@@ -14,8 +14,8 @@ fn skill_launch_err(message: impl Into<String>) -> HarnessError {
 
 /// A store failure while loading or recording skills, retryable when the
 /// store itself was only briefly unavailable.
-fn skill_store_err(context: &str, err: &StoreError) -> HarnessError {
-    err.as_harness_error(context)
+fn skill_store_err<E: std::fmt::Display>(context: &str, err: &E, retryable: bool) -> HarnessError {
+    HarnessError::launch_failed(format!("{context}: {err}"), retryable)
 }
 
 /// Resolves skills for an `OmpYolo` task from the run's creation-time
@@ -50,7 +50,11 @@ pub(super) async fn resolve_and_record_task_skills(
             {
                 Ok(rows) => rows,
                 Err(err) => {
-                    return Err(skill_store_err("failed to load run skill snapshot", &err));
+                    return Err(skill_store_err(
+                        "failed to load run skill snapshot",
+                        &err,
+                        err.is_transient(),
+                    ));
                 }
             };
             let entries = match select_task_skills(Some(list), &snapshot) {
@@ -82,7 +86,11 @@ pub(super) async fn resolve_and_record_task_skills(
                     materialized
                 }
                 Err(err) => {
-                    return Err(skill_store_err("failed to load run skill snapshot", &err));
+                    return Err(skill_store_err(
+                        "failed to load run skill snapshot",
+                        &err,
+                        err.is_transient(),
+                    ));
                 }
             },
             None => Vec::new(),
@@ -118,6 +126,7 @@ pub(super) async fn resolve_and_record_task_skills(
         return Err(skill_store_err(
             "failed to record resolved attempt skills",
             &err,
+            err.is_transient(),
         ));
     }
 

@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use factory_core::dsl_exec;
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
     ApprovalId, CommitSha, IdempotencyKey, RepositoryId, RevisionId, RunId, Sha256Hex, StateName,
@@ -12,12 +12,12 @@ use factory_core::ids::{
 };
 use factory_core::intake::RunWorkOrigin;
 use factory_core::llm_provider::LlmProviderKind;
-use factory_core::ports::RunControlStore;
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, CostUsd, CreateRunRequest, IdempotencyPolicy,
     IdempotentOutcome, RunCreator, RunEventKind, RunLimits, RunStatus, RunTarget,
     RunWorkflowSource, TaskStatus, WorkflowRun,
 };
+use factory_core::ports::RunControlStore;
 use factory_core::repository::WorkflowPolicy;
 use serde::Serialize;
 use sqlx::{Postgres, Transaction};
@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::db::{
     IdempotencyClaim, checked_deadline, claim_idempotency_tx, complete_idempotency_tx, encode_json,
-    fingerprint_json, insert_workflow_task_tx, map_sqlx_err, push_event_tx, run_idempotent_tx,
+    fingerprint_json, insert_workflow_task_tx, into_run_store_error, map_sqlx_err, push_event_tx,
+    run_idempotent_tx,
 };
 use crate::llm_providers::parse_llm_kind;
 use crate::repositories::lock_repository_tx;
@@ -45,7 +46,7 @@ struct FingerprintBody<'a> {
 
 /// Fingerprints every field of `req`, attachment ids included: reusing a key
 /// with different providers/servers must be a 409 conflict, not a silent replay.
-fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, StoreError> {
+fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, RunStoreError> {
     let CreateRunRequest {
         workflow,
         target,
@@ -64,7 +65,7 @@ fn run_fingerprint(req: &CreateRunRequest) -> Result<Sha256Hex, StoreError> {
         verify_command,
         limits,
     };
-    fingerprint_json(&(body, llm_provider_ids, mcp_server_ids))
+    fingerprint_json(&(body, llm_provider_ids, mcp_server_ids)).map_err(Into::into)
 }
 
 #[async_trait]
@@ -75,7 +76,7 @@ impl RunControlStore for PgStore {
         idempotency_key: &IdempotencyKey,
         req: &CreateRunRequest,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, StoreError> {
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
         let scope = format!("create_run:{}:{}", auth.tenant_id, auth.user_id);
         let fingerprint = run_fingerprint(req)?;
         run_idempotent_tx(
@@ -101,9 +102,16 @@ impl RunControlStore for PgStore {
         approval_id: ApprovalId,
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError> {
-        self.decide_approval_idempotent_inner(auth, idempotency_key, run_id, approval_id, decision, now)
-            .await
+    ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError> {
+        self.decide_approval_idempotent_inner(
+            auth,
+            idempotency_key,
+            run_id,
+            approval_id,
+            decision,
+            now,
+        )
+        .await
     }
 }
 
@@ -120,7 +128,7 @@ impl PgStore {
         req: &CreateRunRequest,
         origin: Option<RunWorkOrigin>,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowRun, StoreError> {
+    ) -> Result<WorkflowRun, RunStoreError> {
         let fingerprint = run_fingerprint(req)?;
         match claim_idempotency_tx::<WorkflowRun>(
             tx,
@@ -148,7 +156,7 @@ impl PgStore {
         req: &CreateRunRequest,
         origin: Option<RunWorkOrigin>,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowRun, StoreError> {
+    ) -> Result<WorkflowRun, RunStoreError> {
         let tenant_id = creator.tenant_id();
 
         // Validate inside the transaction, after the idempotency replay
@@ -157,7 +165,8 @@ impl PgStore {
         // deletion from surfacing as a raw FK 23503 on insert below.
         let mut validated_llm = self
             .validate_conn_ids_tx(tx, tenant_id, req.llm_provider_ids.as_slice())
-            .await?;
+            .await
+            .map_err(|e| into_run_store_error(e.into()))?;
 
         let target = resolve_run_target_tx(tx, &creator, req).await?;
         let source = resolve_workflow_source_tx(tx, tenant_id, &req.workflow).await?;
@@ -165,18 +174,22 @@ impl PgStore {
             validated_llm.extend(bound_llm_providers_tx(tx, tenant_id, saved_workflow_id).await?);
         }
 
-        let (workflow, workflow_sha256) = dsl_exec::parse_workflow(&source.yaml)?;
-        dsl_exec::check_command_states_have_command(&workflow, &req.verify_command)?;
+        let (workflow, workflow_sha256) =
+            dsl_exec::parse_workflow(&source.yaml).map_err(into_run_store_error)?;
+        dsl_exec::check_command_states_have_command(&workflow, &req.verify_command)
+            .map_err(into_run_store_error)?;
         if let RunTarget::Url(url) = &req.target {
-            dsl_exec::check_bare_url_publication(&workflow, url)?;
+            dsl_exec::check_bare_url_publication(&workflow, url).map_err(into_run_store_error)?;
         }
-        let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
+        let (initial_state, initial_policy) =
+            dsl_exec::initial_state_for(&workflow).map_err(into_run_store_error)?;
         // Resolve tenant skills inside the creation transaction so the
         // snapshot below captures exactly what the workflow referenced
         // (or every tenant skill when a task omits `skills`).
         let skill_entries = self
             .resolve_run_snapshot_entries_tx(tx, tenant_id, &workflow)
-            .await?;
+            .await
+            .map_err(|e| into_run_store_error(e.into()))?;
 
         let wall_clock_deadline_at = checked_deadline(
             now,
@@ -224,11 +237,13 @@ impl PgStore {
                 now,
             },
         )
-        .await?;
+        .await
+        .map_err(|e| into_run_store_error(e.into()))?;
         self.insert_run_llm_providers_tx(tx, tenant_id, run.id.as_uuid(), &validated_llm, now)
             .await?;
         self.snapshot_run_skills_tx(tx, tenant_id, run.id, &skill_entries, now)
-            .await?;
+            .await
+            .map_err(|e| into_run_store_error(e.into()))?;
 
         seed_first_task_tx(tx, &run, &initial_state, initial_policy).await?;
         Ok(run)
@@ -249,7 +264,7 @@ async fn resolve_run_target_tx(
     tx: &mut Transaction<'_, Postgres>,
     creator: &RunCreator<'_>,
     req: &CreateRunRequest,
-) -> Result<ResolvedTarget, StoreError> {
+) -> Result<ResolvedTarget, RunStoreError> {
     let id = match &req.target {
         RunTarget::Url(url) => {
             return Ok(ResolvedTarget {
@@ -261,7 +276,9 @@ async fn resolve_run_target_tx(
         }
         RunTarget::Repository(id) => *id,
     };
-    let found = lock_repository_tx(tx, creator.tenant_id(), id).await?;
+    let found = lock_repository_tx(tx, creator.tenant_id(), id)
+        .await
+        .map_err(|e| into_run_store_error(e.into()))?;
     let settings = &found.settings;
     // Interactive user runs enforce `run_access`; system runs
     // (schedules, security alerts, external sources) are already
@@ -269,14 +286,14 @@ async fn resolve_run_target_tx(
     if let Some(auth) = creator.user_auth()
         && !settings.run_access.permits(auth)
     {
-        return Err(StoreError::Forbidden {
+        return Err(RunStoreError::Forbidden {
             reason: "you may not start runs against this repository".to_owned(),
         });
     }
     if settings.workflow_policy == WorkflowPolicy::SavedOnly
         && matches!(req.workflow, RunWorkflowSource::Inline { .. })
     {
-        return Err(StoreError::Forbidden {
+        return Err(RunStoreError::Forbidden {
             reason: "this repository only runs saved workflows".to_owned(),
         });
     }
@@ -300,7 +317,7 @@ async fn resolve_workflow_source_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     source: &RunWorkflowSource,
-) -> Result<ResolvedSource, StoreError> {
+) -> Result<ResolvedSource, RunStoreError> {
     match source {
         RunWorkflowSource::Inline {
             workflow_name,
@@ -335,7 +352,7 @@ async fn bound_llm_providers_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     workflow_id: WorkflowId,
-) -> Result<Vec<(Uuid, LlmProviderKind)>, StoreError> {
+) -> Result<Vec<(Uuid, LlmProviderKind)>, RunStoreError> {
     let bound = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT llm_provider_id, kind FROM workflow_llm_providers \
          WHERE tenant_id = $1 AND workflow_id = $2 ORDER BY created_at, llm_provider_id",
@@ -355,11 +372,11 @@ async fn insert_run_row_tx(
     tx: &mut Transaction<'_, Postgres>,
     creator: &RunCreator<'_>,
     run: &WorkflowRun,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let workflow_revision = run
         .workflow_revision
         .map(|rev| {
-            i32::try_from(rev).map_err(|_| StoreError::InvalidTransition {
+            i32::try_from(rev).map_err(|_| RunStoreError::InvalidTransition {
                 reason: format!("workflow revision {rev} out of range"),
             })
         })
@@ -409,7 +426,7 @@ async fn seed_first_task_tx(
     run: &WorkflowRun,
     initial_state: &StateName,
     initial_policy: IdempotencyPolicy,
-) -> Result<(), StoreError> {
+) -> Result<(), RunStoreError> {
     let base_rev_id = RevisionId::new();
     sqlx::query(
         "INSERT INTO workspace_revisions ( \

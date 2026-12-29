@@ -1,7 +1,7 @@
 //! Connecting a GitHub App installation to a tenant. The browser callback
 //! lives in `factory-web`; both halves of the flow live here.
 
-use factory_core::error::StoreError;
+use factory_core::error::RepositoryStoreError;
 use factory_core::forge::{ForgeConnectApi, ForgeError};
 use factory_core::identity::AuthContext;
 use factory_core::repository::{ForgeConnectRequest, ForgeConnection};
@@ -107,7 +107,7 @@ pub async fn complete(
         {
             Ok(connection) => connections.push(connection),
             // Another tenant holds this one; the rest can still be connected.
-            Err(err @ StoreError::RepositoryConflict { .. }) => taken = Some(err),
+            Err(err @ RepositoryStoreError::RepositoryConflict { .. }) => taken = Some(err),
             Err(err) => return Err(err.into()),
         }
     }

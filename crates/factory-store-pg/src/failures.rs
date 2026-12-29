@@ -1,7 +1,7 @@
 //! Fenced task failure and retry transitions.
 
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::RunStoreError;
 use factory_core::ids::RunId;
 use factory_core::model::{RunEventKind, RunStatus, TaskStatus};
 use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
@@ -19,7 +19,7 @@ impl PgStore {
         &self,
         failure: FailTaskTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         // Derive `run_id` from the fenced task row so the caller-supplied
@@ -99,7 +99,7 @@ impl PgStore {
         &self,
         retry: ScheduleRetryTransition,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), RunStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         // Derive `run_id` from the locked task row so the caller-supplied

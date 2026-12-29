@@ -78,7 +78,7 @@ impl PgStore {
         sqlx::query_scalar("SELECT COUNT(*) FROM tenants")
             .fetch_one(&self.pool)
             .await
-            .map_err(map_sqlx_err)
+            .map_err(|e| map_sqlx_err(e).into())
     }
 
     /// Lightweight connectivity check for `/readyz`.
@@ -95,6 +95,3 @@ impl PgStore {
         Ok(())
     }
 }
-
-
-

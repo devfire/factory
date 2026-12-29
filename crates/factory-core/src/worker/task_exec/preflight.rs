@@ -17,7 +17,7 @@ pub(super) async fn retry_transient_preflight(
     workflow: &WorkflowDef,
     task_state: &TaskState,
     attempt_number: u32,
-    err: &StoreError,
+    err: &impl std::fmt::Display,
 ) -> Result<(), StoreError> {
     warn!(
         run_id = %claimed.run.id,

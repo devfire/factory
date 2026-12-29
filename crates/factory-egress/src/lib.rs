@@ -95,7 +95,6 @@ pub fn outbound_client(timeouts: &ClientTimeouts) -> reqwest::ClientBuilder {
     builder
 }
 
-
 /// Failure to read a response body up to its byte cap. Callers map this
 /// onto their own error types so the cap logic stays identical in one place.
 #[derive(Debug)]
@@ -233,9 +232,7 @@ mod tests {
     async fn outbound_client_does_not_follow_redirects() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -243,7 +240,9 @@ mod tests {
             let n = socket.read(&mut buf).await.unwrap();
             assert!(n > 0);
             socket
-                .write_all(b"HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\n\r\n",
+                )
                 .await
                 .unwrap();
         });
@@ -256,11 +255,7 @@ mod tests {
         .no_proxy()
         .build()
         .unwrap();
-        let resp = client
-            .get(format!("http://{addr}/"))
-            .send()
-            .await
-            .unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         server.await.unwrap();
     }

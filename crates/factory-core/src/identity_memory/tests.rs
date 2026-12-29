@@ -2,7 +2,7 @@ use chrono::{Duration, TimeZone, Utc};
 use uuid::Uuid;
 
 use super::InMemoryIdentityStore;
-use crate::error::StoreError;
+use crate::error::IdentityStoreError;
 use crate::identity::{
     AuthContext, DevicePoll, ExternalIdentity, GroupSync, IdentityStore, NewDeviceCode, NewSession,
     SessionKind, TenantRole,
@@ -236,7 +236,7 @@ async fn local_only_admin_does_not_block_disabling_last_usable_admin() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StoreError::IdentityConflict { .. }),
+        matches!(err, IdentityStoreError::IdentityConflict { .. }),
         "got {err:?}"
     );
 }

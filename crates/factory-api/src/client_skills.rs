@@ -31,8 +31,7 @@ impl FactoryClient {
                 pairs.append_pair("cursor", c);
             }
         }
-        self.get_json_url_with_cap(&url, MAX_SKILL_LIST_BYTES)
-            .await
+        self.get_json_url_with_cap(&url, MAX_SKILL_LIST_BYTES).await
     }
 
     /// Fetches one skill via `GET /v1/skills/{id}`.

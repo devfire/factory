@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::{RunStoreError, StoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, WorkerId};
 use factory_core::model::{
@@ -101,7 +101,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(stale, StoreError::InvalidTransition { .. }),
+        matches!(stale, RunStoreError::InvalidTransition { .. }),
         "{stale:?}"
     );
     assert_eq!(pending_approval(&store, &auth, run.id).await, plan_v2);
@@ -129,9 +129,21 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         RunStatus::Succeeded
     );
     let events = store.list_events(&auth, run.id, 0, 100).await.unwrap();
-    assert!(events.iter().any(|e| e.event_type == RunEventKind::ApprovalRejected));
-    assert!(events.iter().any(|e| e.event_type == RunEventKind::ApprovalGranted));
-    assert!(events.iter().any(|e| e.event_type == RunEventKind::RunCompleted));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == RunEventKind::ApprovalRejected)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == RunEventKind::ApprovalGranted)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == RunEventKind::RunCompleted)
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -11,7 +11,7 @@ use secrecy::SecretString;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::LlmProviderStoreError;
 use crate::identity::AuthContext;
 use crate::ids::Sha256Hex;
 
@@ -195,7 +195,10 @@ pub mod audit {
 /// member because run creation is not admin-gated.
 #[async_trait]
 pub trait LlmProviderStore: Send + Sync + 'static {
-    async fn create_llm_auth_request(&self, request: &NewLlmAuthRequest) -> Result<(), StoreError>;
+    async fn create_llm_auth_request(
+        &self,
+        request: &NewLlmAuthRequest,
+    ) -> Result<(), LlmProviderStoreError>;
 
     /// Atomically deletes and returns the auth request iff it is unexpired,
     /// was started by `auth`'s user in `auth`'s tenant, and that user is still
@@ -208,14 +211,14 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         auth: &AuthContext,
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
-    ) -> Result<Option<ConsumedLlmAuthRequest>, StoreError>;
+    ) -> Result<Option<ConsumedLlmAuthRequest>, LlmProviderStoreError>;
 
     /// Deletes expired auth requests (bounded), returning the count.
     async fn purge_expired_llm_auth_requests(
         &self,
         now: DateTime<Utc>,
         limit: u32,
-    ) -> Result<u64, StoreError>;
+    ) -> Result<u64, LlmProviderStoreError>;
 
     /// Persists a freshly minted connection (+ `connected` audit).
     /// `created_by` and `connected_by` are both the actor.
@@ -224,7 +227,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         auth: &AuthContext,
         new: &NewLlmProviderConnection,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError>;
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError>;
 
     /// Replaces secret material (+ `key_id`, expiries, labels) on the
     /// exact row, bumps `connected_by`, preserves `created_by` and
@@ -235,7 +238,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         id: Uuid,
         secret: &ReloginSecret,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError>;
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError>;
 
     /// Full row including ciphertext — internal callers only (worker
     /// decrypt, tests). API responses must map through metadata DTOs.
@@ -243,12 +246,12 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         &self,
         auth: &AuthContext,
         id: Uuid,
-    ) -> Result<Option<LlmProviderConnection>, StoreError>;
+    ) -> Result<Option<LlmProviderConnection>, LlmProviderStoreError>;
 
     async fn list_connections(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError>;
+    ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError>;
 
     /// Applies a local-policy patch (+ audit). Neither actor column moves.
     async fn patch_connection(
@@ -257,7 +260,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         id: Uuid,
         patch: &LlmProviderPatch,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderConnection, StoreError>;
+    ) -> Result<LlmProviderConnection, LlmProviderStoreError>;
 
     /// Disconnect: deletes the row, cascading workflow bindings. Run
     /// snapshots are retained as disabled tombstones (issue #327), so an
@@ -269,18 +272,18 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         auth: &AuthContext,
         id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, LlmProviderStoreError>;
 
     /// Bindings for a workflow owned by the actor's tenant.
     ///
     /// # Errors
-    /// [`StoreError::WorkflowNotFound`] when the workflow is absent or
+    /// `WorkflowNotFound` when the workflow is absent or
     /// belongs to another tenant.
     async fn list_workflow_bindings(
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
-    ) -> Result<Vec<LlmProviderBinding>, StoreError>;
+    ) -> Result<Vec<LlmProviderBinding>, LlmProviderStoreError>;
 
     /// Binds one connection, superseding any existing binding of the same
     /// kind on this workflow (idempotent when re-binding the same connection).
@@ -288,7 +291,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
     /// (`UNIQUE` in `0012`).
     ///
     /// # Errors
-    /// [`StoreError::WorkflowNotFound`] / [`StoreError::LlmProviderNotFound`]
+    /// `WorkflowNotFound` / [`LlmProviderStoreError::LlmProviderNotFound`]
     /// for absent or cross-tenant ids.
     async fn bind_workflow_llm_provider(
         &self,
@@ -296,7 +299,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         workflow_id: Uuid,
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<LlmProviderBinding, StoreError>;
+    ) -> Result<LlmProviderBinding, LlmProviderStoreError>;
 
     /// Unbinds one pair; returns whether a binding existed.
     async fn unbind_workflow_llm_provider(
@@ -305,7 +308,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         workflow_id: Uuid,
         llm_provider_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, LlmProviderStoreError>;
 
     /// Atomically replaces a workflow's whole binding set.
     async fn replace_workflow_bindings(
@@ -314,7 +317,7 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         workflow_id: Uuid,
         llm_provider_ids: &[Uuid],
         now: DateTime<Utc>,
-    ) -> Result<Vec<LlmProviderBinding>, StoreError>;
+    ) -> Result<Vec<LlmProviderBinding>, LlmProviderStoreError>;
 
     /// Execution-plane load for the worker (issue #52 Phase 2): full rows
     /// (including ciphertext) from the run's creation-time snapshot;
@@ -336,5 +339,5 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         tenant_id: Uuid,
         workflow_id: Option<Uuid>,
         run_id: Uuid,
-    ) -> Result<Vec<LlmProviderConnection>, StoreError>;
+    ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError>;
 }

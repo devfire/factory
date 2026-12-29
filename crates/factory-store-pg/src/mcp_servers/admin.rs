@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use factory_core::error::StoreError;
+use factory_core::error::McpStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{McpServerId, WorkflowId};
 use factory_core::mcp::{
@@ -24,7 +24,7 @@ struct BindingRow {
     allowed_tools_json: Option<serde_json::Value>,
 }
 
-fn binding(row: BindingRow) -> Result<WorkflowMcpBinding, StoreError> {
+fn binding(row: BindingRow) -> Result<WorkflowMcpBinding, McpStoreError> {
     Ok(WorkflowMcpBinding {
         workflow_id: row.workflow_id,
         mcp_server_id: McpServerId::from_uuid(row.mcp_server_id),
@@ -44,7 +44,7 @@ impl McpAdminStore for PgStore {
         auth: &AuthContext,
         new: &NewMcpServer,
         now: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         auth.require_admin("creating MCP servers")?;
         let status = match new.auth_mode {
             McpAuthMode::None => McpAuthStatus::NotRequired,
@@ -67,14 +67,14 @@ impl McpAdminStore for PgStore {
         )
         .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_record()
+        row.into_record().map_err(McpStoreError::from)
     }
 
     async fn get_mcp_server(
         &self,
         auth: &AuthContext,
         id: McpServerId,
-    ) -> Result<Option<McpServerRecord>, StoreError> {
+    ) -> Result<Option<McpServerRecord>, McpStoreError> {
         let row = sqlx::query_as::<_, McpServerRow>(&format!(
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 AND id=$2"
         ))
@@ -83,13 +83,15 @@ impl McpAdminStore for PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        row.map(McpServerRow::into_record).transpose()
+        row.map(McpServerRow::into_record)
+            .transpose()
+            .map_err(McpStoreError::from)
     }
 
     async fn list_mcp_servers(
         &self,
         auth: &AuthContext,
-    ) -> Result<Vec<McpServerRecord>, StoreError> {
+    ) -> Result<Vec<McpServerRecord>, McpStoreError> {
         let rows = sqlx::query_as::<_, McpServerRow>(&format!(
             "SELECT {COLUMNS} FROM mcp_servers WHERE tenant_id=$1 ORDER BY name"
         ))
@@ -97,7 +99,9 @@ impl McpAdminStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        rows.into_iter().map(McpServerRow::into_record).collect()
+        rows.into_iter()
+            .map(|r| r.into_record().map_err(McpStoreError::from))
+            .collect()
     }
 
     async fn patch_mcp_server(
@@ -106,7 +110,7 @@ impl McpAdminStore for PgStore {
         id: McpServerId,
         patch: &McpServerPatch,
         now: DateTime<Utc>,
-    ) -> Result<McpServerRecord, StoreError> {
+    ) -> Result<McpServerRecord, McpStoreError> {
         auth.require_admin("updating MCP servers")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let cur = sqlx::query_as::<_, McpServerRow>(&format!(
@@ -117,7 +121,7 @@ impl McpAdminStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?
-        .ok_or(StoreError::McpServerNotFound(id.as_uuid()))?;
+        .ok_or(McpStoreError::McpServerNotFound(id.as_uuid()))?;
         let current = cur.into_record()?;
         // Only an actual change resets OAuth (same-value patch is a no-op for tokens).
         let resets = (patch
@@ -177,7 +181,7 @@ impl McpAdminStore for PgStore {
         )
         .await?;
         tx.commit().await.map_err(map_sqlx_err)?;
-        row.into_record()
+        row.into_record().map_err(McpStoreError::from)
     }
 
     async fn delete_mcp_server(
@@ -185,7 +189,7 @@ impl McpAdminStore for PgStore {
         auth: &AuthContext,
         id: McpServerId,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         auth.require_admin("deleting MCP servers")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let res = sqlx::query("DELETE FROM mcp_servers WHERE tenant_id=$1 AND id=$2")
@@ -215,7 +219,7 @@ impl McpAdminStore for PgStore {
         auth: &AuthContext,
         id: McpServerId,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), McpStoreError> {
         auth.require_admin("clearing MCP OAuth tokens")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let res = sqlx::query(
@@ -225,7 +229,7 @@ impl McpAdminStore for PgStore {
              connected_by_user_id=NULL, connected_at=NULL, updated_at=$3 WHERE tenant_id=$1 AND id=$2")
             .bind(auth.tenant_id).bind(id.as_uuid()).bind(now).execute(&mut *tx).await.map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
-            return Err(StoreError::McpServerNotFound(id.as_uuid()));
+            return Err(McpStoreError::McpServerNotFound(id.as_uuid()));
         }
         insert_audit_tx(
             &mut tx,
@@ -244,7 +248,7 @@ impl McpAdminStore for PgStore {
         &self,
         auth: &AuthContext,
         workflow_id: Uuid,
-    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+    ) -> Result<Vec<WorkflowMcpBinding>, McpStoreError> {
         ensure_workflow_exists(
             &self.pool,
             auth.tenant_id,
@@ -267,7 +271,7 @@ impl McpAdminStore for PgStore {
         mcp_server_id: McpServerId,
         allowed_tools: Option<Vec<String>>,
         now: DateTime<Utc>,
-    ) -> Result<WorkflowMcpBinding, StoreError> {
+    ) -> Result<WorkflowMcpBinding, McpStoreError> {
         auth.require_admin("binding MCP servers to workflows")?;
         validate_binding_ceiling(allowed_tools.as_deref())?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
@@ -291,7 +295,7 @@ impl McpAdminStore for PgStore {
             .await
             .map_err(map_sqlx_err)?;
             if count >= i64::try_from(MAX_MCP_SERVERS_PER_SET).unwrap_or(i64::MAX) {
-                return Err(StoreError::InvalidMcpServer {
+                return Err(McpStoreError::InvalidMcpServer {
                     reason: format!("too many MCP bindings (max {MAX_MCP_SERVERS_PER_SET})"),
                 });
             }
@@ -303,7 +307,7 @@ impl McpAdminStore for PgStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(map_sqlx_err)?
-                .ok_or(StoreError::McpServerNotFound(mcp_server_id.as_uuid()))?;
+                .ok_or(McpStoreError::McpServerNotFound(mcp_server_id.as_uuid()))?;
         sqlx::query("INSERT INTO workflow_mcp_servers (tenant_id, workflow_id, mcp_server_id, allowed_tools_json, created_by_user_id, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
                      ON CONFLICT (tenant_id, workflow_id, mcp_server_id) DO UPDATE SET allowed_tools_json=EXCLUDED.allowed_tools_json, created_by_user_id=EXCLUDED.created_by_user_id, created_at=EXCLUDED.created_at")
             .bind(auth.tenant_id).bind(workflow_id).bind(mcp_server_id.as_uuid()).bind(tools_json(allowed_tools.as_deref())?).bind(auth.user_id).bind(now)
@@ -332,7 +336,7 @@ impl McpAdminStore for PgStore {
         workflow_id: Uuid,
         mcp_server_id: McpServerId,
         now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<bool, McpStoreError> {
         auth.require_admin("unbinding MCP servers from workflows")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
@@ -360,12 +364,12 @@ impl McpAdminStore for PgStore {
         workflow_id: Uuid,
         bindings: &[WorkflowMcpBinding],
         now: DateTime<Utc>,
-    ) -> Result<Vec<WorkflowMcpBinding>, StoreError> {
+    ) -> Result<Vec<WorkflowMcpBinding>, McpStoreError> {
         auth.require_admin("binding MCP servers to workflows")?;
         for b in bindings {
             validate_binding_ceiling(b.allowed_tools.as_deref())?;
             if b.workflow_id != workflow_id {
-                return Err(StoreError::InvalidMcpServer {
+                return Err(McpStoreError::InvalidMcpServer {
                     reason: format!(
                         "binding workflow {} does not match {workflow_id}",
                         b.workflow_id
@@ -376,7 +380,7 @@ impl McpAdminStore for PgStore {
         let mut seen = std::collections::HashSet::new();
         for b in bindings {
             if !seen.insert(b.mcp_server_id.as_uuid()) {
-                return Err(StoreError::InvalidMcpServer {
+                return Err(McpStoreError::InvalidMcpServer {
                     reason: format!("duplicate MCP server binding {}", b.mcp_server_id),
                 });
             }
@@ -393,7 +397,7 @@ impl McpAdminStore for PgStore {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(map_sqlx_err)?
-                    .ok_or(StoreError::McpServerNotFound(b.mcp_server_id.as_uuid()))?;
+                    .ok_or(McpStoreError::McpServerNotFound(b.mcp_server_id.as_uuid()))?;
             names.push(name);
         }
         sqlx::query("DELETE FROM workflow_mcp_servers WHERE tenant_id=$1 AND workflow_id=$2")
@@ -429,12 +433,12 @@ impl McpAdminStore for PgStore {
     }
 }
 
-fn map_name_conflict(e: sqlx::Error, name: &str) -> StoreError {
+fn map_name_conflict(e: sqlx::Error, name: &str) -> McpStoreError {
     if is_unique_violation(&e, None) {
-        StoreError::McpServerNameConflict {
+        McpStoreError::McpServerNameConflict {
             name: name.to_owned(),
         }
     } else {
-        map_sqlx_err(e)
+        map_sqlx_err(e).into()
     }
 }

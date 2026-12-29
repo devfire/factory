@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::IdentityStoreError;
 use crate::identity::{AuthContext, NewSession, TenantRole};
 
 /// One member of a tenant.
@@ -57,7 +57,10 @@ pub enum PasswordChange<'a> {
 #[async_trait]
 pub trait IdentityAdminStore: Send + Sync + 'static {
     /// Members of the actor's tenant (tenant admin only).
-    async fn list_members(&self, actor: &AuthContext) -> Result<Vec<TenantMember>, StoreError>;
+    async fn list_members(
+        &self,
+        actor: &AuthContext,
+    ) -> Result<Vec<TenantMember>, IdentityStoreError>;
 
     /// Grants an existing account `role` in the actor's tenant. Clears an
     /// earlier removal. `allow_personal` permits adding to a personal tenant.
@@ -69,7 +72,7 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         role: TenantRole,
         allow_personal: bool,
         now: DateTime<Utc>,
-    ) -> Result<TenantMember, StoreError>;
+    ) -> Result<TenantMember, IdentityStoreError>;
 
     /// Changes a member's role. Refuses to leave the tenant without an admin.
     async fn set_member_role(
@@ -78,7 +81,7 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         user_id: Uuid,
         role: TenantRole,
         now: DateTime<Utc>,
-    ) -> Result<TenantMember, StoreError>;
+    ) -> Result<TenantMember, IdentityStoreError>;
 
     /// Removes a member, revokes their sessions in the tenant and stops login
     /// sync from adding them back. Refuses to remove the last admin.
@@ -87,18 +90,18 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         actor: &AuthContext,
         user_id: Uuid,
         now: DateTime<Utc>,
-    ) -> Result<RemovedMembership, StoreError>;
+    ) -> Result<RemovedMembership, IdentityStoreError>;
 
     /// The user behind a local account, disabled or not.
-    async fn local_user_id(&self, username: &str) -> Result<Option<Uuid>, StoreError>;
+    async fn local_user_id(&self, username: &str) -> Result<Option<Uuid>, IdentityStoreError>;
 
     /// `(username, password hash)` of an enabled local account of `user_id`.
     async fn local_credential_of(
         &self,
         user_id: Uuid,
-    ) -> Result<Option<(String, String)>, StoreError>;
+    ) -> Result<Option<(String, String)>, IdentityStoreError>;
 
-    async fn list_local_users(&self) -> Result<Vec<LocalUser>, StoreError>;
+    async fn list_local_users(&self) -> Result<Vec<LocalUser>, IdentityStoreError>;
 
     /// Creates a new account; an existing username is a conflict, never an
     /// overwrite.
@@ -108,7 +111,7 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         username: &str,
         password_hash: &str,
         now: DateTime<Utc>,
-    ) -> Result<LocalUser, StoreError>;
+    ) -> Result<LocalUser, IdentityStoreError>;
 
     /// Replaces the password and revokes every session and unredeemed device
     /// approval of the account.
@@ -119,7 +122,7 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         password_hash: &str,
         change: PasswordChange<'_>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<(), IdentityStoreError>;
 
     /// Disables (revoking all access) or re-enables an account. Disabling the
     /// only enabled admin of a shared tenant is refused.
@@ -129,7 +132,7 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         username: &str,
         disabled: bool,
         now: DateTime<Utc>,
-    ) -> Result<LocalUser, StoreError>;
+    ) -> Result<LocalUser, IdentityStoreError>;
 
     /// Persists `session` only while `username` is enabled and still has
     /// `verified_hash`, so a concurrent reset or disable cannot be outrun.
@@ -138,7 +141,7 @@ pub trait IdentityAdminStore: Send + Sync + 'static {
         username: &str,
         verified_hash: &str,
         session: &NewSession,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, IdentityStoreError>;
 }
 
 /// What [`check_membership_change`] decides on. "Other" excludes the target
@@ -161,16 +164,16 @@ pub struct MembershipChange<'a> {
 ///
 /// # Errors
 ///
-/// [`StoreError::Forbidden`] when the actor may not make the change,
-/// [`StoreError::IdentityConflict`] when the tenant may not be left that way.
-pub fn check_membership_change(change: &MembershipChange<'_>) -> Result<(), StoreError> {
+/// [`IdentityStoreError::Forbidden`] when the actor may not make the change,
+/// [`IdentityStoreError::IdentityConflict`] when the tenant may not be left that way.
+pub fn check_membership_change(change: &MembershipChange<'_>) -> Result<(), IdentityStoreError> {
     let forbidden = |reason: &str| {
-        Err(StoreError::Forbidden {
+        Err(IdentityStoreError::Forbidden {
             reason: reason.to_owned(),
         })
     };
     let conflict = |reason: &str| {
-        Err(StoreError::IdentityConflict {
+        Err(IdentityStoreError::IdentityConflict {
             reason: reason.to_owned(),
         })
     };
