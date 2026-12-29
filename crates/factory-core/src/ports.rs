@@ -73,13 +73,6 @@ pub struct ArtifactSlice {
 /// Content-addressed artifact storage port (PostgreSQL `BYTEA` in v1, swappable to S3 later).
 #[async_trait]
 pub trait ArtifactStore: Send + Sync + 'static {
-    async fn put_artifact(
-        &self,
-        auth: &AuthContext,
-        artifact: PutArtifactRequest,
-        now: DateTime<Utc>,
-    ) -> Result<Artifact, StoreError>;
-
     async fn get_artifact(
         &self,
         auth: &AuthContext,

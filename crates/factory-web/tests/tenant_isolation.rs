@@ -18,7 +18,7 @@ use factory_core::identity::{
 use factory_core::ids::{ApprovalId, IdempotencyKey, RelativeArtifactPath};
 use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{
-    ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore, WorkflowStore,
+    Clock, PutArtifactRequest, RunControlStore, RunQueryStore, WorkflowStore,
 };
 use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;

@@ -15,7 +15,7 @@ use factory_core::model::{
     IdempotentOutcome, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
-    ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
+    ArtifactStore, Clock, RunControlStore, RunQueryStore,
 };
 use uuid::Uuid;
 
@@ -186,14 +186,6 @@ impl RunQueryStore for FixtureStore {
 
 #[async_trait]
 impl ArtifactStore for FixtureStore {
-    async fn put_artifact(
-        &self,
-        _: &AuthContext,
-        _: PutArtifactRequest,
-        _: DateTime<Utc>,
-    ) -> Result<Artifact, StoreError> {
-        unimplemented!()
-    }
     async fn get_artifact(
         &self,
         auth: &AuthContext,

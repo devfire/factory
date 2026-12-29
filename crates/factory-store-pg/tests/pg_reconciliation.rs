@@ -10,7 +10,7 @@ use factory_core::model::{
     RunStatus, RunWorkflowSource, TaskStatus,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction,
+    CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction,
     PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore, ScheduleRetryTransition,
 };
 use factory_store_pg::PgStore;

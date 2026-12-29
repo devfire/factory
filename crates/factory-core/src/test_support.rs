@@ -10,7 +10,7 @@ use crate::model::{
 };
 use crate::ports::{
     ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest,
-    PutArtifactRequest, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
+    RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -259,13 +259,6 @@ define_stub_trait! {
     /// Delegating [`ArtifactStore`] test stub: implement only the methods a test exercises;
     /// every other method panics with `unimplemented!`.
     pub trait StubArtifactStore for ArtifactStore {
-        async fn put_artifact(
-            &self,
-            auth: &AuthContext,
-            artifact: PutArtifactRequest,
-            now: DateTime<Utc>,
-        ) -> Result<Artifact, StoreError>;
-
         async fn get_artifact(
             &self,
             auth: &AuthContext,

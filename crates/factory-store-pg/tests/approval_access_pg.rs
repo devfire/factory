@@ -17,7 +17,7 @@ use factory_core::model::{
     RunStatus, RunTarget, RunWorkflowSource,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, LeaseFence, NewWorkspaceRevision, NextRunAction,
+    CompleteTaskTransition, LeaseFence, NewWorkspaceRevision, NextRunAction,
     PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
 };
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};

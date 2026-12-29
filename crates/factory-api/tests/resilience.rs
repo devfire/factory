@@ -17,7 +17,7 @@ use factory_api::{ApiConfig, ApiState, ApiStateDeps, ServeError, serve_with_grac
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
 use factory_core::ports::{
-    ArtifactStore, Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
+    Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
 };
 use secrecy::SecretString;
 use sqlx::PgPool;

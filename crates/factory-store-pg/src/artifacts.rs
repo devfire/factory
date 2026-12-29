@@ -75,9 +75,20 @@ pub(crate) async fn insert_artifact_tx(
     .await
 }
 
-#[async_trait]
-impl ArtifactStore for PgStore {
-    async fn put_artifact(
+impl PgStore {
+    /// Test-support only: stores an artifact outside the fenced transitions.
+    ///
+    /// Production artifact writes go through `insert_artifact_tx` inside the
+    /// fenced task transitions, so a worker that lost its lease cannot replace
+    /// a plan or input after the fact. This unfenced helper exists so tests can
+    /// seed artifacts directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::RunNotFound`] if the run is outside the caller
+    /// tenant, [`StoreError::InvalidTransition`] if the task does not belong
+    /// to the run, and the mapped `sqlx` error otherwise.
+    pub async fn put_artifact(
         &self,
         auth: &AuthContext,
         artifact: PutArtifactRequest,
@@ -107,7 +118,10 @@ impl ArtifactStore for PgStore {
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(staged.into_artifact(run_id, task_id, now))
     }
+}
 
+#[async_trait]
+impl ArtifactStore for PgStore {
     async fn get_artifact(
         &self,
         auth: &AuthContext,
