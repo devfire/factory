@@ -6,8 +6,14 @@
   const artifactDialog = document.getElementById('artifactDialog');
   const artifactTitle = document.getElementById('artifactTitle');
   const artifactBody = document.getElementById('artifactBody');
+  let artifactAbort = null;
 
   async function openArtifact(link) {
+    // A new open supersedes any in-flight fetch: abort it so its response
+    // cannot overwrite the artifact the user opened after it (#330 §2).
+    artifactAbort?.abort();
+    artifactAbort = new AbortController();
+    const { signal } = artifactAbort;
     artifactTitle.textContent = link.dataset.title || 'Artifact';
     const loading = document.createElement('p');
     loading.className = 'empty-state';
@@ -15,20 +21,24 @@
     artifactBody.replaceChildren(loading);
     if (!artifactDialog.open) artifactDialog.showModal();
     try {
-      const response = await fetch(link.href);
+      const response = await fetch(link.href, { signal });
       if (!response.ok) throw new Error(response.statusText);
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (signal.aborted) return;
       const content = page.getElementById('artifactContent');
       if (!content) throw new Error('Artifact preview was empty');
       artifactTitle.textContent = content.dataset.title || artifactTitle.textContent;
       artifactBody.replaceChildren(content);
     } catch (error) {
+      if (error.name === 'AbortError') return;
       const message = document.createElement('p');
       message.className = 'error-message';
       message.textContent = `Could not load artifact: ${error.message}`;
       artifactBody.replaceChildren(message);
     }
   }
+
+  artifactDialog.addEventListener('close', () => artifactAbort?.abort());
 
   document.addEventListener('click', event => {
     const link = event.target.closest?.('a[data-artifact]');
