@@ -178,6 +178,23 @@ async fn work_items_and_intake_rules_api_conformance(pool: PgPool) {
     assert_eq!(st, 200, "{deduped}");
     assert_eq!(deduped["id"], item_id);
 
+    // Reserved trigger namespaces (#317 §5): a manual item must not squat on
+    // the `gh:issue:`/`schedule:` dedup keys or it blocks the real trigger.
+    for key in ["gh:issue:42", "schedule:123e4567-e89b-12d3-a456-426614174000"] {
+        let (st, refused) = send(
+            r,
+            Method::POST,
+            "/v1/work-items",
+            &w.admin,
+            Some(json!({
+                "repository_id": repo_id, "workflow_id": wf_id,
+                "title": "Squatter", "prompt": "Run", "external_dedup_key": key,
+            })),
+        )
+        .await;
+        assert_eq!(st, 422, "{key}: {refused}");
+    }
+
     assert_eq!(
         send(
             r,
