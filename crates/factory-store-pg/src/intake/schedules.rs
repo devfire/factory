@@ -10,8 +10,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
 use factory_core::intake::{
     CronSchedule, DueSchedule, FireOutcome, MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PAGE_QUERY,
-    MAX_SCHEDULES_PER_TENANT, Schedule, SchedulePatch, ScheduleSpec, ScheduleStore,
-    validate_work_item_run_inputs,
+    MAX_SCHEDULES_PER_TENANT, Schedule, ScheduleListCursor, SchedulePatch, ScheduleSpec,
+    ScheduleStore, validate_work_item_run_inputs,
 };
 use uuid::Uuid;
 
@@ -138,18 +138,22 @@ impl ScheduleStore for PgStore {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
-        offset: u32,
+        after: Option<ScheduleListCursor>,
     ) -> Result<Vec<Schedule>, StoreError> {
+        let (after_at, after_id) =
+            after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, ScheduleRow>(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules \
              WHERE tenant_id = $1 AND archived_at IS NULL \
                AND ($2::uuid IS NULL OR repository_id = $2) \
-             ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
+               AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
+             ORDER BY created_at DESC, id DESC LIMIT $5"
         ))
         .bind(auth.tenant_id)
         .bind(repository_id.map(|r| r.as_uuid()))
+        .bind(after_at)
+        .bind(after_id)
         .bind(i64::from(limit.clamp(1, MAX_SCHEDULES_PAGE_QUERY)))
-        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

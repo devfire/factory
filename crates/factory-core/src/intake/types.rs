@@ -341,6 +341,17 @@ pub enum EnqueueOutcome {
     BacklogFull,
 }
 
+/// Keyset cursor for work-item lists ordered by `priority DESC,
+/// created_at ASC, id ASC`: the sort key and id of the last row of the
+/// previous page. `priority` carries the sortable score
+/// ([`WorkPriority::as_score`]) so the store can compare it directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkItemListCursor {
+    pub priority: i16,
+    pub created_at: DateTime<Utc>,
+    pub id: WorkItemId,
+}
+
 /// Filter parameters for listing tenant work items.
 #[derive(Debug, Clone, Default)]
 pub struct WorkItemFilter {
@@ -349,8 +360,9 @@ pub struct WorkItemFilter {
     pub repository_id: Option<RepositoryId>,
     pub priority: Option<WorkPriority>,
     pub limit: u32,
-    /// Rows to skip before the page (offset cursor).
-    pub offset: u32,
+    /// Keyset cursor of the last row of the previous page (`None` for the
+    /// first page); rows removed between pages cannot shift the window.
+    pub after: Option<WorkItemListCursor>,
 }
 
 /// Editable fields on an existing work item (`PATCH /v1/work-items/{id}`).

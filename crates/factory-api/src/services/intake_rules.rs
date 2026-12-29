@@ -5,7 +5,8 @@ use std::sync::Arc;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IntakeRuleId, RepositoryId};
 use factory_core::intake::{
-    IntakeRule, IntakeRulePatch, IntakeRuleStore, NewIntakeRule, validate_work_item_run_inputs,
+    IntakeRule, IntakeRuleListCursor, IntakeRulePatch, IntakeRuleStore, NewIntakeRule,
+    validate_work_item_run_inputs,
 };
 use factory_core::ports::Clock;
 
@@ -50,11 +51,11 @@ impl IntakeRuleService {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
-        offset: u32,
+        after: Option<IntakeRuleListCursor>,
     ) -> Result<Vec<IntakeRule>, ApiError> {
         Ok(self
             .store
-            .list_intake_rules(auth, repository_id, limit, offset)
+            .list_intake_rules(auth, repository_id, limit, after)
             .await?)
     }
 

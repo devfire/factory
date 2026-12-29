@@ -46,7 +46,7 @@ use factory_core::model::{
 };
 use factory_core::ports::{
     CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, LeaseFence, RunControlStore,
-    RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
+    RunListCursor, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
 };
 use sqlx::PgPool;
 
@@ -169,9 +169,9 @@ impl RunQueryStore for PgStore {
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.list_runs_impl(auth, limit, offset).await
+        self.list_runs_impl(auth, limit, after).await
     }
 
     async fn list_workflow_runs(
@@ -179,9 +179,9 @@ impl RunQueryStore for PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.list_workflow_runs_impl(auth, workflow_id, limit, offset)
+        self.list_workflow_runs_impl(auth, workflow_id, limit, after)
             .await
     }
 

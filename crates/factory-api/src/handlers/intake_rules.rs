@@ -16,7 +16,9 @@ use crate::dto::{
     MAX_WORK_ITEMS_LIMIT, UpdateIntakeRuleRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, cursor_offset, paginate, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, decode_rule_cursor, encode_rule_cursor, keyset_page, validate_limit,
+};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -76,19 +78,19 @@ pub async fn list_intake_rules(
     ApiQuery(query): ApiQuery<ListIntakeRulesQuery>,
 ) -> Result<Json<IntakeRuleListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
-    let offset = cursor_offset(query.cursor.as_deref())?;
-    let (rules, next_cursor) = paginate(
+    let after = decode_rule_cursor(query.cursor.as_deref())?;
+    let (rules, next_cursor) = keyset_page(
         state
             .intake_rules()
             .list(
                 &auth,
                 query.repository_id.map(RepositoryId::from_uuid),
                 limit + 1,
-                offset,
+                after,
             )
             .await?,
         limit,
-        offset,
+        encode_rule_cursor,
     );
     Ok(Json(IntakeRuleListResponse {
         rules: rules.into_iter().map(IntakeRuleResponse::from).collect(),

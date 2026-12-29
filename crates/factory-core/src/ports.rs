@@ -18,7 +18,7 @@ mod worker_store;
 
 pub use self::queue::{QueueStats, QueueStatsStore};
 pub use self::run_store::{
-    MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunQueryStore,
+    MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunListCursor, RunQueryStore,
 };
 pub use self::transitions::{
     CompleteTaskTransition, FailTaskTransition, FailureMessage, LeaseFence, NewArtifact,

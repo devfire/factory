@@ -303,7 +303,7 @@ pub async fn workflows(
     let runs = state
         .api
         .runs()
-        .list(&auth, MAX_UI_WORKFLOW_RUNS, 0)
+        .list(&auth, MAX_UI_WORKFLOW_RUNS, None)
         .await?;
     let (mut snapshots, mut by_sha): (Vec<SnapshotRow>, HashMap<String, usize>) =
         (Vec::new(), HashMap::new());

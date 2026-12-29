@@ -311,7 +311,11 @@ impl WebhookDeliveryStore for PgStore {
             // with the transaction rolled back.
             let enqueue = match enqueue_work_item_tx(&mut tx, item, now).await {
                 Ok(outcome) => outcome,
-                Err(refusal @ (StoreError::WorkflowArchived(_) | StoreError::WorkflowNotFound(_) | StoreError::RepositoryNotFound(_))) => {
+                Err(
+                    refusal @ (StoreError::WorkflowArchived(_)
+                    | StoreError::WorkflowNotFound(_)
+                    | StoreError::RepositoryNotFound(_)),
+                ) => {
                     let recorded = if matches!(refusal, StoreError::RepositoryNotFound(_)) {
                         WebhookOutcome::IgnoredUnregistered
                     } else {

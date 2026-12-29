@@ -126,7 +126,7 @@ impl RunQueryStore for FakeStore {
         &self,
         _auth: &AuthContext,
         limit: u32,
-        _offset: u32,
+        _after: Option<factory_core::ports::RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         self.list_runs_calls.fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
@@ -139,7 +139,7 @@ impl RunQueryStore for FakeStore {
         _: &AuthContext,
         _: WorkflowId,
         _: u32,
-        _: u32,
+        _: Option<factory_core::ports::RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         unimplemented!()
     }
@@ -288,11 +288,18 @@ impl WorkflowStore for FakeStore {
             .workflows
             .iter()
             .filter(|w| {
-                after.is_none_or(|c| (w.updated_at, std::cmp::Reverse(w.id)) < (c.updated_at, std::cmp::Reverse(c.id)))
+                after.is_none_or(|c| {
+                    (w.updated_at, std::cmp::Reverse(w.id))
+                        < (c.updated_at, std::cmp::Reverse(c.id))
+                })
             })
             .cloned()
             .collect();
-        workflows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        workflows.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         workflows.truncate(limit);
         Ok(workflows)
     }

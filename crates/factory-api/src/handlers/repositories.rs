@@ -22,7 +22,10 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::forge_connect;
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, cursor_offset, paginate, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, decode_repository_cursor, encode_repository_cursor, keyset_page,
+    validate_limit,
+};
 use crate::services::repositories::{BulkCreateOutcome, BulkCreateOutcomeKind};
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -224,11 +227,11 @@ pub async fn list_repositories(
     ApiQuery(query): ApiQuery<ListRepositoriesQuery>,
 ) -> Result<Json<RepositoryListResponse>, ApiError> {
     let limit = validate_limit(query.limit, 100, MAX_REPOSITORIES_PAGE)?;
-    let offset = cursor_offset(query.cursor.as_deref())?;
-    let (repositories, next_cursor) = paginate(
-        state.repositories().list(&auth, limit + 1, offset).await?,
+    let after = decode_repository_cursor(query.cursor.as_deref())?;
+    let (repositories, next_cursor) = keyset_page(
+        state.repositories().list(&auth, limit + 1, after).await?,
         limit,
-        offset,
+        encode_repository_cursor,
     );
     Ok(Json(RepositoryListResponse {
         repositories: repositories.into_iter().map(Into::into).collect(),

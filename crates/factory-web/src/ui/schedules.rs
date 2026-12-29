@@ -103,7 +103,7 @@ pub async fn list_schedules(
     let raw_schedules = state
         .api
         .schedules()
-        .list(&auth, None, MAX_SCHEDULES_PAGE, 0)
+        .list(&auth, None, MAX_SCHEDULES_PAGE, None)
         .await?;
     let repositories: Vec<RepoOption> = all_repositories(state.api.repositories(), &auth)
         .await?

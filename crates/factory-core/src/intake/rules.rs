@@ -9,6 +9,14 @@ use crate::model::LimitCeiling;
 
 use super::types::WorkPriority;
 
+/// Keyset cursor for intake-rule lists ordered by `created_at DESC, id DESC`:
+/// the sort key and id of the last row of the previous page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntakeRuleListCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: IntakeRuleId,
+}
+
 /// Trigger category for an [`IntakeRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

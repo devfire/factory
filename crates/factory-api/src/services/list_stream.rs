@@ -121,8 +121,8 @@ impl ApiState {
                 let (service, auth) = (service.clone(), auth.clone());
                 async move {
                     match workflow_id {
-                        Some(id) => service.list_for_workflow(&auth, id, limit, 0).await,
-                        None => service.list(&auth, limit, 0).await,
+                        Some(id) => service.list_for_workflow(&auth, id, limit, None).await,
+                        None => service.list(&auth, limit, None).await,
                     }
                 }
             },

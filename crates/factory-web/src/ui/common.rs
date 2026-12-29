@@ -108,10 +108,12 @@ pub(super) async fn all_workflows(
     loop {
         let page = service.list(auth, None, 200, after).await?;
         let done = page.len() < 200;
-        after = page.last().map(|wf| factory_core::ports::WorkflowListCursor {
-            updated_at: wf.updated_at,
-            id: wf.id,
-        });
+        after = page
+            .last()
+            .map(|wf| factory_core::ports::WorkflowListCursor {
+                updated_at: wf.updated_at,
+                id: wf.id,
+            });
         all.extend(page);
         if done {
             return Ok(all);
@@ -126,15 +128,21 @@ pub(super) async fn all_repositories(
     auth: &factory_core::identity::AuthContext,
 ) -> Result<Vec<factory_core::repository::Repository>, ApiError> {
     let mut all = Vec::new();
-    let mut offset = 0;
+    let mut after = None;
     loop {
-        let page = service.list(auth, 200, offset).await?;
+        let page = service.list(auth, 200, after).await?;
         let done = page.len() < 200;
+        after = page
+            .last()
+            .map(|repo| factory_core::repository::RepositoryListCursor {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+                id: repo.id,
+            });
         all.extend(page);
         if done {
             return Ok(all);
         }
-        offset += 200;
     }
 }
 

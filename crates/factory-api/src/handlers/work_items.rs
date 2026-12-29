@@ -18,7 +18,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::{
-    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, cursor_offset, paginate, validate_limit,
+    ApiJson, ApiPath, ApiQuery, IdempotencyKeyHeader, decode_work_item_cursor,
+    encode_work_item_cursor, keyset_page, validate_limit,
 };
 use crate::services::work_items::ManualWorkItemInput;
 
@@ -114,7 +115,7 @@ pub(crate) fn work_item_filter(
     repository_id: Option<Uuid>,
     priority: Option<WorkPriorityDto>,
     limit: u32,
-    offset: u32,
+    after: Option<factory_core::intake::WorkItemListCursor>,
 ) -> Result<WorkItemFilter, ApiError> {
     let statuses = match status {
         None => Vec::new(),
@@ -131,7 +132,7 @@ pub(crate) fn work_item_filter(
         repository_id: repository_id.map(RepositoryId::from_uuid),
         priority: priority.map(WorkPriority::from),
         limit,
-        offset,
+        after,
     })
 }
 
@@ -153,18 +154,18 @@ pub async fn list_work_items(
     ApiQuery(query): ApiQuery<ListWorkItemsQuery>,
 ) -> Result<Json<WorkItemListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
-    let offset = cursor_offset(query.cursor.as_deref())?;
+    let after = decode_work_item_cursor(query.cursor.as_deref())?;
     let filter = work_item_filter(
         query.status.as_deref(),
         query.repository_id,
         query.priority,
         limit + 1,
-        offset,
+        after,
     )?;
-    let (items, next_cursor) = paginate(
+    let (items, next_cursor) = keyset_page(
         state.work_items().list(&auth, &filter).await?,
         limit,
-        offset,
+        encode_work_item_cursor,
     );
     Ok(Json(WorkItemListResponse {
         work_items: items.into_iter().map(WorkItemResponse::from).collect(),

@@ -9,7 +9,7 @@ use factory_core::model::{
     MAX_WORKFLOWS_PAGE_QUERY, RunSummary, UpdateWorkflowMetadataRequest, Workflow, WorkflowDetail,
     WorkflowRevision, WorkflowRevisionSummary, WorkflowRun, validate_workflow_description,
 };
-use factory_core::ports::{WorkflowListCursor, WorkflowStore};
+use factory_core::ports::{RunListCursor, WorkflowListCursor, WorkflowStore};
 
 use crate::PgStore;
 use crate::db::{fingerprint_json, map_sqlx_err, notify_change_tx, run_idempotent_tx};
@@ -25,17 +25,21 @@ impl PgStore {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
+        let (after_at, after_id) =
+            after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, RunRow>(
             "SELECT * FROM workflow_runs WHERE tenant_id = $1 AND workflow_id = $2 \
-             ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4",
+             AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
+             ORDER BY created_at DESC, id DESC LIMIT $5",
         )
         .bind(auth.tenant_id)
         .bind(workflow_id.as_uuid())
+        .bind(after_at)
+        .bind(after_id)
         .bind(i64::from(limit.min(500)))
-        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -375,7 +379,8 @@ impl WorkflowStore for PgStore {
         after: Option<WorkflowListCursor>,
     ) -> Result<Vec<Workflow>, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
-        let (after_at, after_id) = after.map_or((None, None), |c| (Some(c.updated_at), Some(c.id.as_uuid())));
+        let (after_at, after_id) =
+            after.map_or((None, None), |c| (Some(c.updated_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
              FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 AND ($2::text IS NULL OR name = $2) \

@@ -13,8 +13,7 @@ use factory_core::intake::RunWorkOrigin;
 use factory_core::llm_provider::LlmProviderKind;
 use factory_core::model::{
     CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunCreator, RunEventKind,
-    RunLimits,
-    RunStatus, RunTarget, RunWorkflowSource, TaskStatus, WorkflowRun,
+    RunLimits, RunStatus, RunTarget, RunWorkflowSource, TaskStatus, WorkflowRun,
 };
 use factory_core::repository::WorkflowPolicy;
 use serde::Serialize;

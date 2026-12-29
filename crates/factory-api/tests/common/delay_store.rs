@@ -9,7 +9,7 @@ use factory_core::ids::{RunId, Sha256Hex};
 use factory_core::model::{
     ApprovalRequest, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
-use factory_core::ports::RunQueryStore;
+use factory_core::ports::{RunListCursor, RunQueryStore};
 use factory_store_pg::PgStore;
 use tokio::sync::Notify;
 
@@ -41,9 +41,9 @@ impl RunQueryStore for DelayStore {
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
-        self.inner.list_runs(auth, limit, offset).await
+        self.inner.list_runs(auth, limit, after).await
     }
 
     async fn list_workflow_runs(
@@ -51,10 +51,10 @@ impl RunQueryStore for DelayStore {
         auth: &AuthContext,
         workflow_id: factory_core::ids::WorkflowId,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         self.inner
-            .list_workflow_runs(auth, workflow_id, limit, offset)
+            .list_workflow_runs(auth, workflow_id, limit, after)
             .await
     }
 

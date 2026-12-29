@@ -56,16 +56,28 @@ pub trait RunControlStore: Send + Sync + 'static {
     ) -> Result<IdempotentOutcome<ApprovalRequest>, StoreError>;
 }
 
+/// Keyset cursor for run lists ordered by `created_at DESC, id DESC`:
+/// the sort key and id of the last row of the previous page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunListCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: RunId,
+}
+
 /// Tenant-scoped run read port.
 #[async_trait]
 pub trait RunQueryStore: Send + Sync + 'static {
     async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, StoreError>;
 
+    /// Lists runs ordered by `created_at DESC, id DESC`. `after` is the
+    /// keyset cursor of the last row of the previous page (`None` for
+    /// the first page), so rows removed between pages cannot shift the
+    /// window and skip rows.
     async fn list_runs(
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
 
     /// The newest runs started from one saved workflow, newest first.
@@ -76,7 +88,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError>;
 
     /// Lists the tenant's newest runs like [`Self::list_runs`], without
@@ -89,7 +101,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
     ) -> Result<Vec<RunSummary>, StoreError> {
-        let runs = self.list_runs(auth, limit, 0).await?;
+        let runs = self.list_runs(auth, limit, None).await?;
         Ok(runs.into_iter().map(RunSummary::from).collect())
     }
 
@@ -117,7 +129,7 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let runs = self.list_runs(auth, limit, 0).await?;
+        let runs = self.list_runs(auth, limit, None).await?;
         let distinct = runs
             .iter()
             .filter(|r| r.workflow_id.is_none())

@@ -108,10 +108,16 @@ pub struct WebhookDeliveryRecord {
 /// Result of atomic webhook delivery deduplication + work-item mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebhookIngestOutcome {
-    Accepted { work_item_id: WorkItemId },
-    Deduplicated { work_item_id: WorkItemId },
+    Accepted {
+        work_item_id: WorkItemId,
+    },
+    Deduplicated {
+        work_item_id: WorkItemId,
+    },
     DuplicateDelivery,
-    CancelledQueued { count: u64 },
+    CancelledQueued {
+        count: u64,
+    },
     /// The tenant is at the active-item cap. Nothing was recorded (the
     /// delivery row was rolled back), so the caller answers 503 and GitHub
     /// can redeliver once capacity frees up (issue #317.7).

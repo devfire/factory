@@ -53,10 +53,7 @@ pub async fn list_task_logs(
 ) -> Result<Json<TaskLogListResponse>, ApiError> {
     let rid = RunId::from_uuid(run_id);
     let tid = TaskId::from_uuid(task_id);
-    let (task, task_artifacts) = state
-        .artifacts()
-        .task_log_metadata(&auth, rid, tid)
-        .await?;
+    let (task, task_artifacts) = state.artifacts().task_log_metadata(&auth, rid, tid).await?;
     let task_artifacts: Vec<_> = task_artifacts.iter().collect();
 
     Ok(Json(TaskLogListResponse {
@@ -174,4 +171,3 @@ pub async fn load_task_log_response(
 
     Ok(response)
 }
-

@@ -13,6 +13,15 @@ use uuid::Uuid;
 
 /// Largest page of connections or repositories a list returns.
 pub const MAX_REPOSITORIES_PAGE: u32 = 500;
+
+/// Keyset cursor for repository lists ordered by `owner ASC, name ASC, id ASC`:
+/// the sort key and id of the last row of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryListCursor {
+    pub owner: String,
+    pub name: String,
+    pub id: RepositoryId,
+}
 /// Default backlog dispatch concurrency limit for a repository.
 pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 1;
 /// Hard ceiling for a repository's backlog dispatch concurrency limit.
@@ -226,11 +235,14 @@ pub trait RepositoryStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<Repository, StoreError>;
 
+    /// Lists repositories ordered by `owner ASC, name ASC, id ASC`.
+    /// `after` is the keyset cursor of the last row of the previous page
+    /// (`None` for the first page).
     async fn list_repositories(
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RepositoryListCursor>,
     ) -> Result<Vec<Repository>, StoreError>;
 
     /// Active registered repositories among `forge_repository_ids`, for

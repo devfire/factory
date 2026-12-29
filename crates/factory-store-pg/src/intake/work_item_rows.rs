@@ -160,7 +160,7 @@ impl WorkItemRow {
 /// (enqueue and retry): valid run inputs, a live repository share-locked
 /// against archiving, a non-archived workflow, and room under the
 /// per-tenant active-item cap. Returns  when the tenant is at
-/// the cap (the caller decides which refusal that becomes), 
+/// the cap (the caller decides which refusal that becomes),
 /// when there is room.
 pub(crate) async fn check_active_enqueue_preconditions_tx(
     tx: &mut Transaction<'_, Postgres>,

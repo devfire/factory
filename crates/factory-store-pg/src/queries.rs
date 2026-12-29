@@ -8,7 +8,7 @@ use factory_core::model::{
     ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, RunEvent, RunSummary, TaskAttempt,
     WorkflowRun, WorkflowTask,
 };
-use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY};
+use factory_core::ports::{MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunListCursor};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -80,15 +80,18 @@ impl PgStore {
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         let limit_i64 = i64::from(limit.min(500));
+        let (after_at, after_id) =
+            after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, RunRow>(
-            "SELECT * FROM workflow_runs WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
+            "SELECT * FROM workflow_runs WHERE tenant_id = $1              AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))              ORDER BY created_at DESC, id DESC LIMIT $4",
         )
         .bind(auth.tenant_id)
+        .bind(after_at)
+        .bind(after_id)
         .bind(limit_i64)
-        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

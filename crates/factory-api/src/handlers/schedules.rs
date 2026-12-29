@@ -16,7 +16,10 @@ use crate::dto::{
     ScheduleResponse, UpdateScheduleRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
-use crate::handlers::{ApiJson, ApiPath, ApiQuery, cursor_offset, paginate, validate_limit};
+use crate::handlers::{
+    ApiJson, ApiPath, ApiQuery, decode_schedule_cursor, encode_schedule_cursor, keyset_page,
+    validate_limit,
+};
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -76,19 +79,19 @@ pub async fn list_schedules(
     ApiQuery(query): ApiQuery<ListSchedulesQuery>,
 ) -> Result<Json<ScheduleListResponse>, ApiError> {
     let limit = validate_limit(query.limit, DEFAULT_WORK_ITEMS_LIMIT, MAX_WORK_ITEMS_LIMIT)?;
-    let offset = cursor_offset(query.cursor.as_deref())?;
-    let (schedules, next_cursor) = paginate(
+    let after = decode_schedule_cursor(query.cursor.as_deref())?;
+    let (schedules, next_cursor) = keyset_page(
         state
             .schedules()
             .list(
                 &auth,
                 query.repository_id.map(RepositoryId::from_uuid),
                 limit + 1,
-                offset,
+                after,
             )
             .await?,
         limit,
-        offset,
+        encode_schedule_cursor,
     );
     Ok(Json(ScheduleListResponse {
         schedules: schedules.into_iter().map(ScheduleResponse::from).collect(),

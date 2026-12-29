@@ -10,8 +10,7 @@ use factory_core::intake::RunWorkOrigin;
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
     IdempotencyPolicy, RunEvent, RunEventKind, RunLimits, RunStatus, RunSummary, TaskStatus,
-    WorkflowRun,
-    WorkflowTask, WorkspaceRevision,
+    WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::ArtifactSlice;
 use sqlx::FromRow;
@@ -408,11 +407,12 @@ pub(crate) struct EventRow {
 
 impl EventRow {
     pub(crate) fn into_domain(self) -> Result<RunEvent, StoreError> {
-        let event_type = RunEventKind::parse(&self.event_type).ok_or_else(|| StoreError::Decode {
-            entity: "run_event",
-            message: format!("unknown event_type: {}", self.event_type),
-            source: None,
-        })?;
+        let event_type =
+            RunEventKind::parse(&self.event_type).ok_or_else(|| StoreError::Decode {
+                entity: "run_event",
+                message: format!("unknown event_type: {}", self.event_type),
+                source: None,
+            })?;
         Ok(RunEvent {
             seq: self.seq,
             run_id: RunId::from_uuid(self.run_id),

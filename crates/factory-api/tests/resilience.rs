@@ -16,9 +16,7 @@ use factory_api::middleware::{handle_tower_error, request_id_middleware};
 use factory_api::{ApiConfig, ApiState, ApiStateDeps, ServeError, serve_with_graceful_shutdown};
 use factory_core::ids::{IdempotencyKey, RelativeArtifactPath, RunId};
 use factory_core::model::{CreateRunRequest, RunLimits, RunWorkflowSource};
-use factory_core::ports::{
-    Clock, PutArtifactRequest, RunControlStore, RunQueryStore,
-};
+use factory_core::ports::{Clock, PutArtifactRequest, RunControlStore, RunQueryStore};
 use secrecy::SecretString;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
@@ -265,7 +263,7 @@ async fn idempotency_pagination_and_404_prechecks(pool: PgPool) {
         ids.push(res.unwrap());
     }
     assert!(ids.iter().all(|id| *id == ids[0]));
-    assert_eq!(store.list_runs(&auth, 50, 0).await.unwrap().len(), 2);
+    assert_eq!(store.list_runs(&auth, 50, None).await.unwrap().len(), 2);
 
     // Missing run -> 404 on events, artifacts, and approval decision.
     let missing = uuid::Uuid::new_v4();
@@ -923,4 +921,3 @@ async fn client_rejects_a_non_event_stream_200_for_a_stream() {
         "expected UnexpectedStatus(200), got: {err:?}"
     );
 }
-

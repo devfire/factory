@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
+use crate::dto::forge_git_ref;
+use crate::error::ApiError;
 use factory_core::forge::{ForgeConnectApi, ForgeError, ForgeRepository};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{CommitSha, ForgeConnectionId, RepositoryId};
 use factory_core::ports::Clock;
 use factory_core::repository::{
-    ForgeConnection, NewRepository, Repository, RepositorySettings, RepositorySettingsPatch,
-    RepositoryStore,
+    ForgeConnection, NewRepository, Repository, RepositoryListCursor, RepositorySettings,
+    RepositorySettingsPatch, RepositoryStore,
 };
-use crate::dto::forge_git_ref;
-use crate::error::ApiError;
 
 /// How one name in a bulk registration ended up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +108,9 @@ impl RepositoryService {
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RepositoryListCursor>,
     ) -> Result<Vec<Repository>, ApiError> {
-        Ok(self.store.list_repositories(auth, limit, offset).await?)
+        Ok(self.store.list_repositories(auth, limit, after).await?)
     }
 
     /// Repositories the connection's installation can reach that the tenant
@@ -280,9 +280,7 @@ impl RepositoryService {
                 let api = ApiError::from(err);
                 // Lost a registration race: the winner is already there.
                 if api.status == axum::http::StatusCode::CONFLICT
-                    && let Some(existing) = self
-                        .find_registered(auth, connection.id, found)
-                        .await
+                    && let Some(existing) = self.find_registered(auth, connection.id, found).await
                 {
                     BulkCreateOutcome {
                         name: name.to_owned(),

@@ -3,8 +3,8 @@ use chrono::{DateTime, Duration, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
-    IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode, NewSession,
-    ResolvedSession, SyncOutcome, TenantMembershipInfo, TenantRole,
+    IdentityStore, MembershipAuditCursor, MembershipAuditEvent, NewAuthRequest, NewDeviceCode,
+    NewSession, ResolvedSession, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use factory_core::ids::Sha256Hex;
 use secrecy::{ExposeSecret, SecretString};

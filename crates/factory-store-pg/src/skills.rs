@@ -274,7 +274,8 @@ impl SkillStore for PgStore {
         after: Option<SkillListCursor>,
     ) -> Result<Vec<Skill>, StoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_SKILLS_PAGE_QUERY));
-        let (after_name, after_id) = after.map_or((None, None), |c| (Some(c.name), Some(c.id.as_uuid())));
+        let (after_name, after_id) =
+            after.map_or((None, None), |c| (Some(c.name), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, SkillRow>(
             "SELECT id, name, description, body, blob_id, created_at, updated_at \
              FROM skills WHERE tenant_id = $1 \

@@ -14,9 +14,7 @@ use factory_core::model::{
     ApprovalDecision, ApprovalRequest, Artifact, ArtifactSummary, CreateRunRequest,
     IdempotentOutcome, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
-use factory_core::ports::{
-    ArtifactStore, Clock, RunControlStore, RunQueryStore,
-};
+use factory_core::ports::{ArtifactStore, Clock, RunControlStore, RunQueryStore};
 use uuid::Uuid;
 
 pub struct FixedClock;
@@ -92,7 +90,7 @@ impl RunQueryStore for FixtureStore {
         &self,
         auth: &AuthContext,
         _: u32,
-        _: u32,
+        _: Option<factory_core::ports::RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         Ok(if self.run.tenant_id == auth.tenant_id {
             vec![self.run.clone()]
@@ -106,7 +104,7 @@ impl RunQueryStore for FixtureStore {
         _: &AuthContext,
         _: factory_core::ids::WorkflowId,
         _: u32,
-        _: u32,
+        _: Option<factory_core::ports::RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, StoreError> {
         unimplemented!()
     }

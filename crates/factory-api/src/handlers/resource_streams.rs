@@ -20,7 +20,8 @@ use crate::dto::{
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::streams::sse;
 use crate::handlers::{
-    ApiQuery, encode_skill_cursor, encode_workflow_cursor, keyset_page, paginate, validate_limit,
+    ApiQuery, encode_repository_cursor, encode_schedule_cursor, encode_skill_cursor,
+    encode_workflow_cursor, keyset_page, validate_limit,
 };
 use factory_core::error::StoreError;
 
@@ -125,7 +126,7 @@ pub async fn stream_schedules(
         .follow_schedules(auth, session, repository_id, limit + 1)
         .await?;
     Ok(sse(items, move |schedules| {
-        let (schedules, next_cursor) = paginate(schedules, limit, 0);
+        let (schedules, next_cursor) = keyset_page(schedules, limit, encode_schedule_cursor);
         ScheduleListResponse {
             schedules: schedules.into_iter().map(ScheduleResponse::from).collect(),
             next_cursor,
@@ -158,7 +159,8 @@ pub async fn stream_repositories(
     let limit = validate_limit(query.limit, 100, MAX_REPOSITORIES_PAGE)?;
     let items = state.follow_repositories(auth, session, limit + 1).await?;
     Ok(sse(items, move |repositories| {
-        let (repositories, next_cursor) = paginate(repositories, limit, 0);
+        let (repositories, next_cursor) =
+            keyset_page(repositories, limit, encode_repository_cursor);
         RepositoryListResponse {
             repositories: repositories.into_iter().map(Into::into).collect(),
             next_cursor,
@@ -263,8 +265,11 @@ pub async fn stream_skills(
     let items = state.follow_skills(auth, session).await?;
     let items = items.map(|item| match item {
         SnapshotItem::Snapshot(skills) => {
-            let (skills, next_cursor) =
-                keyset_page(skills, factory_core::skill::MAX_SKILLS_PAGE_QUERY - 1, encode_skill_cursor);
+            let (skills, next_cursor) = keyset_page(
+                skills,
+                factory_core::skill::MAX_SKILLS_PAGE_QUERY - 1,
+                encode_skill_cursor,
+            );
             match skills
                 .iter()
                 .map(|skill| SkillResponse::try_from(skill).map_err(StoreError::from))
@@ -273,7 +278,7 @@ pub async fn stream_skills(
                 Ok(skills) => SnapshotItem::Snapshot(SkillListResponse {
                     skills,
                     next_cursor,
-                }), 
+                }),
                 Err(err) => {
                     tracing::warn!(error = %err, "skills snapshot render failed; retrying stream");
                     SnapshotItem::Retry(SSE_MIN_READ_GAP)

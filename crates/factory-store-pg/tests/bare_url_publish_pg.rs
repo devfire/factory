@@ -40,5 +40,5 @@ async fn bare_https_url_cannot_start_a_publishing_workflow(pool: PgPool) {
         matches!(error, StoreError::InvalidRepositoryRequest { .. }),
         "{error}"
     );
-    assert_eq!(store.list_runs(&auth, 10, 0).await.unwrap().len(), 0);
+    assert_eq!(store.list_runs(&auth, 10, None).await.unwrap().len(), 0);
 }

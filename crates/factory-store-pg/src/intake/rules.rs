@@ -6,8 +6,9 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IntakeRuleId, RepositoryId, WorkflowId};
 use factory_core::intake::{
-    IntakeRule, IntakeRulePatch, IntakeRuleStore, MAX_INTAKE_RULES_PAGE_QUERY,
-    MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule, TriggerFilter, TriggerKind, WorkPriority,
+    IntakeRule, IntakeRuleListCursor, IntakeRulePatch, IntakeRuleStore,
+    MAX_INTAKE_RULES_PAGE_QUERY, MAX_INTAKE_RULES_PER_TENANT, NewIntakeRule, TriggerFilter,
+    TriggerKind, WorkPriority,
 };
 use factory_core::model::LimitCeiling;
 use sqlx::{FromRow, Postgres, Transaction};
@@ -102,7 +103,9 @@ fn check_filter_supported(filter: &TriggerFilter) -> Result<(), StoreError> {
         | TriggerFilter::GithubIssueCommentMention { .. } => Ok(()),
         TriggerFilter::GithubSecurityAlert { .. } | TriggerFilter::ExternalSource { .. } => {
             Err(StoreError::InvalidIntakeRequest {
-                reason: "github_security_alert and external_source intake rules are not yet supported".to_owned(),
+                reason:
+                    "github_security_alert and external_source intake rules are not yet supported"
+                        .to_owned(),
             })
         }
     }
@@ -230,19 +233,23 @@ impl IntakeRuleStore for PgStore {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
-        offset: u32,
+        after: Option<IntakeRuleListCursor>,
     ) -> Result<Vec<IntakeRule>, StoreError> {
         let limit = i64::from(limit.clamp(1, MAX_INTAKE_RULES_PAGE_QUERY));
+        let (after_at, after_id) =
+            after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
         let rows = sqlx::query_as::<_, IntakeRuleRow>(&format!(
             "SELECT {RULE_COLUMNS} FROM intake_rules \
              WHERE tenant_id = $1 AND archived_at IS NULL \
                AND ($2::uuid IS NULL OR repository_id = $2) \
-             ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4"
+               AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
+             ORDER BY created_at DESC, id DESC LIMIT $5"
         ))
         .bind(auth.tenant_id)
         .bind(repository_id.map(|r| r.as_uuid()))
+        .bind(after_at)
+        .bind(after_id)
         .bind(limit)
-        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

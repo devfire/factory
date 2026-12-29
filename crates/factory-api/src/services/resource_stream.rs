@@ -61,7 +61,7 @@ impl ApiState {
             move |event| matches_resource(event, tenant, ResourceKind::Schedule),
             move || {
                 let (service, auth) = (service.clone(), auth.clone());
-                async move { service.list(&auth, repository_id, limit, 0).await }
+                async move { service.list(&auth, repository_id, limit, None).await }
             },
         )
         .await
@@ -84,7 +84,7 @@ impl ApiState {
             move |event| matches_resource(event, tenant, ResourceKind::Repository),
             move || {
                 let (service, auth) = (service.clone(), auth.clone());
-                async move { service.list(&auth, limit, 0).await }
+                async move { service.list(&auth, limit, None).await }
             },
         )
         .await

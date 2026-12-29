@@ -61,7 +61,8 @@ pub async fn list_workflow_revisions(
         .workflows()
         .revisions(&auth, WorkflowId::from_uuid(workflow_id), limit + 1, after)
         .await?;
-    let (revisions, next_cursor) = keyset_page(revisions, limit, |summary| summary.revision.to_string());
+    let (revisions, next_cursor) =
+        keyset_page(revisions, limit, |summary| summary.revision.to_string());
     Ok(Json(WorkflowRevisionListResponse {
         revisions: revisions
             .into_iter()

@@ -22,6 +22,14 @@ pub const MAX_SCHEDULES_PAGE: u32 = 200;
 /// the maximum public page size can still learn whether another page exists.
 pub const MAX_SCHEDULES_PAGE_QUERY: u32 = 201;
 
+/// Keyset cursor for schedule lists ordered by `created_at DESC, id DESC`:
+/// the sort key and id of the last row of the previous page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleListCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: ScheduleId,
+}
+
 /// What to do when a firing finds the previous one still active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OverlapPolicy {
@@ -156,12 +164,15 @@ pub trait ScheduleStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<Schedule, StoreError>;
 
+    /// Lists active schedules ordered by `created_at DESC, id DESC`.
+    /// `after` is the keyset cursor of the last row of the previous page
+    /// (`None` for the first page).
     async fn list_schedules(
         &self,
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
-        offset: u32,
+        after: Option<ScheduleListCursor>,
     ) -> Result<Vec<Schedule>, StoreError>;
 
     async fn get_schedule(

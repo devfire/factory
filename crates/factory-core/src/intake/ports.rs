@@ -11,7 +11,7 @@ use crate::error::StoreError;
 use crate::identity::AuthContext;
 use crate::ids::{CommitSha, IntakeRuleId, RepositoryId, WorkItemId};
 
-use super::rules::{IntakeRule, IntakeRulePatch, NewIntakeRule, TriggerKind};
+use super::rules::{IntakeRule, IntakeRuleListCursor, IntakeRulePatch, NewIntakeRule, TriggerKind};
 use super::types::{
     ClaimedOutboxItem, DispatchCandidate, DispatchOutcome, EnqueueOutcome, NewWorkItem, WorkItem,
     WorkItemFilter, WorkItemPatch,
@@ -116,12 +116,15 @@ pub trait IntakeRuleStore: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<IntakeRule, StoreError>;
 
+    /// Lists active intake rules ordered by `created_at DESC, id DESC`.
+    /// `after` is the keyset cursor of the last row of the previous page
+    /// (`None` for the first page).
     async fn list_intake_rules(
         &self,
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
-        offset: u32,
+        after: Option<IntakeRuleListCursor>,
     ) -> Result<Vec<IntakeRule>, StoreError>;
 
     async fn get_intake_rule(

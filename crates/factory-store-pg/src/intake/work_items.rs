@@ -66,21 +66,31 @@ impl WorkItemStore for PgStore {
                 .map(String::from)
                 .collect()
         });
+        let priority_score = filter.priority.map(WorkPriority::as_score);
+        let (after_priority, after_at, after_id) = filter.after.map_or((None, None, None), |c| {
+            (Some(c.priority), Some(c.created_at), Some(c.id.as_uuid()))
+        });
         let rows = sqlx::query_as::<_, WorkItemRow>(&format!(
             "SELECT {WORK_ITEM_COLUMNS} FROM work_items \
              WHERE tenant_id = $1 \
                AND ($2::text[] IS NULL OR status = ANY($2)) \
                AND ($3::uuid IS NULL OR repository_id = $3) \
                AND ($4::smallint IS NULL OR priority = $4) \
+               AND ($5::smallint IS NULL \
+                    OR priority < $5 \
+                    OR (priority = $5 AND created_at > $6) \
+                    OR (priority = $5 AND created_at = $6 AND id > $7)) \
              ORDER BY priority DESC, created_at ASC, id ASC \
-             LIMIT $5 OFFSET $6"
+             LIMIT $8"
         ))
         .bind(auth.tenant_id)
         .bind(statuses)
         .bind(filter.repository_id.map(|r| r.as_uuid()))
-        .bind(filter.priority.map(WorkPriority::as_score))
+        .bind(priority_score)
+        .bind(after_priority)
+        .bind(after_at)
+        .bind(after_id)
         .bind(limit)
-        .bind(i64::from(filter.offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;

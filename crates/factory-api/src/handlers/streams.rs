@@ -18,7 +18,9 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::work_items::work_item_filter;
-use crate::handlers::{ApiPath, ApiQuery, paginate, validate_limit};
+use crate::handlers::{
+    ApiPath, ApiQuery, encode_run_cursor, encode_work_item_cursor, keyset_page, validate_limit,
+};
 use crate::services::list_stream::SnapshotItem;
 use crate::services::stream::SessionRef;
 
@@ -98,7 +100,7 @@ pub async fn stream_runs(
         .follow_runs(auth, session, workflow_id, limit + 1)
         .await?;
     Ok(sse(items, move |runs| {
-        let (runs, next_cursor) = paginate(runs, limit, 0);
+        let (runs, next_cursor) = keyset_page(runs, limit, encode_run_cursor);
         RunListResponse {
             runs: runs.into_iter().map(RunResponse::from).collect(),
             next_cursor,
@@ -135,11 +137,11 @@ pub async fn stream_work_items(
         query.repository_id,
         query.priority,
         limit + 1,
-        0,
+        None,
     )?;
     let items = state.follow_work_items(auth, session, filter).await?;
     Ok(sse(items, move |items| {
-        let (items, next_cursor) = paginate(items, limit, 0);
+        let (items, next_cursor) = keyset_page(items, limit, encode_work_item_cursor);
         WorkItemListResponse {
             work_items: items.into_iter().map(WorkItemResponse::from).collect(),
             next_cursor,

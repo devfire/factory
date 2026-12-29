@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
-use factory_core::intake::{Schedule, SchedulePatch, ScheduleSpec, ScheduleStore};
+use factory_core::intake::{
+    Schedule, ScheduleListCursor, SchedulePatch, ScheduleSpec, ScheduleStore,
+};
 use factory_core::ports::Clock;
 
 use crate::error::ApiError;
@@ -38,11 +40,11 @@ impl ScheduleService {
         auth: &AuthContext,
         repository_id: Option<RepositoryId>,
         limit: u32,
-        offset: u32,
+        after: Option<ScheduleListCursor>,
     ) -> Result<Vec<Schedule>, ApiError> {
         Ok(self
             .store
-            .list_schedules(auth, repository_id, limit, offset)
+            .list_schedules(auth, repository_id, limit, after)
             .await?)
     }
 

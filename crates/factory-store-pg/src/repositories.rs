@@ -11,8 +11,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
 use factory_core::model::LimitCeiling;
 use factory_core::repository::{
-    ForgeConnectRequest, ForgeConnection, NewRepository, Repository, RepositorySettings,
-    RepositorySettingsPatch, RepositoryStore, RunAccess, WorkflowPolicy,
+    ForgeConnectRequest, ForgeConnection, NewRepository, Repository, RepositoryListCursor,
+    RepositorySettings, RepositorySettingsPatch, RepositoryStore, RunAccess, WorkflowPolicy,
 };
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{FromRow, Postgres, Transaction};
@@ -486,14 +486,20 @@ impl RepositoryStore for PgStore {
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RepositoryListCursor>,
     ) -> Result<Vec<Repository>, StoreError> {
+        let (after_owner, after_name, after_id) = after.map_or((None, None, None), |c| {
+            (Some(c.owner), Some(c.name), Some(c.id.as_uuid()))
+        });
         sqlx::query_as::<_, RepositoryRow>(select_repository!(
-            "ORDER BY r.owner, r.name, r.id LIMIT $2 OFFSET $3"
+            "AND ($2::text IS NULL OR (r.owner, r.name, r.id) > ($2, $3, $4)) \
+             ORDER BY r.owner, r.name, r.id LIMIT $5"
         ))
         .bind(auth.tenant_id)
+        .bind(after_owner)
+        .bind(after_name)
+        .bind(after_id)
         .bind(i64::from(limit))
-        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?

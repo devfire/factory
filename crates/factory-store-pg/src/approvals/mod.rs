@@ -2,20 +2,18 @@ mod gate;
 
 use chrono::{DateTime, Utc};
 
-use gate::enter_next_gate_tx;
 use factory_core::dsl_exec;
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{
-    ApprovalId, IdempotencyKey, RepositoryId, RunId, StateName, TaskId,
-};
+use factory_core::ids::{ApprovalId, IdempotencyKey, RepositoryId, RunId, StateName, TaskId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, IdempotencyPolicy,
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotencyPolicy, IdempotentOutcome,
     RunEventKind, TaskStatus,
 };
-use factory_dsl::StateDef;
-use uuid::Uuid;
 use factory_core::repository::RunAccess;
+use factory_dsl::StateDef;
+use gate::enter_next_gate_tx;
+use uuid::Uuid;
 
 use sqlx::{Postgres, Transaction};
 
@@ -377,9 +375,7 @@ async fn advance_past_gate_tx(
     // would complete into a second `WaitingApproval` task. The
     // ready-task detour created two tasks per gate visit and raised
     // `visit_index` by 2, halving the repair-loop budget.
-    if let Some(StateDef::WaitForApproval(wait)) =
-        workflow.states.get(next_state_name.as_str())
-    {
+    if let Some(StateDef::WaitForApproval(wait)) = workflow.states.get(next_state_name.as_str()) {
         enter_next_gate_tx(
             tx,
             run_id,

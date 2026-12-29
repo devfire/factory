@@ -9,7 +9,9 @@ use factory_core::model::{
     ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk, RunEvent, RunSummary,
     RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
 };
-use factory_core::ports::{Clock, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunQueryStore};
+use factory_core::ports::{
+    Clock, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunListCursor, RunQueryStore,
+};
 
 use crate::error::ApiError;
 
@@ -96,9 +98,9 @@ impl RunService {
         &self,
         auth: &AuthContext,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, ApiError> {
-        Ok(self.runs.list_runs(auth, limit, offset).await?)
+        Ok(self.runs.list_runs(auth, limit, after).await?)
     }
 
     /// Newest runs started from one saved workflow; `404` if the tenant has
@@ -108,11 +110,11 @@ impl RunService {
         auth: &AuthContext,
         workflow_id: WorkflowId,
         limit: u32,
-        offset: u32,
+        after: Option<RunListCursor>,
     ) -> Result<Vec<WorkflowRun>, ApiError> {
         Ok(self
             .runs
-            .list_workflow_runs(auth, workflow_id, limit, offset)
+            .list_workflow_runs(auth, workflow_id, limit, after)
             .await?)
     }
 

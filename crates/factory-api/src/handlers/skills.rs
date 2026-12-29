@@ -21,7 +21,8 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 
 use crate::handlers::{
-    ApiJson, ApiPath, ApiQuery, decode_skill_cursor, encode_skill_cursor, keyset_page, validate_limit,
+    ApiJson, ApiPath, ApiQuery, decode_skill_cursor, encode_skill_cursor, keyset_page,
+    validate_limit,
 };
 use crate::services::skills::parse_import;
 
