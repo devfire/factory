@@ -188,7 +188,7 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 .delete_schedule(id)
                 .await
                 .context("failed to delete schedule")?;
-            print_untrusted(&format!("deleted schedule {id}\n"));
+            print_untrusted(&format!("deleted schedule {id}\n"))?;
         }
     }
     Ok(())

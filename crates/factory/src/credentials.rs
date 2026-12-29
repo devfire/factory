@@ -20,6 +20,30 @@ fn normalize_origin(api_url: &str) -> String {
     api_url.trim().trim_end_matches('/').to_owned()
 }
 
+/// Sibling lock file serializing read-modify-write cycles, so parallel CLI
+/// processes cannot drop each other's sessions. `flock` is released when
+/// the lock file is closed, so holding it for the cycle is enough.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn with_lock<T>(path: &Path, update: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path(path))?;
+    let _locked = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, err)| std::io::Error::other(format!("flock: {err}")))?;
+    update()
+}
+
 /// Reads stored per-origin tokens. `Ok` empty means none is stored — a
 /// missing file, or a legacy single-token file that has no per-origin
 /// entries; a file that exists but cannot be read is an error.
@@ -168,9 +192,11 @@ fn write_entries(path: &Path, entries: &Entries) -> std::io::Result<()> {
 }
 
 fn save_at(path: &Path, token: &SecretString, api_url: &str) -> std::io::Result<()> {
-    let mut entries = read_entries(path)?;
-    entries.insert(normalize_origin(api_url), token.expose_secret().to_owned());
-    write_entries(path, &entries)
+    with_lock(path, || {
+        let mut entries = read_entries(path)?;
+        entries.insert(normalize_origin(api_url), token.expose_secret().to_owned());
+        write_entries(path, &entries)
+    })
 }
 
 /// Loads the stored token for `api_url`. `Ok(None)` means no session was
@@ -192,35 +218,28 @@ fn load_at(path: &Path, api_url: &str) -> std::io::Result<Option<SecretString>> 
 
 /// Deletes the stored session for `api_url` (logout); other origins
 /// sessions are kept. Missing file or absent session is not an error.
-pub(crate) fn clear(api_url: &str) {
+pub(crate) fn clear(api_url: &str) -> std::io::Result<()> {
     let Some(path) = credentials_path() else {
-        return;
+        return Ok(());
     };
-    clear_at(&path, api_url);
+    clear_at(&path, api_url)
 }
 
-fn clear_at(path: &Path, api_url: &str) {
-    let mut entries = match read_entries(path) {
-        Ok(entries) => entries,
-        Err(err) => {
-            eprintln!("warning: failed to read credentials file: {err}");
-            return;
+fn clear_at(path: &Path, api_url: &str) -> std::io::Result<()> {
+    with_lock(path, || {
+        let mut entries = read_entries(path)?;
+        if entries.remove(&normalize_origin(api_url)).is_none() {
+            return Ok(());
         }
-    };
-    if entries.remove(&normalize_origin(api_url)).is_none() {
-        return;
-    }
-    if entries.is_empty() {
-        if let Err(err) = std::fs::remove_file(path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("warning: failed to remove credentials file: {err}");
+        if entries.is_empty() {
+            return match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            };
         }
-        return;
-    }
-    if let Err(err) = write_entries(path, &entries) {
-        eprintln!("warning: failed to write credentials file: {err}");
-    }
+        write_entries(path, &entries)
+    })
 }
 
 #[cfg(test)]
@@ -259,7 +278,7 @@ mod tests {
             Some("token-b".to_owned())
         );
         assert_eq!(token_at(&path, "http://c.example:8080"), None);
-        clear_at(&path, "http://a.example:8080");
+        clear_at(&path, "http://a.example:8080").unwrap();
         assert_eq!(token_at(&path, "http://a.example:8080"), None);
         assert_eq!(
             token_at(&path, "http://b.example:8080"),
@@ -273,5 +292,30 @@ mod tests {
             normalize_origin(" http://x.example:8080/ "),
             "http://x.example:8080"
         );
+    }
+
+    #[test]
+    fn parallel_writers_keep_each_others_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    save_at(
+                        path,
+                        &SecretString::from(format!("token-{i}")),
+                        &format!("http://host-{i}.example:8080"),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        for i in 0..8 {
+            assert_eq!(
+                token_at(&path, &format!("http://host-{i}.example:8080")),
+                Some(format!("token-{i}"))
+            );
+        }
     }
 }

@@ -143,12 +143,13 @@ pub(crate) enum IntakeRuleCommand {
         /// Trigger on GitHub issue label.
         #[arg(long)]
         label: Option<String>,
-        /// Trigger on GitHub issue assignment (optional assignee filter).
-        #[arg(long)]
-        on_assign: bool,
-        /// Trigger on `@bot` comment mention.
-        #[arg(long)]
-        on_mention: bool,
+        /// Trigger on GitHub issue assignment, optionally only when assigned
+        /// to this login (`--on-assign` alone matches any assignee).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        on_assign: Option<String>,
+        /// Trigger on `@bot` comment mention, optionally only for this handle.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        on_mention: Option<String>,
         /// Saved workflow UUID or exact active name.
         #[arg(long)]
         workflow: String,
@@ -174,8 +175,35 @@ pub(crate) enum IntakeRuleCommand {
     /// Enable or disable an intake rule (tenant admin).
     SetEnabled {
         id: Uuid,
+        #[arg(long, required = true)]
+        enabled: Option<bool>,
+    },
+    /// Change an intake rule (tenant admin); only the given fields change.
+    Update {
+        id: Uuid,
         #[arg(long)]
-        enabled: bool,
+        name: Option<String>,
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// Trigger on GitHub issue label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Trigger on GitHub issue assignment, optionally only when assigned
+        /// to this login (`--on-assign` alone matches any assignee).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        on_assign: Option<String>,
+        /// Trigger on `@bot` comment mention, optionally only for this handle.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        on_mention: Option<String>,
+        /// Saved workflow UUID or exact active name.
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        target_ref: Option<String>,
+        #[arg(long, value_enum)]
+        priority: Option<CliPriority>,
+        #[arg(long)]
+        prompt_template: Option<String>,
     },
     /// Archive an intake rule (tenant admin).
     Delete { id: Uuid },
@@ -304,6 +332,27 @@ pub(crate) async fn cmd_work_item(api: &ApiClientArgs, command: WorkItemCommand)
     Ok(())
 }
 
+/// Builds the trigger filter from the `--label` / `--on-assign` /
+/// `--on-mention` flags; an empty assignee or handle matches any.
+fn trigger_filter(
+    label: Option<String>,
+    on_assign: Option<String>,
+    on_mention: Option<String>,
+) -> Result<TriggerFilterDto> {
+    let non_empty = |value: String| (!value.is_empty()).then_some(value);
+    match (label, on_assign, on_mention) {
+        (Some(label), None, None) => Ok(TriggerFilterDto::GithubIssueLabeled { label }),
+        (None, Some(assignee), None) => Ok(TriggerFilterDto::GithubIssueAssigned {
+            assignee: non_empty(assignee),
+        }),
+        (None, None, Some(handle)) => Ok(TriggerFilterDto::GithubIssueCommentMention {
+            mention_handle: non_empty(handle),
+        }),
+        _ => anyhow::bail!("specify exactly one of --label, --on-assign, or --on-mention"),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // One flat arm per subcommand.
 pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
@@ -318,14 +367,7 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
             priority,
             prompt_template,
         } => {
-            let filter = match (label, on_assign, on_mention) {
-                (Some(label), false, false) => TriggerFilterDto::GithubIssueLabeled { label },
-                (None, true, false) => TriggerFilterDto::GithubIssueAssigned { assignee: None },
-                (None, false, true) => TriggerFilterDto::GithubIssueCommentMention {
-                    mention_handle: None,
-                },
-                _ => anyhow::bail!("specify exactly one of --label, --on-assign, or --on-mention"),
-            };
+            let filter = trigger_filter(label, on_assign, on_mention)?;
             let workflow_id = resolve_workflow_id(&client, &workflow).await?;
             let rule = client
                 .create_intake_rule(&CreateIntakeRuleRequest {
@@ -367,7 +409,46 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
                 .update_intake_rule(
                     id,
                     &UpdateIntakeRuleRequest {
-                        enabled: Some(enabled),
+                        enabled: Some(enabled.unwrap_or_default()),
+                        ..UpdateIntakeRuleRequest::default()
+                    },
+                )
+                .await
+                .context("failed to update intake rule")?;
+            print_json(&rule)?;
+        }
+        IntakeRuleCommand::Update {
+            id,
+            name,
+            enabled,
+            label,
+            on_assign,
+            on_mention,
+            workflow,
+            target_ref,
+            priority,
+            prompt_template,
+        } => {
+            let filter = if label.is_none() && on_assign.is_none() && on_mention.is_none() {
+                None
+            } else {
+                Some(trigger_filter(label, on_assign, on_mention)?)
+            };
+            let workflow_id = match workflow {
+                Some(target) => Some(resolve_workflow_id(&client, &target).await?),
+                None => None,
+            };
+            let rule = client
+                .update_intake_rule(
+                    id,
+                    &UpdateIntakeRuleRequest {
+                        name,
+                        enabled,
+                        filter,
+                        workflow_id,
+                        target_ref,
+                        priority: priority.map(Into::into),
+                        prompt_template,
                         ..UpdateIntakeRuleRequest::default()
                     },
                 )
@@ -380,7 +461,7 @@ pub(crate) async fn cmd_intake_rule(api: &ApiClientArgs, command: IntakeRuleComm
                 .delete_intake_rule(id)
                 .await
                 .context("failed to archive intake rule")?;
-            print_untrusted(&format!("archived intake rule {id}\n"));
+            print_untrusted(&format!("archived intake rule {id}\n"))?;
         }
     }
     Ok(())

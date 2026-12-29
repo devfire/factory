@@ -6,12 +6,23 @@ use std::io::{IsTerminal as _, Write};
 
 /// Prints `text` as is, except that a terminal gets it escaped. Redirected
 /// output keeps the original bytes.
-pub(crate) fn print_untrusted(text: &str) {
-    if std::io::stdout().is_terminal() {
-        print!("{}", escape_controls(text));
+pub(crate) fn print_untrusted(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout();
+    if stdout.is_terminal() {
+        write!(stdout, "{}", escape_controls(text))
     } else {
-        print!("{text}");
+        write!(stdout, "{text}")
     }
+}
+
+/// Whether `err` is (or wraps) a closed pipe. `main` treats that as a quiet
+/// end instead of an error, so `factory … | head` exits silently.
+pub(crate) fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
 }
 
 /// Writes `text` followed by a newline, escaping unsafe characters when
@@ -32,7 +43,7 @@ pub(crate) fn writeln_untrusted_to(
 pub(crate) fn write_untrusted_bytes(bytes: &[u8]) -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
     if stdout.is_terminal() {
-        print_untrusted(&String::from_utf8_lossy(bytes));
+        print_untrusted(&String::from_utf8_lossy(bytes))?;
     } else {
         stdout.write_all(bytes)?;
     }

@@ -329,7 +329,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                     .await
                     .context("failed to fetch workflow revision")?;
                 if yaml {
-                    print_untrusted(&resp.workflow_yaml);
+                    print_untrusted(&resp.workflow_yaml)?;
                 } else {
                     print_json(&resp)?;
                 }
@@ -339,7 +339,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                     .await
                     .context("failed to fetch workflow")?;
                 if yaml {
-                    print_untrusted(&resp.revision.workflow_yaml);
+                    print_untrusted(&resp.revision.workflow_yaml)?;
                 } else {
                     print_json(&resp)?;
                 }
@@ -490,10 +490,10 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .bind_workflow_llm_provider(workflow_id, provider_id)
                 .await
                 .context("failed to bind LLM provider to workflow (tenant admin required)")?;
-            println!(
-                "bound {} connection {provider_id} to workflow {workflow_id}",
+            print_untrusted(&format!(
+                "bound {} connection {provider_id} to workflow {workflow_id}\n",
                 resp.kind
-            );
+            ))?;
         }
         WorkflowCommand::UnbindLlm { target, provider } => {
             let workflow_id = resolve_workflow_id(&client, &target).await?;

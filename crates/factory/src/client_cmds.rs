@@ -10,6 +10,7 @@ use factory_core::model::CostUsd;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
@@ -82,7 +83,7 @@ pub(crate) struct RunCmdArgs {
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
     let mut json = serde_json::to_string_pretty(value)?;
     json.push('\n');
-    print_untrusted(&json);
+    print_untrusted(&json)?;
     Ok(())
 }
 
@@ -100,33 +101,39 @@ pub(crate) fn build_client(api: &ApiClientArgs) -> Result<FactoryClient> {
 }
 
 /// `factory secret-keygen` — print the serve/worker env lines for a new pair.
-pub(crate) fn cmd_secret_keygen(key_id: &str) {
+pub(crate) fn cmd_secret_keygen(key_id: &str) -> Result<()> {
     let (public_key, private_key) = factory_core::llm_crypto::generate_keypair();
-    println!("FACTORY_SECRET_ENCRYPTION_PUBKEY={public_key}");
-    println!("FACTORY_SECRET_ENCRYPTION_KEY_ID={key_id}");
-    println!(
+    let mut stdout = std::io::stdout();
+    writeln!(stdout, "FACTORY_SECRET_ENCRYPTION_PUBKEY={public_key}")?;
+    writeln!(stdout, "FACTORY_SECRET_ENCRYPTION_KEY_ID={key_id}")?;
+    writeln!(
+        stdout,
         "FACTORY_SECRET_DECRYPTION_KEYS={key_id}={}",
         private_key.expose_secret()
-    );
+    )?;
+    Ok(())
 }
 
 /// `factory logout` — revoke the CLI session server-side, drop the file.
 pub(crate) async fn cmd_logout(api: &ApiClientArgs) -> Result<()> {
+    let mut revocation_failed = None;
     match build_client(api) {
         Ok(client) => {
             // A 401 means the session is already dead: nothing to revoke.
             if let Err(err) = client.logout().await
                 && !matches!(&err, ClientError::Api { status, .. } if status.as_u16() == 401)
             {
-                eprintln!(
-                    "warning: server-side revocation failed ({err}); deleting local credentials anyway"
-                );
+                revocation_failed = Some(err);
             }
         }
         Err(err) => eprintln!("warning: {err:#}"),
     }
-    crate::credentials::clear(&api.resolved_api_url());
-    println!("Logged out.");
+    crate::credentials::clear(&api.resolved_api_url())
+        .context("failed to remove stored CLI credentials")?;
+    if let Some(err) = revocation_failed {
+        anyhow::bail!("server-side revocation failed ({err}); local credentials were removed");
+    }
+    print_untrusted("Logged out.\n")?;
     Ok(())
 }
 
@@ -246,12 +253,14 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid, raw: bool) -> Re
         .get_plan(run_id)
         .await
         .context("failed to fetch run plan")?;
+    let mut out = String::new();
     match &plan.approval {
-        Some(approval) => println!(
-            "# Approval {} (status: {}, sha256: {})\n",
+        Some(approval) => write!(
+            out,
+            "# Approval {} (status: {}, sha256: {})\n\n",
             approval.id, approval.status, plan.sha256
-        ),
-        None => println!("# No approval requested (sha256: {})\n", plan.sha256),
+        )?,
+        None => write!(out, "# No approval requested (sha256: {})\n\n", plan.sha256)?,
     }
     // The exact workflow revision this plan is approved against, with the
     // effective commands that will execute; workflow-authored, so escaped
@@ -277,18 +286,17 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid, raw: bool) -> Re
     }
     workflow_info.push_str("Workflow YAML:\n");
     workflow_info.push_str(&plan.workflow_yaml);
+    out.push_str(&workflow_info);
+    out.push_str("\nPlan:\n");
+    out.push_str(&plan.body_utf8);
+    out.push('\n');
     if raw {
-        print!("{workflow_info}");
+        let mut stdout = std::io::stdout();
+        stdout.write_all(out.as_bytes())?;
+        stdout.flush()?;
     } else {
-        print_untrusted(&workflow_info);
+        print_untrusted(&out)?;
     }
-    println!("\nPlan:");
-    if raw {
-        print!("{}", plan.body_utf8);
-    } else {
-        print_untrusted(&plan.body_utf8);
-    }
-    println!();
     Ok(())
 }
 
@@ -342,10 +350,10 @@ async fn follow_events(api: &ApiClientArgs, run_id: Uuid, after_seq: i64) -> Res
             continue;
         };
         if write_followed_event(&mut stdout, &event, is_tty)? {
-            break;
+            return Ok(());
         }
     }
-    Ok(())
+    require_run_succeeded(&client, run_id).await
 }
 
 /// Writes each snapshot of a live stream as one JSON line until the reader
@@ -372,8 +380,32 @@ fn write_followed_event<T: Serialize>(
     is_tty: bool,
 ) -> Result<bool> {
     let line = serde_json::to_string(event).context("failed to encode run event")?;
-    // A closed pipe (`| head`) ends the follow.
-    Ok(writeln_untrusted_to(out, &line, is_tty).is_err())
+    match writeln_untrusted_to(out, &line, is_tty) {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// After a follow stream ends, fail the command unless the run succeeded, so
+/// CI following a failed run exits non-zero. A still-running run (the stream
+/// ended early) is not a failure.
+pub(crate) async fn require_run_succeeded(client: &FactoryClient, run_id: Uuid) -> Result<()> {
+    let detail = client
+        .get_run_detail(run_id)
+        .await
+        .context("failed to fetch run status after follow")?;
+    match detail.run.status {
+        factory_api::dto::RunStatusResponse::Succeeded
+        | factory_api::dto::RunStatusResponse::Pending
+        | factory_api::dto::RunStatusResponse::Running
+        | factory_api::dto::RunStatusResponse::WaitingApproval { .. } => Ok(()),
+        status @ (factory_api::dto::RunStatusResponse::Failed { .. }
+        | factory_api::dto::RunStatusResponse::Cancelled
+        | factory_api::dto::RunStatusResponse::TimedOut) => {
+            anyhow::bail!("run finished with status {status:?}")
+        }
+    }
 }
 
 /// `factory validate`. Offline by default, with this binary's DSL; `remote`
@@ -554,6 +586,24 @@ mod tests {
         );
 
         assert!(write_followed_event(&mut BrokenPipe, &event, true).unwrap());
+    }
+
+    #[test]
+    fn followed_event_write_failures_other_than_a_closed_pipe_are_errors() {
+        struct FullDisk;
+
+        impl io::Write for FullDisk {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let event = serde_json::json!({ "msg": "hi" });
+        assert!(write_followed_event(&mut FullDisk, &event, false).is_err());
     }
 
     fn git(dir: &Path, args: &[&str]) {

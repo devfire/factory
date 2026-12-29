@@ -167,10 +167,12 @@ async fn follow_output(client: &FactoryClient, run_id: Uuid) -> Result<()> {
             ProcessStreamDto::Stdout => write_untrusted_bytes(chunk.content.as_bytes()),
             ProcessStreamDto::Stderr => write_untrusted_stderr(&chunk.content),
         };
-        // A closed pipe, such as `| head`, ends the follow.
-        if written.is_err() {
-            break;
+        match written {
+            Ok(()) => {}
+            // A closed pipe, such as `| head`, ends the follow quietly.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(err) => return Err(err.into()),
         }
     }
-    Ok(())
+    crate::client_cmds::require_run_succeeded(client, run_id).await
 }

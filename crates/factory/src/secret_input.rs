@@ -15,9 +15,27 @@ fn read_line() -> Result<SecretString> {
     if read == 0 {
         anyhow::bail!("no password on stdin");
     }
+    // With ISIG cleared the terminal delivers Ctrl-C as this byte instead of
+    // raising SIGINT; treat it as the cancellation it is.
+    if line.contains('\u{3}') {
+        anyhow::bail!("interrupted");
+    }
     let end = line.trim_end_matches(['\r', '\n']).len();
     line.truncate(end);
     Ok(SecretString::from(line))
+}
+
+/// Restores the terminal settings on drop, so an interrupt or panic while
+/// reading cannot leave echo (or signal keys) disabled.
+struct TerminalGuard {
+    stdin: std::os::fd::OwnedFd,
+    original: nix::sys::termios::Termios,
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _restore = tcsetattr(&self.stdin, SetArg::TCSAFLUSH, &self.original);
+    }
 }
 
 /// One password: `prompt` on a terminal, the next stdin line otherwise.
@@ -28,12 +46,23 @@ pub(crate) fn read_password(prompt: &str) -> Result<SecretString> {
     }
     eprint!("{prompt}");
     std::io::stderr().flush()?;
-    let shown = tcgetattr(&stdin).context("failed to read terminal settings")?;
-    let mut hidden = shown.clone();
-    hidden.local_flags.remove(LocalFlags::ECHO);
+    let original = tcgetattr(&stdin).context("failed to read terminal settings")?;
+    let mut hidden = original.clone();
+    // ISIG off as well as ECHO: a SIGINT (Ctrl-C) would otherwise kill the
+    // process before the settings could be restored. The interrupt byte is
+    // then read as input and rejected in `read_line`.
+    hidden
+        .local_flags
+        .remove(LocalFlags::ECHO | LocalFlags::ISIG);
     tcsetattr(&stdin, SetArg::TCSAFLUSH, &hidden).context("failed to hide terminal input")?;
+    let guard = TerminalGuard {
+        stdin: std::os::fd::AsFd::as_fd(&stdin)
+            .try_clone_to_owned()
+            .context("failed to duplicate the terminal handle")?,
+        original,
+    };
     let password = read_line();
-    tcsetattr(&stdin, SetArg::TCSAFLUSH, &shown).context("failed to restore the terminal")?;
+    drop(guard);
     eprintln!();
     password
 }
