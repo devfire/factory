@@ -206,6 +206,7 @@
     const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); };
     window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
   });
+  window.addEventListener('pointercancel', () => { if (!draftWire) return; draftWire = null; renderEdges(); });
   window.addEventListener('pointermove', e => {
     if (!draftWire) return;
     const at = toWorld(e.clientX, e.clientY);
