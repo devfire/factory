@@ -127,7 +127,6 @@ mod tests {
         assert_eq!(token.expose_secret(), "t");
     }
 
-
     #[tokio::test(start_paused = true)]
     async fn temporary_poll_failure_keeps_polling_until_authorized() {
         let mut calls = 0;
