@@ -15,6 +15,22 @@ use axum::http::Method;
 use common::conformance::Spec;
 use common::driver::{Call, call, documents, valid_body, world};
 use factory_api::middleware::LoginRateLimiter;
+use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
+use factory_core::identity::{AuthContext, TenantRole};
+use factory_core::ids::{IdempotencyKey, McpServerId, RepositoryId, WorkflowId};
+use factory_core::intake::{
+    EnqueueOutcome, IntakeRuleStore, MisfirePolicy, NewIntakeRule, NewWorkItem, OverlapPolicy,
+    ScheduleSpec, ScheduleStore, TriggerFilter, WorkItemCreator, WorkItemStatus, WorkItemStore,
+    WorkPriority, WorkSourceKind,
+};
+use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
+use factory_core::mcp::{
+    McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerName, McpTransport, NewMcpServer,
+};
+use factory_core::model::{CreateWorkflowRequest, LimitCeiling};
+use factory_core::ports::{SkillStore, WorkflowStore};
+use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
+use factory_core::skill::CreateSkillRequest;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -33,9 +49,338 @@ const NEEDS_A_RESOURCE: [(&str, u16); 9] = [
     ("retry_work_item", 403),
 ];
 
+/// One object of each path-addressable kind, owned by the member tenant:
+/// the 404 sweep cases address these ids as the admin tenant, so a
+/// missing `tenant_id` filter answers with the object instead of 404.
+/// Runs, artifacts, tasks and logs keep random ids here; their own
+/// suites already check them across two tenants.
+struct Foreign {
+    connection: Uuid,
+    repository: Uuid,
+    workflow: Uuid,
+    work_item: Uuid,
+    intake_rule: Uuid,
+    schedule: Uuid,
+    mcp_server: Uuid,
+    skill: Uuid,
+    llm_provider: Uuid,
+}
+
+async fn seed_foreign(w: &common::driver::World) -> Foreign {
+    let store = common::pg_store(w.pool.clone());
+    let auth = AuthContext {
+        user_id: w.member_user,
+        tenant_id: w.member_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Admin,
+        login: "admin".to_owned(),
+    };
+    let now = common::fixed_now();
+    let workflow = seed_workflow(&store, &auth, now).await;
+    let (connection, repository) = seed_repository(&store, &auth, now).await;
+    let work_item = seed_work_item(w, &store, repository, workflow, now).await;
+    let intake_rule = seed_intake_rule(&store, &auth, repository, workflow, now).await;
+    let schedule = seed_schedule(&store, &auth, repository, workflow, now).await;
+    let mcp_server = seed_mcp_server(&store, &auth, now).await;
+    let skill = seed_skill(&store, &auth, now).await;
+    let llm_provider = seed_llm_provider(&store, &auth, now).await;
+    Foreign {
+        connection,
+        repository,
+        workflow,
+        work_item,
+        intake_rule,
+        schedule,
+        mcp_server,
+        skill,
+        llm_provider,
+    }
+}
+
+async fn seed_workflow(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    let (_, sha) = factory_core::dsl_exec::parse_workflow(common::driver::WORKFLOW).unwrap();
+    WorkflowStore::create_workflow_idempotent(
+        store,
+        auth,
+        &IdempotencyKey::parse("foreign-wf").unwrap(),
+        &CreateWorkflowRequest {
+            name: "foreign".to_owned(),
+            description: String::new(),
+            workflow_yaml: common::driver::WORKFLOW.to_owned(),
+            workflow_sha256: sha,
+            layout: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .workflow
+    .id
+    .as_uuid()
+}
+
+async fn seed_repository(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Uuid, Uuid) {
+    let connection = RepositoryStore::insert_connection(
+        store,
+        auth,
+        "github.com",
+        &VerifiedInstallation {
+            installation_id: 991,
+            account_id: 991,
+            account_login: "foreignorg".to_owned(),
+            account_type: ForgeAccountType::Organization,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let repository = store
+        .create_repository(
+            auth,
+            &NewRepository {
+                connection_id: connection.id,
+                forge_repository_id: 99_100,
+                owner: connection.account_login.clone(),
+                name: "app".to_owned(),
+                clone_url: "https://github.com/foreignorg/app.git".to_owned(),
+                settings: RepositorySettings {
+                    run_access: RunAccess::Admins,
+                    ..RepositorySettings::default()
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    (connection.id.as_uuid(), repository)
+}
+
+async fn seed_work_item(
+    w: &common::driver::World,
+    store: &factory_store_pg::PgStore,
+    repository: Uuid,
+    workflow: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    match store
+        .enqueue_work_item(
+            &NewWorkItem {
+                tenant_id: w.member_tenant,
+                repository_id: RepositoryId::from_uuid(repository),
+                rule_id: None,
+                schedule_id: None,
+                source_id: None,
+                source_kind: WorkSourceKind::Manual,
+                external_dedup_key: None,
+                external_id: None,
+                external_url: None,
+                external_issue_number: None,
+                trigger_comment_id: None,
+                title: "Foreign item".to_owned(),
+                body: String::new(),
+                prompt: "Do it".to_owned(),
+                target_ref: "main".to_owned(),
+                workflow_id: WorkflowId::from_uuid(workflow),
+                verify_command: Vec::new(),
+                limits: LimitCeiling::default(),
+                priority: WorkPriority::Normal,
+                initial_status: WorkItemStatus::Queued,
+                triage_required: false,
+                creator: WorkItemCreator::User {
+                    user_id: w.member_user,
+                    login: "mallory".to_owned(),
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    {
+        EnqueueOutcome::Enqueued(item) => item.id.as_uuid(),
+        EnqueueOutcome::Deduplicated(id) => id.as_uuid(),
+        EnqueueOutcome::BacklogFull => panic!("unexpected backlog full"),
+    }
+}
+
+async fn seed_intake_rule(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    repository: Uuid,
+    workflow: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    store
+        .create_intake_rule(
+            auth,
+            &NewIntakeRule {
+                repository_id: RepositoryId::from_uuid(repository),
+                name: "foreign-rule".to_owned(),
+                enabled: true,
+                filter: TriggerFilter::GithubIssueLabeled {
+                    label: "factory".to_owned(),
+                },
+                workflow_id: WorkflowId::from_uuid(workflow),
+                target_ref: "main".to_owned(),
+                priority: WorkPriority::High,
+                prompt_template: String::new(),
+                verify_command: Vec::new(),
+                limits: LimitCeiling::default(),
+                triage_config_json: json!({ "mode": "none" }),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id
+        .as_uuid()
+}
+
+async fn seed_schedule(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    repository: Uuid,
+    workflow: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    store
+        .create_schedule(
+            auth,
+            &ScheduleSpec {
+                repository_id: RepositoryId::from_uuid(repository),
+                name: "foreign-schedule".to_owned(),
+                enabled: true,
+                cron_expr: "0 3 * * *".to_owned(),
+                target_ref: "main".to_owned(),
+                prompt: "sweep".to_owned(),
+                workflow_id: WorkflowId::from_uuid(workflow),
+                verify_command: Vec::new(),
+                limits: LimitCeiling::default(),
+                priority: WorkPriority::Normal,
+                overlap_policy: OverlapPolicy::Skip,
+                misfire_policy: MisfirePolicy::FireOnce,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id
+        .as_uuid()
+}
+
+async fn seed_mcp_server(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    store
+        .create_mcp_server(
+            auth,
+            &NewMcpServer {
+                id: McpServerId::from_uuid(id),
+                name: McpServerName::parse("foreign").unwrap(),
+                transport: McpTransport::Http,
+                endpoint_url: McpEndpointUrl::parse("https://mcp.example.com/mcp").unwrap(),
+                auth_mode: McpAuthMode::None,
+                oauth_scopes: None,
+                oauth_client_profile: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    id
+}
+
+async fn seed_skill(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    store
+        .create_skill(
+            auth,
+            &CreateSkillRequest {
+                markdown: "---\nname: foreign\ndescription: Foreign.\n---\nBody.\n".to_owned(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id
+        .as_uuid()
+}
+
+async fn seed_llm_provider(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    LlmProviderStore::insert_connection(
+        store,
+        auth,
+        &NewLlmProviderConnection {
+            id,
+            kind: LlmProviderKind::openrouter(),
+            display_name: "OpenRouter".to_owned(),
+            key_label: None,
+            account_label: None,
+            config_json: json!({}),
+            secret_encrypted: Some(vec![1]),
+            key_id: Some("v1".to_owned()),
+            provider_expires_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// The seeded foreign id a path-addressable operation should name, if its
+/// path names one of the seeded kinds. Workflows come before the nested
+/// MCP/LLM bindings, whose parent lookup is the tenant check under test.
+fn foreign_id(op: &common::conformance::Operation<'_>, foreign: &Foreign) -> Option<Uuid> {
+    let path = op.path;
+    if path.contains("/work-items/") {
+        Some(foreign.work_item)
+    } else if path.contains("/intake-rules/") {
+        Some(foreign.intake_rule)
+    } else if path.contains("/schedules/") {
+        Some(foreign.schedule)
+    } else if path.contains("/workflows/") {
+        Some(foreign.workflow)
+    } else if path.contains("/mcp-servers/") {
+        Some(foreign.mcp_server)
+    } else if path.contains("/repositories/") {
+        Some(foreign.repository)
+    } else if path.contains("/skills/") {
+        Some(foreign.skill)
+    } else if path.contains("/llm-providers/") && path.contains("{id}") {
+        Some(foreign.llm_provider)
+    } else if path.contains("/forge/connections/") {
+        Some(foreign.connection)
+    } else {
+        None
+    }
+}
+
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn every_documented_refusal(pool: PgPool) {
     let w = world(pool, |_| {}).await;
+    let foreign = seed_foreign(&w).await;
     let disabled = {
         let mut state = w.state.clone();
         state.config.local_login_enabled = false;
@@ -47,7 +392,10 @@ async fn every_documented_refusal(pool: PgPool) {
     let mut path_methods: std::collections::HashMap<&str, Vec<Method>> =
         std::collections::HashMap::new();
     for op in spec.operations() {
-        path_methods.entry(op.path).or_default().push(op.method.clone());
+        path_methods
+            .entry(op.path)
+            .or_default()
+            .push(op.method.clone());
     }
     for op in spec.operations() {
         let admin = call(
@@ -64,7 +412,9 @@ async fn every_documented_refusal(pool: PgPool) {
         for status in [400_u16, 401, 403, 404, 405, 413, 415, 422] {
             // 405 is undocumented by design (axum answers it for every path),
             // so it runs for every operation; the rest only when documented.
-            if status != 405 && (!documents(&op, status) || NEEDS_A_RESOURCE.contains(&(op.id, status))) {
+            if status != 405
+                && (!documents(&op, status) || NEEDS_A_RESOURCE.contains(&(op.id, status)))
+            {
                 continue;
             }
             let mut request = admin.clone();
@@ -131,10 +481,13 @@ async fn every_documented_refusal(pool: PgPool) {
                     request = call(
                         &op,
                         &w.admin,
-                        Uuid::new_v4(),
-                        Uuid::new_v4(),
+                        w.member_tenant,
+                        w.member_user,
                         Uuid::new_v4(),
                     );
+                }
+                404 if let Some(foreign_id) = foreign_id(&op, &foreign) => {
+                    request = call(&op, &w.admin, w.admin_tenant, w.admin_user, foreign_id);
                 }
                 404 if op.path.contains("{kind}") => {
                     request.uri = request
