@@ -27,7 +27,21 @@ const BATCH_LIMIT: u32 = 16;
 const MAX_CONCURRENT_DISPATCHES: usize = 4;
 const BASE_BACKOFF_SECS: u64 = 5;
 const MAX_BACKOFF_SECS: u64 = 600;
-const MAX_TRANSIENT_ERRORS: u32 = 10;
+/// Safety bound on transient dispatch retries, in attempts. Transient
+/// failures are shared-dependency failures (`ForgeError::Api`,
+/// `StoreError::Backend` — exactly the `is_transient()` set), so the cause
+/// is the forge or the database being down, not this item: at 10 attempts
+/// a ~30-minute outage permanently failed every queued item (#317 §4).
+/// 1,008 attempts is ~7 days at the capped `MAX_BACKOFF_SECS` interval
+/// (full jitter halves the average), so only a multi-day outage — not a
+/// half-hour one — can permanently fail an item.
+const MAX_TRANSIENT_ERRORS: u32 = 1_008;
+/// Whether a transient dispatch failure has used up its retry budget of
+/// `MAX_TRANSIENT_ERRORS` attempts and may now fail permanently.
+fn transient_attempts_exhausted(dispatch_error_count: u32) -> bool {
+    dispatch_error_count.saturating_add(1) >= MAX_TRANSIENT_ERRORS
+}
+
 /// Shared jittered backoff (core `RetryPolicy`) for transient dispatch failures.
 const BACKOFF_POLICY: RetryPolicy = RetryPolicy {
     max_attempts: MAX_TRANSIENT_ERRORS,
@@ -249,7 +263,7 @@ impl BacklogDispatcher {
         reason: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) {
-        if candidate.dispatch_error_count.saturating_add(1) >= MAX_TRANSIENT_ERRORS {
+        if transient_attempts_exhausted(candidate.dispatch_error_count) {
             self.fail_permanent(
                 candidate,
                 &format!("dispatch failed after {MAX_TRANSIENT_ERRORS} attempts: {reason}"),
@@ -306,4 +320,20 @@ fn changes_backlog(event: &ChangeEvent) -> bool {
             }
             | ChangeEvent::Resync
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_outage_does_not_permanently_fail_items_after_ten_attempts() {
+        // The 10th attempt permanently failed the item before #317 §4.
+        assert!(!transient_attempts_exhausted(9));
+        // A ~30-minute outage (~10 attempts) must only defer, however
+        // many items share the failure.
+        assert!(!transient_attempts_exhausted(99));
+        // The safety bound is days at the capped interval, not minutes.
+        assert!(transient_attempts_exhausted(MAX_TRANSIENT_ERRORS - 1));
+    }
 }
