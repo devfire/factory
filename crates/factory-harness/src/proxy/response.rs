@@ -113,6 +113,9 @@ fn scan_fragment_key(
 /// (e.g. a window or tail of an over-long `response.completed` line):
 /// scans for unescaped `"usage": {...}` / `"usageMetadata": {...}` objects
 /// carrying recognized numeric usage fields and merges every match.
+/// A salvaged fragment cannot be told apart from provider-echoed or
+/// model-written text, so its `cost` is never trusted (the caller
+/// prices from the table instead) and it never counts as final usage.
 fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
     let mut merged = scan_fragment_key(fragment, b"\"usage\"", "usage", USAGE_FIELDS);
     merged.merge(&scan_fragment_key(
@@ -121,6 +124,8 @@ fn usage_from_fragment(fragment: &[u8]) -> ResponseUsage {
         "usageMetadata",
         USAGE_METADATA_FIELDS,
     ));
+    merged.reported_cost_micros = None;
+    merged.is_final = false;
     merged
 }
 
@@ -882,6 +887,20 @@ mod tests {
             br#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.01,"is_byok":true}}"#,
         );
         assert_eq!(without_upstream.reported_cost_micros, None);
+    }
+
+    #[test]
+    fn fragment_usage_ignores_cost_and_is_not_final() {
+        // A truncated line is not a well-formed `data:` line, so usage is
+        // salvaged by the fragment scan: tokens count, but a `cost` echo
+        // must not be charged and the usage must not be final.
+        let salvaged = extract_response_usage(
+            br#"garbage {"usage":{"prompt_tokens":10,"completion_tokens":5,"cost":99.0}}"#,
+        );
+        assert_eq!(salvaged.tokens.input_tokens, 10);
+        assert_eq!(salvaged.tokens.output_tokens, 5);
+        assert_eq!(salvaged.reported_cost_micros, None);
+        assert!(!salvaged.is_final);
     }
 
     #[test]
