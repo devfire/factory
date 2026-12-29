@@ -114,9 +114,12 @@ async fn gate_to_gate_enters_waiting_state_directly(pool: PgPool) {
     let ext_id = ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1);
     store
         .record_attempt_started(
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ext_id,
             AttemptKind::Agent,
             now,

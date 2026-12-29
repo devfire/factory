@@ -11,24 +11,20 @@ pub(super) async fn resolve_repository_grant(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
     req: &mut HarnessRequest,
-) -> Option<HarnessError> {
-    let repository_id = claimed.run.repository_id?;
-    let failed =
-        |message: String, retryable: bool| Some(HarnessError::launch_failed(message, retryable));
+) -> Result<(), HarnessError> {
+    let Some(repository_id) = claimed.run.repository_id else {
+        return Ok(());
+    };
     let Some(store) = &deps.repositories else {
-        return failed(
+        return Err(HarnessError::launch_failed(
             "run targets a connected repository but this worker has no repository store".to_owned(),
             false,
-        );
+        ));
     };
-    match store
+    let grant = store
         .repository_grant(claimed.tenant_id, repository_id)
         .await
-    {
-        Ok(grant) => {
-            req.repository = Some(grant);
-            None
-        }
-        Err(err) => Some(err.as_harness_error("cannot use the run's repository")),
-    }
+        .map_err(|err| err.as_harness_error("cannot use the run's repository"))?;
+    req.repository = Some(grant);
+    Ok(())
 }

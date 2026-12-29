@@ -10,8 +10,8 @@ use factory_core::model::{
     RunStatus, RunWorkflowSource, TaskStatus,
 };
 use factory_core::ports::{
-    CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction,
-    PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore, ScheduleRetryTransition,
+    CompleteTaskTransition, FailTaskTransition, LeaseFence, NextRunAction, PutArtifactRequest,
+    RunControlStore, RunQueryStore, RunWorkerStore, ScheduleRetryTransition,
 };
 use factory_store_pg::PgStore;
 
@@ -285,9 +285,12 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
         .unwrap();
     let attempt = store
         .record_attempt_started(
-            c1.task.id,
-            &w1,
-            c1.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: c1.run.id,
+                task_id: c1.task.id,
+                lease_owner: w1.clone(),
+                lease_epoch: c1.lease_epoch,
+            },
             &ExternalExecutionId::fresh(),
             AttemptKind::Agent,
             t0,
@@ -341,9 +344,12 @@ async fn pg_retry_and_outcome_unknown_debit_without_transition_and_keys_prune(po
     assert_eq!(c2.task.run_id, run2.id);
     let attempt = store
         .record_attempt_started(
-            c2.task.id,
-            &w1,
-            c2.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: c2.run.id,
+                task_id: c2.task.id,
+                lease_owner: w1.clone(),
+                lease_epoch: c2.lease_epoch,
+            },
             &ExternalExecutionId::fresh(),
             AttemptKind::Agent,
             t0,
@@ -458,9 +464,12 @@ async fn pg_reclaimed_lease_charges_active_time_to_run(pool: PgPool) {
         .unwrap();
     store
         .record_attempt_started(
-            claimed.task.id,
-            &w1,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: w1.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ExternalExecutionId::fresh(),
             AttemptKind::Agent,
             t0,

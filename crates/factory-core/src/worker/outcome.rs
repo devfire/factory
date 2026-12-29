@@ -1,6 +1,6 @@
 use super::WorkerDeps;
 use super::commit::{
-    claimed_fence, complete_claimed, fail_claimed_on_permanent, retry_transient_commit,
+    AdvanceSpec, advance_claimed, claimed_fence, fail_claimed_on_permanent, retry_transient_commit,
 };
 use super::failure_report::{
     EffectiveCommand, FailureEvidence, build_catch_output_payload, build_failure_artifact,
@@ -153,7 +153,7 @@ pub(super) struct CatchTransition<'a> {
 
 /// Processes a completed harness outcome: handles non-zero exit codes, persists artifacts,
 /// resolves the next DSL action, and commits the fenced completion transition.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(super) async fn handle_task_outcome(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
@@ -262,47 +262,26 @@ pub(super) async fn handle_task_outcome(
     let output_json = prepared.output_json;
     let pending_artifacts = prepared.artifacts;
 
-    let next = match dsl_exec::resolve_next_action(
-        ctx.workflow,
-        deps.artifacts.as_ref(),
+    advance_claimed(
+        deps,
         claimed,
-        dsl_exec::NextTransitionInput {
+        ctx.workflow,
+        AdvanceSpec {
             now: ctx.now,
             next_target: ctx.task_state.next.as_deref(),
             end: ctx.task_state.end,
-            output_json: output_json.clone(),
             use_output_revision,
-            pending_artifacts: &pending_artifacts,
+            active_seconds_delta: ctx.active_delta,
         },
-    )
-    .await
-    {
-        Ok(next) => next,
-        Err(err) => {
-            return fail_claimed_on_permanent(
-                deps.store.as_ref(),
-                &deps.config.commit_retry_policy,
-                claimed,
-                ctx.active_delta,
-                ctx.now,
-                err,
-            )
-            .await;
-        }
-    };
-
-    complete_claimed(
-        deps.store.as_ref(),
-        &deps.config.commit_retry_policy,
-        claimed,
-        TaskCompletion {
+        output_json,
+        pending_artifacts,
+        |next, output_json, artifacts| TaskCompletion {
             output_json,
             output_revision,
-            artifacts: pending_artifacts,
+            artifacts,
             active_seconds_delta: ctx.active_delta,
             next,
         },
-        ctx.now,
     )
     .await
 }
@@ -345,46 +324,26 @@ pub(super) async fn transition_to_catch(
         catch.message.as_str(),
         &artifacts,
     );
-    let next = match dsl_exec::resolve_next_action(
-        ctx.workflow,
-        deps.artifacts.as_ref(),
+    advance_claimed(
+        deps,
         claimed,
-        dsl_exec::NextTransitionInput {
+        ctx.workflow,
+        AdvanceSpec {
             now: ctx.now,
             next_target: Some(catch.target),
             end: false,
-            output_json: payload.clone(),
             use_output_revision: false,
-            pending_artifacts: &artifacts,
+            active_seconds_delta: ctx.active_delta,
         },
-    )
-    .await
-    {
-        Ok(next) => next,
-        Err(err) => {
-            return fail_claimed_on_permanent(
-                deps.store.as_ref(),
-                &deps.config.commit_retry_policy,
-                claimed,
-                ctx.active_delta,
-                ctx.now,
-                err,
-            )
-            .await;
-        }
-    };
-    complete_claimed(
-        deps.store.as_ref(),
-        &deps.config.commit_retry_policy,
-        claimed,
-        TaskCompletion {
-            output_json: payload,
+        payload,
+        artifacts,
+        |next, output_json, artifacts| TaskCompletion {
+            output_json,
             output_revision: None,
             artifacts,
             active_seconds_delta: ctx.active_delta,
             next,
         },
-        ctx.now,
     )
     .await
 }

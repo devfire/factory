@@ -81,9 +81,12 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
 
     let attempt = store
         .record_attempt_started(
-            claimed.task.id,
-            &worker,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: worker.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ExternalExecutionId::fresh(),
             AttemptKind::Agent,
             now,
@@ -98,9 +101,12 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
         store
             .append_attempt_output(
                 attempt.id,
-                claimed.task.id,
-                &worker,
-                claimed.lease_epoch,
+                &factory_core::ports::LeaseFence {
+                    run_id: claimed.run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: worker.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                },
                 &[chunk(content)],
                 20,
             )
@@ -123,9 +129,12 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
     let stale = store
         .append_attempt_output(
             attempt.id,
-            claimed.task.id,
-            &worker,
-            LeaseEpoch::ZERO,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: worker.clone(),
+                lease_epoch: LeaseEpoch::ZERO,
+            },
             &[chunk("late")],
             20,
         )
@@ -138,9 +147,12 @@ async fn output_is_fenced_bounded_announced_and_pruned(pool: PgPool) {
     let stale = store
         .append_attempt_output(
             attempt.id,
-            claimed.task.id,
-            &other,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: other.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &[chunk("late")],
             20,
         )

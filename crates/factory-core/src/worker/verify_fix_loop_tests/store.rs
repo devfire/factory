@@ -133,9 +133,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
 
     async fn renew_lease(
         &self,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
+        _: &crate::ports::LeaseFence,
         _: Duration,
     ) -> Result<(), StoreError> {
         Ok(())
@@ -143,16 +141,14 @@ impl StubRunWorkerStore for InMemoryLoopStore {
 
     async fn record_attempt_started(
         &self,
-        task_id: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
+        fence: &crate::ports::LeaseFence,
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
         Ok(TaskAttempt {
             id: AttemptId::new(),
-            task_id,
+            task_id: fence.task_id,
             attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,

@@ -209,9 +209,12 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
         .unwrap();
     let attempt = store
         .record_attempt_started(
-            claimed.task.id,
-            &worker,
-            claimed.task.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: worker.clone(),
+                lease_epoch: claimed.task.lease_epoch,
+            },
             &ExternalExecutionId::fresh(),
             AttemptKind::Agent,
             common::fixed_now(),
@@ -234,9 +237,12 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
     store
         .append_attempt_output(
             attempt.id,
-            claimed.task.id,
-            &worker,
-            claimed.task.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: worker.clone(),
+                lease_epoch: claimed.task.lease_epoch,
+            },
             &[OutputChunk {
                 stream: ProcessStream::Stderr,
                 content: "compiling".to_owned(),

@@ -104,7 +104,73 @@ pub(super) async fn complete_claimed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Scalar transition parameters for [`advance_claimed`]: when the
+/// transition happens, where it goes, and how much active time to charge.
+pub(super) struct AdvanceSpec<'a> {
+    pub(super) now: DateTime<Utc>,
+    pub(super) next_target: Option<&'a str>,
+    pub(super) end: bool,
+    pub(super) use_output_revision: bool,
+    pub(super) active_seconds_delta: u64,
+}
+
+/// Resolves the next DSL action for a transition, fails the claimed task
+/// on a permanent transition error, and otherwise commits the completion
+/// built from the resolved action. This is the sole production caller of
+/// [`resolve_next_action`]; every transition site goes through here so
+/// the resolve-or-fail sequence cannot drift between them.
+pub(super) async fn advance_claimed(
+    deps: &super::WorkerDeps,
+    claimed: &ClaimedTask,
+    workflow: &factory_dsl::WorkflowDef,
+    spec: AdvanceSpec<'_>,
+    output_json: serde_json::Value,
+    pending_artifacts: Vec<crate::ports::NewArtifact>,
+    completion: impl FnOnce(
+        crate::ports::NextRunAction,
+        serde_json::Value,
+        Vec<crate::ports::NewArtifact>,
+    ) -> TaskCompletion,
+) -> Result<(), StoreError> {
+    let next = match crate::dsl_exec::resolve_next_action(
+        workflow,
+        deps.artifacts.as_ref(),
+        claimed,
+        crate::dsl_exec::NextTransitionInput {
+            now: spec.now,
+            next_target: spec.next_target,
+            end: spec.end,
+            output_json: output_json.clone(),
+            use_output_revision: spec.use_output_revision,
+            pending_artifacts: &pending_artifacts,
+        },
+    )
+    .await
+    {
+        Ok(next) => next,
+        Err(err) => {
+            return fail_claimed_on_permanent(
+                deps.store.as_ref(),
+                &deps.config.commit_retry_policy,
+                claimed,
+                spec.active_seconds_delta,
+                spec.now,
+                err,
+            )
+            .await;
+        }
+    };
+    complete_claimed(
+        deps.store.as_ref(),
+        &deps.config.commit_retry_policy,
+        claimed,
+        completion(next, output_json, pending_artifacts),
+        spec.now,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed(
     store: &dyn RunWorkerStore,
     commit_retry: &RetryPolicy,
@@ -131,7 +197,7 @@ pub(super) async fn fail_claimed(
 /// Fails a claimed task with a workflow-authored error code (a `fail`
 /// state's `error_code`), which is free-form text rather than a
 /// worker-emitted `TaskErrorCode`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed_custom(
     store: &dyn RunWorkerStore,
     commit_retry: &RetryPolicy,
@@ -178,7 +244,6 @@ pub(super) fn is_permanent_transition_error(err: &StoreError) -> bool {
 ///
 /// Propagates `err` unchanged when it is not permanent, or the `StoreError`
 /// returned by `fail_task_fenced` when it is.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_claimed_on_permanent(
     store: &dyn RunWorkerStore,
     commit_retry: &RetryPolicy,

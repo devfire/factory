@@ -4,11 +4,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{AttemptId, LeaseEpoch, McpServerId, RunId, TaskId, WorkerId};
+use factory_core::ids::{AttemptId, McpServerId, RunId};
 use factory_core::mcp::{
     McpAuthMode, McpExecutionStore, McpServerRecord, ResolvedMcpServerRef,
     RunMcpServerSnapshotEntry, effective_step_allowed_tools,
 };
+use factory_core::ports::LeaseFence;
 use factory_dsl::{OmpYoloAction, StateDef, TaskAction, WorkflowDef};
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
@@ -355,11 +356,12 @@ impl PgStore {
     pub(crate) async fn record_attempt_mcp_servers_impl(
         &self,
         attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         servers: &[ResolvedMcpServerRef],
     ) -> Result<(), StoreError> {
+        let task_id = fence.task_id;
+        let lease_owner = &fence.lease_owner;
+        let lease_epoch = fence.lease_epoch;
         let json = serde_json::to_value(servers).map_err(|e| StoreError::Backend {
             message: format!("attempt mcp servers serialize failed: {e}"),
             source: Some(Box::new(e)),

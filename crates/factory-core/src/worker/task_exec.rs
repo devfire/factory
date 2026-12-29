@@ -73,7 +73,7 @@ async fn resolve_llm_credential_error(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
     req: &mut crate::model::HarnessRequest,
-) -> Option<HarnessError> {
+) -> Result<(), HarnessError> {
     match (&deps.llm, &req.command) {
         (
             Some(llm),
@@ -83,36 +83,30 @@ async fn resolve_llm_credential_error(
                 ..
             },
         ) => {
-            match super::llm_credentials::resolve_task_credentials(
+            let (offers, clamp) = super::llm_credentials::resolve_task_credentials(
                 llm,
                 claimed,
                 Some(model),
                 llm_provider_ref.as_deref(),
                 deps.clock.now(),
             )
-            .await
-            {
-                Ok((offers, clamp)) => {
-                    if llm_provider_ref.is_some() && offers.is_empty() {
-                        Some(HarnessError::launch_failed(
-                            format!(
-                                "pinned llm_provider_ref `{}` could not be resolved to a usable tenant connection; refusing to bill deployment-global env keys",
-                                llm_provider_ref.as_deref().unwrap_or_default()
-                            ),
-                            false,
-                        ))
-                    } else {
-                        req.llm_credentials = offers;
-                        if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
-                            (clamp, &mut req.command)
-                        {
-                            *max_cost_usd = (*max_cost_usd).min(clamp);
-                        }
-                        None
-                    }
-                }
-                Err(herr) => Some(herr),
+            .await?;
+            if llm_provider_ref.is_some() && offers.is_empty() {
+                return Err(HarnessError::launch_failed(
+                    format!(
+                        "pinned llm_provider_ref `{}` could not be resolved to a usable tenant connection; refusing to bill deployment-global env keys",
+                        llm_provider_ref.as_deref().unwrap_or_default()
+                    ),
+                    false,
+                ));
             }
+            req.llm_credentials = offers;
+            if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
+                (clamp, &mut req.command)
+            {
+                *max_cost_usd = (*max_cost_usd).min(clamp);
+            }
+            Ok(())
         }
         // Only pinned tasks fail closed here: unpinned tasks may
         // legitimately run on explicitly-trusted deployment-global env
@@ -121,18 +115,42 @@ async fn resolve_llm_credential_error(
         (None, HarnessCommand::OmpYolo {
             llm_provider_ref: Some(_),
             ..
-        }) => Some(HarnessError::launch_failed(
+        }) => Err(HarnessError::launch_failed(
             "task pins llm_provider_ref but this worker has no LLM execution deps (no decryption ring / provider store); refusing to bill deployment-global env keys"
                 .to_owned(),
             false,
         )),
-        _ => None,
+        _ => Ok(()),
     }
+}
+
+/// Runs every pre-flight stage in order, short-circuiting on the first
+/// launch error. The caller funnels that error through the same
+/// harness-error path as a failed execution, so a started attempt is
+/// never abandoned on error.
+async fn run_preflight(
+    deps: &WorkerDeps,
+    claimed: &ClaimedTask,
+    attempt: &TaskAttempt,
+    req: &mut crate::model::HarnessRequest,
+    step_timeout: Duration,
+) -> Result<(), HarnessError> {
+    resolve_llm_credential_error(deps, claimed, req).await?;
+    resolve_repository_grant(deps, claimed, req).await?;
+    resolve_and_record_task_skills(deps, claimed, attempt, req).await?;
+    super::mcp_credentials::resolve_and_record_task_mcp_servers(
+        deps,
+        claimed,
+        attempt,
+        req,
+        step_timeout,
+    )
+    .await
 }
 
 /// Executes a DSL `Task` state inside the isolated harness under a renewable lease.
 // Cohesive attempt lifecycle (record start, run harness, apply outcome); splitting would fragment lease/outcome ordering.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(super) async fn execute_dsl_task_state(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
@@ -156,9 +174,7 @@ pub(super) async fn execute_dsl_task_state(
     let attempt = match deps
         .store
         .record_attempt_started(
-            task_id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
+            &claimed_fence(claimed),
             &external_id,
             attempt_kind,
             started_at,
@@ -300,7 +316,9 @@ pub(super) async fn execute_dsl_task_state(
     // keys — especially when it pins `llm_provider_ref`. `build_worker`
     // always wires execution deps now; this is the defence in depth for
     // any other construction path.
-    let credential_error = resolve_llm_credential_error(deps, claimed, &mut req).await;
+    let preflight_error = run_preflight(deps, claimed, &attempt, &mut req, step_timeout)
+        .await
+        .err();
 
     info!(
         run_id = %run_id,
@@ -313,30 +331,6 @@ pub(super) async fn execute_dsl_task_state(
     let deadline = Instant::now() + step_timeout;
 
     let effective_command = EffectiveCommand::from_harness_command(&req.command);
-
-    // Resolve tenant skills from the run's creation-time snapshot and
-    // record the audit refs before launching; failures funnel through
-    // the same harness-error channel as `credential_error` so a started
-    // attempt is never abandoned on error.
-    let preflight_error = match credential_error {
-        Some(herr) => Some(herr),
-        None => match match resolve_repository_grant(deps, claimed, &mut req).await {
-            Some(herr) => Some(herr),
-            None => resolve_and_record_task_skills(deps, claimed, &attempt, &mut req).await,
-        } {
-            Some(herr) => Some(herr),
-            None => {
-                super::mcp_credentials::resolve_and_record_task_mcp_servers(
-                    deps,
-                    claimed,
-                    &attempt,
-                    &mut req,
-                    step_timeout,
-                )
-                .await
-            }
-        },
-    };
 
     let (stage, outcome_res) = if let Some(herr) = preflight_error {
         (FailureStage::PreFlight, Err(herr))

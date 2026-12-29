@@ -217,7 +217,7 @@ impl Worker {
     /// error, or when an in-flight task returns a
     /// store error while draining on shutdown.
     // Cohesive polling loop (sweep, claim, spawn, drain); splitting would obscure cancellation and permit ownership.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub async fn run_until_cancelled(&self, cancel: CancellationToken) -> Result<(), StoreError> {
         let semaphore = Arc::new(Semaphore::new(self.deps.config.max_concurrent_tasks.get()));
         let mut join_set: JoinSet<Result<(), StoreError>> = JoinSet::new();
@@ -375,8 +375,12 @@ impl Worker {
         sweep_cancel.cancel();
         tokio::select! {
             res = &mut sweep_handle => {
-                if res.is_err() {
-                    // Expected: the sweeper was aborted (cancelled) on shutdown.
+                if let Err(err) = res {
+                    // A cancelled join is expected (the sweeper was aborted
+                    // on shutdown); a panic is a bug and must not be silent.
+                    if err.is_panic() {
+                        error!(error = %err, "maintenance sweeper panicked");
+                    }
                 }
             }
             () = tokio::time::sleep(Duration::from_secs(5)) => {

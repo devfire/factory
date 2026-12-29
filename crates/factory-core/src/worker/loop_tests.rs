@@ -1,6 +1,6 @@
 use super::*;
 use crate::error::{HarnessError, HarnessErrorKind};
-use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, Sha256Hex, StateName, TaskId};
+use crate::ids::{AttemptId, ExternalExecutionId, Sha256Hex, StateName, TaskId};
 use crate::model::{AttemptStatus, ClaimedTask, CostUsd, HarnessRequest, TaskAttempt, TaskOutcome};
 use crate::ports::{
     CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, ScheduleRetryTransition,
@@ -124,9 +124,7 @@ impl StubRunWorkerStore for FlakyStore {
 
     async fn renew_lease(
         &self,
-        _: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
+        _: &crate::ports::LeaseFence,
         _: Duration,
     ) -> Result<(), StoreError> {
         Ok(())
@@ -134,16 +132,14 @@ impl StubRunWorkerStore for FlakyStore {
 
     async fn record_attempt_started(
         &self,
-        task_id: TaskId,
-        _: &WorkerId,
-        _: LeaseEpoch,
+        fence: &crate::ports::LeaseFence,
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
         Ok(TaskAttempt {
             id: AttemptId::new(),
-            task_id,
+            task_id: fence.task_id,
             attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,

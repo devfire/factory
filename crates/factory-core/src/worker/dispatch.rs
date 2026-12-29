@@ -1,6 +1,7 @@
 use super::WorkerDeps;
 use super::commit::{
-    complete_claimed, fail_claimed, fail_claimed_custom, fail_claimed_on_permanent,
+    AdvanceSpec, advance_claimed, complete_claimed, fail_claimed, fail_claimed_custom,
+    fail_claimed_on_permanent,
 };
 use super::outcome::TaskCompletion;
 use super::task_exec;
@@ -158,46 +159,26 @@ async fn execute_pass_state(
         .result
         .clone()
         .unwrap_or_else(|| claimed.task.input_json.clone());
-    let next = match dsl_exec::resolve_next_action(
-        workflow,
-        deps.artifacts.as_ref(),
+    advance_claimed(
+        deps,
         claimed,
-        dsl_exec::NextTransitionInput {
+        workflow,
+        AdvanceSpec {
             now: deps.clock.now(),
             next_target: pass.next.as_deref(),
             end: pass.end,
-            output_json: output_json.clone(),
             use_output_revision: false,
-            pending_artifacts: &[],
+            active_seconds_delta: 0,
         },
-    )
-    .await
-    {
-        Ok(next) => next,
-        Err(err) => {
-            return fail_claimed_on_permanent(
-                deps.store.as_ref(),
-                &deps.config.commit_retry_policy,
-                claimed,
-                0,
-                deps.clock.now(),
-                err,
-            )
-            .await;
-        }
-    };
-    complete_claimed(
-        deps.store.as_ref(),
-        &deps.config.commit_retry_policy,
-        claimed,
-        TaskCompletion {
+        output_json,
+        Vec::new(),
+        |next, output_json, artifacts| TaskCompletion {
             output_json,
             output_revision: None,
-            artifacts: Vec::new(),
+            artifacts,
             active_seconds_delta: 0,
             next,
         },
-        deps.clock.now(),
     )
     .await
 }
@@ -220,46 +201,26 @@ async fn execute_choice_state(
     };
     match factory_dsl::eval_choice(claimed.task.state_name.as_str(), choice, &ctx) {
         Ok(target) => {
-            let next = match dsl_exec::resolve_next_action(
-                workflow,
-                deps.artifacts.as_ref(),
+            advance_claimed(
+                deps,
                 claimed,
-                dsl_exec::NextTransitionInput {
+                workflow,
+                AdvanceSpec {
                     now: deps.clock.now(),
                     next_target: Some(&target),
                     end: false,
-                    output_json: claimed.task.input_json.clone(),
                     use_output_revision: false,
-                    pending_artifacts: &[],
+                    active_seconds_delta: 0,
                 },
-            )
-            .await
-            {
-                Ok(next) => next,
-                Err(err) => {
-                    return fail_claimed_on_permanent(
-                        deps.store.as_ref(),
-                        &deps.config.commit_retry_policy,
-                        claimed,
-                        0,
-                        deps.clock.now(),
-                        err,
-                    )
-                    .await;
-                }
-            };
-            complete_claimed(
-                deps.store.as_ref(),
-                &deps.config.commit_retry_policy,
-                claimed,
-                TaskCompletion {
-                    output_json: serde_json::json!({ "chosen": target }),
+                serde_json::json!({ "chosen": target }),
+                Vec::new(),
+                |next, output_json, artifacts| TaskCompletion {
+                    output_json,
                     output_revision: None,
-                    artifacts: Vec::new(),
+                    artifacts,
                     active_seconds_delta: 0,
                     next,
                 },
-                deps.clock.now(),
             )
             .await
         }

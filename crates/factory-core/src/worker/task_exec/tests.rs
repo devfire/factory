@@ -1,6 +1,6 @@
 use super::*;
 use crate::ids::SkillId;
-use crate::ids::{AttemptId, LeaseEpoch, TaskId};
+use crate::ids::{AttemptId, TaskId};
 use crate::model::TaskAttempt;
 use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
 use crate::ports::{
@@ -28,9 +28,7 @@ impl StubRunWorkerStore for RecordingStore {
     async fn record_attempt_skills(
         &self,
         _: AttemptId,
-        _: TaskId,
-        _: &crate::ids::WorkerId,
-        _: LeaseEpoch,
+        _: &crate::ports::LeaseFence,
         skills: &[ResolvedSkillRef],
     ) -> Result<(), StoreError> {
         self.recorded.lock().unwrap().push(skills.to_vec());
@@ -196,8 +194,8 @@ async fn explicit_skills_resolve_materialize_and_record() {
     });
     let (deps, claimed, attempt) = test_deps(store.clone(), Some(skill_store));
     let mut req = omp_request(Some(vec!["beta".to_owned()]));
-    let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
-    assert!(err.is_none());
+    let result = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req).await;
+    assert!(result.is_ok());
     assert_eq!(req.skills.len(), 1);
     assert_eq!(req.skills[0].name, "beta");
     assert!(req.skills[0].skill_md.contains("name: beta"));
@@ -222,7 +220,7 @@ async fn missing_snapshot_skill_fails_closed_without_recording() {
     let mut req = omp_request(Some(vec!["nope".to_owned()]));
     let err = resolve_and_record_task_skills(&deps, &claimed, &attempt, &mut req)
         .await
-        .expect("missing skill must fail");
+        .unwrap_err();
     assert!(err.to_string().contains("nope"), "{err}");
     assert!(matches!(req.skills.as_slice(), []));
     assert!(store.recorded.lock().unwrap().is_empty());
@@ -247,9 +245,7 @@ impl StubRunQueryStore for BlipStore {}
 impl StubRunWorkerStore for BlipStore {
     async fn record_attempt_started(
         &self,
-        task_id: TaskId,
-        _: &crate::ids::WorkerId,
-        _: LeaseEpoch,
+        fence: &crate::ports::LeaseFence,
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
@@ -259,7 +255,7 @@ impl StubRunWorkerStore for BlipStore {
         }
         Ok(TaskAttempt {
             id: AttemptId::new(),
-            task_id,
+            task_id: fence.task_id,
             attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
@@ -370,9 +366,7 @@ impl StubRunQueryStore for CommitBlipStore {}
 impl StubRunWorkerStore for CommitBlipStore {
     async fn renew_lease(
         &self,
-        _: TaskId,
-        _: &crate::ids::WorkerId,
-        _: LeaseEpoch,
+        _: &crate::ports::LeaseFence,
         _: Duration,
     ) -> Result<(), StoreError> {
         Ok(())
@@ -380,16 +374,14 @@ impl StubRunWorkerStore for CommitBlipStore {
 
     async fn record_attempt_started(
         &self,
-        task_id: TaskId,
-        _: &crate::ids::WorkerId,
-        _: LeaseEpoch,
+        fence: &crate::ports::LeaseFence,
         external_id: &ExternalExecutionId,
         _kind: crate::model::AttemptKind,
         started_at: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
         Ok(TaskAttempt {
             id: AttemptId::new(),
-            task_id,
+            task_id: fence.task_id,
             attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,

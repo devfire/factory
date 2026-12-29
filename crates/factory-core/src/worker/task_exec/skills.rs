@@ -28,9 +28,9 @@ pub(super) async fn resolve_and_record_task_skills(
     claimed: &ClaimedTask,
     attempt: &TaskAttempt,
     req: &mut HarnessRequest,
-) -> Option<HarnessError> {
+) -> Result<(), HarnessError> {
     let HarnessCommand::OmpYolo { skills, .. } = &req.command else {
-        return None;
+        return Ok(());
     };
     let requested = skills.clone();
 
@@ -39,7 +39,7 @@ pub(super) async fn resolve_and_record_task_skills(
         Some(list) if list.is_empty() => Vec::new(),
         Some(list) => {
             let Some(store) = &deps.skills else {
-                return Some(skill_launch_err(format!(
+                return Err(skill_launch_err(format!(
                     "task requested skills [{}] but worker has no skill store configured",
                     list.join(", ")
                 )));
@@ -50,18 +50,18 @@ pub(super) async fn resolve_and_record_task_skills(
             {
                 Ok(rows) => rows,
                 Err(err) => {
-                    return Some(skill_store_err("failed to load run skill snapshot", &err));
+                    return Err(skill_store_err("failed to load run skill snapshot", &err));
                 }
             };
             let entries = match select_task_skills(Some(list), &snapshot) {
                 Ok(entries) => entries,
-                Err(err) => return Some(skill_launch_err(err.to_string())),
+                Err(err) => return Err(skill_launch_err(err.to_string())),
             };
             let mut materialized = Vec::with_capacity(entries.len());
             for entry in &entries {
                 match materialize_snapshot_entry(entry) {
                     Ok(skill) => materialized.push(skill),
-                    Err(err) => return Some(skill_launch_err(err.to_string())),
+                    Err(err) => return Err(skill_launch_err(err.to_string())),
                 }
             }
             materialized
@@ -76,13 +76,13 @@ pub(super) async fn resolve_and_record_task_skills(
                     for entry in &rows {
                         match materialize_snapshot_entry(entry) {
                             Ok(skill) => materialized.push(skill),
-                            Err(err) => return Some(skill_launch_err(err.to_string())),
+                            Err(err) => return Err(skill_launch_err(err.to_string())),
                         }
                     }
                     materialized
                 }
                 Err(err) => {
-                    return Some(skill_store_err("failed to load run skill snapshot", &err));
+                    return Err(skill_store_err("failed to load run skill snapshot", &err));
                 }
             },
             None => Vec::new(),
@@ -90,14 +90,14 @@ pub(super) async fn resolve_and_record_task_skills(
     };
 
     if resolved.len() > MAX_MOUNTED_SKILLS {
-        return Some(skill_launch_err(format!(
+        return Err(skill_launch_err(format!(
             "resolved {} skills exceeds maximum of {MAX_MOUNTED_SKILLS} mounted skills per task",
             resolved.len()
         )));
     }
     let total_bytes: usize = resolved.iter().map(|s| s.skill_md.len()).sum();
     if total_bytes > MAX_TOTAL_MOUNTED_SKILL_BYTES {
-        return Some(skill_launch_err(format!(
+        return Err(skill_launch_err(format!(
             "resolved skills total {total_bytes} bytes exceeds maximum of {MAX_TOTAL_MOUNTED_SKILL_BYTES} bytes per task"
         )));
     }
@@ -110,19 +110,17 @@ pub(super) async fn resolve_and_record_task_skills(
             .store
             .record_attempt_skills(
                 attempt.id,
-                claimed.task.id,
-                &claimed.lease_owner,
-                claimed.lease_epoch,
+                &super::super::commit::claimed_fence(claimed),
                 &refs,
             )
             .await
     {
-        return Some(skill_store_err(
+        return Err(skill_store_err(
             "failed to record resolved attempt skills",
             &err,
         ));
     }
 
     req.skills = resolved;
-    None
+    Ok(())
 }

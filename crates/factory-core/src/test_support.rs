@@ -10,7 +10,7 @@ use crate::model::{
 };
 use crate::ports::{
     ArtifactStore, Clock, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest,
-    RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
+    LeaseFence, RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -185,26 +185,20 @@ define_stub_trait! {
 
         async fn renew_lease(
             &self,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
+            fence: &LeaseFence,
             lease_ttl: Duration,
         ) -> Result<(), StoreError>;
 
         async fn record_attempt_skills(
             &self,
             attempt_id: AttemptId,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
+            fence: &LeaseFence,
             skills: &[crate::skill::ResolvedSkillRef],
         ) -> Result<(), StoreError>;
 
         async fn record_attempt_started(
             &self,
-            task_id: TaskId,
-            lease_owner: &WorkerId,
-            lease_epoch: LeaseEpoch,
+            fence: &LeaseFence,
             external_id: &ExternalExecutionId,
             kind: crate::model::AttemptKind,
             now: DateTime<Utc>,

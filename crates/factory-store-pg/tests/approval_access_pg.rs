@@ -17,8 +17,8 @@ use factory_core::model::{
     RunStatus, RunTarget, RunWorkflowSource,
 };
 use factory_core::ports::{
-    CompleteTaskTransition, LeaseFence, NewWorkspaceRevision, NextRunAction,
-    PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
+    CompleteTaskTransition, LeaseFence, NewWorkspaceRevision, NextRunAction, PutArtifactRequest,
+    RunControlStore, RunQueryStore, RunWorkerStore,
 };
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
 use factory_store_pg::PgStore;
@@ -107,9 +107,12 @@ async fn admins_only_repository_refuses_member_decisions(pool: PgPool) {
     let ext_id = ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1);
     store
         .record_attempt_started(
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ext_id,
             AttemptKind::Agent,
             now,

@@ -112,14 +112,7 @@ async fn write_output(
         }
         let batch = split_bounded(batch, keep_bytes, dropped);
         match store
-            .append_attempt_output(
-                attempt_id,
-                fence.task_id,
-                &fence.lease_owner,
-                fence.lease_epoch,
-                &batch,
-                keep_bytes,
-            )
+            .append_attempt_output(attempt_id, &fence, &batch, keep_bytes)
             .await
         {
             Ok(()) => {}

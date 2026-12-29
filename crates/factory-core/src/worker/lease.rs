@@ -1,5 +1,5 @@
 use crate::error::StoreError;
-use crate::ids::{LeaseEpoch, TaskId, WorkerId};
+use crate::ids::TaskId;
 use crate::model::ClaimedTask;
 use crate::ports::RunWorkerStore;
 use std::sync::Arc;
@@ -34,9 +34,7 @@ impl LeaseHeartbeater {
     ) -> Self {
         Self::spawn_inner(
             store,
-            claimed.task.id,
-            claimed.lease_owner.clone(),
-            claimed.lease_epoch,
+            super::commit::claimed_fence(claimed),
             lease_ttl,
             exec_cancel,
         )
@@ -44,12 +42,11 @@ impl LeaseHeartbeater {
 
     fn spawn_inner(
         store: Arc<dyn RunWorkerStore>,
-        task_id: TaskId,
-        owner: WorkerId,
-        epoch: LeaseEpoch,
+        fence: crate::ports::LeaseFence,
         lease_ttl: Duration,
         exec_cancel: CancellationToken,
     ) -> Self {
+        let task_id = fence.task_id;
         // Child of the execution token: cancelling execution (shutdown) stops
         // renewal too, so a dead task never keeps renewing its lease.
         let stop = exec_cancel.child_token();
@@ -73,7 +70,7 @@ impl LeaseHeartbeater {
                             () = stop_loop.cancelled() => break,
                             res = tokio::time::timeout(
                                 renew_timeout,
-                                store.renew_lease(task_id, &owner, epoch, lease_ttl),
+                                store.renew_lease(&fence, lease_ttl),
                             ) => res,
                         };
                         match renew_res {
@@ -151,6 +148,7 @@ impl Drop for LeaseHeartbeater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ids::{LeaseEpoch, WorkerId};
     use crate::test_support::StubRunWorkerStore;
     use async_trait::async_trait;
 
@@ -159,9 +157,7 @@ mod tests {
     impl StubRunWorkerStore for TransientStore {
         async fn renew_lease(
             &self,
-            _: TaskId,
-            _: &WorkerId,
-            _: LeaseEpoch,
+            _: &crate::ports::LeaseFence,
             _: Duration,
         ) -> Result<(), StoreError> {
             Err(StoreError::Backend {
@@ -176,9 +172,12 @@ mod tests {
         let exec_cancel = CancellationToken::new();
         let heartbeater = LeaseHeartbeater::spawn_inner(
             Arc::new(TransientStore),
-            TaskId::new(),
-            WorkerId::parse("worker-1").unwrap(),
-            LeaseEpoch::from_i64(1),
+            crate::ports::LeaseFence {
+                run_id: crate::ids::RunId::new(),
+                task_id: TaskId::new(),
+                lease_owner: WorkerId::parse("worker-1").unwrap(),
+                lease_epoch: LeaseEpoch::from_i64(1),
+            },
             Duration::from_millis(300),
             exec_cancel.clone(),
         );

@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
-use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
+use factory_core::ids::{AttemptId, ExternalExecutionId, RunId};
 use factory_core::model::{
     AttemptErrorKind, AttemptKind, AttemptStatus, RunEventKind, RunLimits, RunStatus, TaskAttempt,
     TaskStatus,
 };
-use factory_core::ports::FinishAttemptRequest;
+use factory_core::ports::{FinishAttemptRequest, LeaseFence};
 use factory_dsl::TaskErrorCode;
 
 use crate::PgStore;
@@ -23,11 +23,12 @@ use crate::fence::{fence_task_tx, require_running_attempt};
 impl PgStore {
     pub(crate) async fn renew_lease_impl(
         &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         lease_ttl: Duration,
     ) -> Result<(), StoreError> {
+        let task_id = fence.task_id;
+        let lease_owner = &fence.lease_owner;
+        let lease_epoch = fence.lease_epoch;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
         sqlx::query(
@@ -49,13 +50,14 @@ impl PgStore {
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn record_attempt_started_impl(
         &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         external_id: &ExternalExecutionId,
         kind: AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
+        let task_id = fence.task_id;
+        let lease_owner = &fence.lease_owner;
+        let lease_epoch = fence.lease_epoch;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
 
         let task_row = fence_task_tx(&mut tx, task_id, lease_owner, lease_epoch).await?;
@@ -197,11 +199,12 @@ impl PgStore {
     pub(crate) async fn record_attempt_skills_impl(
         &self,
         attempt_id: factory_core::ids::AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: factory_core::ids::LeaseEpoch,
+        fence: &LeaseFence,
         skills: &[factory_core::skill::ResolvedSkillRef],
     ) -> Result<(), StoreError> {
+        let task_id = fence.task_id;
+        let lease_owner = &fence.lease_owner;
+        let lease_epoch = fence.lease_epoch;
         let skills_json = serde_json::to_value(skills).map_err(|e| StoreError::Backend {
             message: format!("attempt skills serialize failed: {e}"),
             source: Some(Box::new(e)),

@@ -37,15 +37,15 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{
-    ApprovalId, AttemptId, ExternalExecutionId, IdempotencyKey, LeaseEpoch, RunId, Sha256Hex,
-    TaskId, WorkerId, WorkflowId,
+    ApprovalId, AttemptId, ExternalExecutionId, IdempotencyKey, RunId, Sha256Hex, TaskId, WorkerId,
+    WorkflowId,
 };
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ClaimedTask, CostUsd, CreateRunRequest, IdempotentOutcome,
     LiveOutputChunk, OutputChunk, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
-    CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, RunControlStore,
+    CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, LeaseFence, RunControlStore,
     RunQueryStore, RunWorkerStore, ScheduleRetryTransition, SweepReport,
 };
 use sqlx::PgPool;
@@ -276,27 +276,18 @@ impl RunWorkerStore for PgStore {
         self.claim_next_task_impl(worker_id, lease_ttl, now).await
     }
 
-    async fn renew_lease(
-        &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        lease_ttl: Duration,
-    ) -> Result<(), StoreError> {
-        self.renew_lease_impl(task_id, lease_owner, lease_epoch, lease_ttl)
-            .await
+    async fn renew_lease(&self, fence: &LeaseFence, lease_ttl: Duration) -> Result<(), StoreError> {
+        self.renew_lease_impl(fence, lease_ttl).await
     }
 
     async fn record_attempt_started(
         &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         external_id: &ExternalExecutionId,
         kind: factory_core::model::AttemptKind,
         now: DateTime<Utc>,
     ) -> Result<TaskAttempt, StoreError> {
-        self.record_attempt_started_impl(task_id, lease_owner, lease_epoch, external_id, kind, now)
+        self.record_attempt_started_impl(fence, external_id, kind, now)
             .await
     }
 
@@ -311,24 +302,20 @@ impl RunWorkerStore for PgStore {
     async fn record_attempt_skills(
         &self,
         attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         skills: &[factory_core::skill::ResolvedSkillRef],
     ) -> Result<(), StoreError> {
-        self.record_attempt_skills_impl(attempt_id, task_id, lease_owner, lease_epoch, skills)
+        self.record_attempt_skills_impl(attempt_id, fence, skills)
             .await
     }
 
     async fn record_attempt_mcp_servers(
         &self,
         attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         servers: &[factory_core::mcp::ResolvedMcpServerRef],
     ) -> Result<(), StoreError> {
-        self.record_attempt_mcp_servers_impl(attempt_id, task_id, lease_owner, lease_epoch, servers)
+        self.record_attempt_mcp_servers_impl(attempt_id, fence, servers)
             .await
     }
 
@@ -373,21 +360,12 @@ impl RunWorkerStore for PgStore {
     async fn append_attempt_output(
         &self,
         attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         chunks: &[OutputChunk],
         keep_bytes: usize,
     ) -> Result<(), StoreError> {
-        self.append_attempt_output_impl(
-            attempt_id,
-            task_id,
-            lease_owner,
-            lease_epoch,
-            chunks,
-            keep_bytes,
-        )
-        .await
+        self.append_attempt_output_impl(attempt_id, fence, chunks, keep_bytes)
+            .await
     }
 
     async fn next_maintenance_due(

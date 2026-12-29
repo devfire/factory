@@ -5,8 +5,9 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{AttemptId, LeaseEpoch, RunId, TaskId, WorkerId};
+use factory_core::ids::{AttemptId, RunId, TaskId};
 use factory_core::model::{LiveOutputChunk, OutputChunk, ProcessStream};
+use factory_core::ports::LeaseFence;
 use sqlx::Row as _;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
@@ -25,12 +26,13 @@ impl PgStore {
     pub(crate) async fn append_attempt_output_impl(
         &self,
         attempt_id: AttemptId,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         chunks: &[OutputChunk],
         keep_bytes: usize,
     ) -> Result<(), StoreError> {
+        let task_id = fence.task_id;
+        let lease_owner = &fence.lease_owner;
+        let lease_epoch = fence.lease_epoch;
         if chunks.is_empty() {
             return Ok(());
         }

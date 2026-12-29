@@ -5,7 +5,7 @@ use super::{
     CompleteTaskTransition, FailTaskTransition, LeaseFence, ScheduleRetryTransition, SweepReport,
 };
 use crate::error::StoreError;
-use crate::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, TaskId, WorkerId};
+use crate::ids::{AttemptId, ExternalExecutionId, WorkerId};
 use crate::model::{
     AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, OutputChunk, TaskAttempt,
 };
@@ -45,13 +45,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
     ) -> Result<Option<ClaimedTask>, StoreError>;
 
     /// Renews a task's lease if `(lease_owner, lease_epoch)` still match.
-    async fn renew_lease(
-        &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
-        lease_ttl: Duration,
-    ) -> Result<(), StoreError>;
+    async fn renew_lease(&self, fence: &LeaseFence, lease_ttl: Duration) -> Result<(), StoreError>;
 
     /// Persists execution intent before launching an external harness.
     ///
@@ -63,9 +57,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
     /// nothing was recorded.
     async fn record_attempt_started(
         &self,
-        task_id: TaskId,
-        lease_owner: &WorkerId,
-        lease_epoch: LeaseEpoch,
+        fence: &LeaseFence,
         external_id: &ExternalExecutionId,
         kind: AttemptKind,
         now: DateTime<Utc>,
@@ -87,9 +79,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
     async fn record_attempt_skills(
         &self,
         _attempt_id: AttemptId,
-        _task_id: TaskId,
-        _lease_owner: &WorkerId,
-        _lease_epoch: LeaseEpoch,
+        _fence: &LeaseFence,
         _skills: &[crate::skill::ResolvedSkillRef],
     ) -> Result<(), StoreError> {
         Ok(())
@@ -101,9 +91,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
     async fn record_attempt_mcp_servers(
         &self,
         _attempt_id: AttemptId,
-        _task_id: TaskId,
-        _lease_owner: &WorkerId,
-        _lease_epoch: LeaseEpoch,
+        _fence: &LeaseFence,
         _servers: &[crate::mcp::ResolvedMcpServerRef],
     ) -> Result<(), StoreError> {
         Ok(())
@@ -116,9 +104,7 @@ pub trait RunWorkerStore: Send + Sync + 'static {
     async fn append_attempt_output(
         &self,
         _attempt_id: AttemptId,
-        _task_id: TaskId,
-        _lease_owner: &WorkerId,
-        _lease_epoch: LeaseEpoch,
+        _fence: &LeaseFence,
         _chunks: &[OutputChunk],
         _keep_bytes: usize,
     ) -> Result<(), StoreError> {

@@ -428,16 +428,16 @@ pub(super) async fn resolve_and_record_task_mcp_servers(
     attempt: &TaskAttempt,
     req: &mut HarnessRequest,
     step_timeout: Duration,
-) -> Option<HarnessError> {
+) -> Result<(), HarnessError> {
     let HarnessCommand::OmpYolo { mcp_servers, .. } = &req.command else {
-        return None;
+        return Ok(());
     };
     if mcp_servers.is_empty() {
-        return None;
+        return Ok(());
     }
     let step_refs = mcp_servers.clone();
     let Some(mcp) = &deps.mcp else {
-        return Some(non_retryable(
+        return Err(non_retryable(
             "task requests MCP servers but worker has no MCP execution deps configured".to_owned(),
         ));
     };
@@ -452,7 +452,7 @@ pub(super) async fn resolve_and_record_task_mcp_servers(
     .await
     {
         Ok(o) => o,
-        Err(e) => return Some(e),
+        Err(e) => return Err(e),
     };
     let refs: Vec<ResolvedMcpServerRef> = offers
         .iter()
@@ -467,19 +467,13 @@ pub(super) async fn resolve_and_record_task_mcp_servers(
         .collect();
     if let Err(e) = deps
         .store
-        .record_attempt_mcp_servers(
-            attempt.id,
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
-            &refs,
-        )
+        .record_attempt_mcp_servers(attempt.id, &super::commit::claimed_fence(claimed), &refs)
         .await
     {
-        return Some(e.as_harness_error("failed to record attempt MCP servers"));
+        return Err(e.as_harness_error("failed to record attempt MCP servers"));
     }
     req.mcp_servers = offers;
-    None
+    Ok(())
 }
 
 #[cfg(test)]

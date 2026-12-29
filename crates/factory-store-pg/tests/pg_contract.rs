@@ -13,8 +13,8 @@ use factory_core::model::{
 };
 use factory_core::ports::{
     ArtifactStore, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, LeaseFence,
-    NewWorkspaceRevision,
-    NextRunAction, PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
+    NewWorkspaceRevision, NextRunAction, PutArtifactRequest, RunControlStore, RunQueryStore,
+    RunWorkerStore,
 };
 use factory_store_pg::PgStore;
 
@@ -96,9 +96,12 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     let ext_id = ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1);
     let attempt = store
         .record_attempt_started(
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ext_id,
             AttemptKind::Agent,
             now,
@@ -329,7 +332,10 @@ async fn pg_failed_task_emits_exactly_one_terminal_event(pool: PgPool) {
     assert_eq!(terminal.len(), 1);
     assert_eq!(terminal[0].event_type.as_str(), "RunCompleted");
     assert_eq!(
-        terminal[0].payload_json.get("status").and_then(|v| v.as_str()),
+        terminal[0]
+            .payload_json
+            .get("status")
+            .and_then(|v| v.as_str()),
         Some("failed")
     );
 }
@@ -374,9 +380,12 @@ async fn pg_stale_attempt_finish_cannot_overwrite_and_artifact_run_mismatch_reje
         .unwrap();
     let attempt = store
         .record_attempt_started(
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1),
             AttemptKind::Agent,
             t0,
@@ -679,9 +688,12 @@ async fn pg_agent_limit_start(
 ) -> Result<factory_core::model::TaskAttempt, StoreError> {
     store
         .record_attempt_started(
-            claimed.task.id,
-            &claimed.lease_owner,
-            claimed.lease_epoch,
+            &factory_core::ports::LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
             &ExternalExecutionId::for_attempt(claimed.run.id, claimed.task.id, n),
             kind,
             now,
