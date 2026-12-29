@@ -80,6 +80,39 @@ pub struct OperatorOAuthClientRegistry {
     clients: Vec<OperatorOAuthClient>,
 }
 
+/// Rejects secret/auth-method combinations that can never authenticate:
+/// a secret with method `none` is never sent, and post/basic without a
+/// secret sends nothing either. Both only fail later at the token
+/// endpoint, so they are refused at parse time.
+///
+/// # Errors
+/// [`OperatorRegistryError::InvalidProfile`] on either contradiction.
+fn check_secret_auth(
+    profile: &str,
+    auth_method: TokenEndpointAuthMethod,
+    has_secret: bool,
+) -> Result<(), OperatorRegistryError> {
+    match (auth_method, has_secret) {
+        (TokenEndpointAuthMethod::None, true) => {
+            Err(OperatorRegistryError::InvalidProfile(format!(
+                "profile `{profile}`: client_secret requires token_endpoint_auth_method client_secret_post or client_secret_basic"
+            )))
+        }
+        (
+            TokenEndpointAuthMethod::ClientSecretPost | TokenEndpointAuthMethod::ClientSecretBasic,
+            false,
+        ) => Err(OperatorRegistryError::InvalidProfile(format!(
+            "profile `{profile}`: token_endpoint_auth_method {} requires client_secret",
+            auth_method.as_str()
+        ))),
+        (TokenEndpointAuthMethod::None, false)
+        | (
+            TokenEndpointAuthMethod::ClientSecretPost | TokenEndpointAuthMethod::ClientSecretBasic,
+            true,
+        ) => Ok(()),
+    }
+}
+
 impl OperatorOAuthClientRegistry {
     #[must_use]
     pub fn empty() -> Self {
@@ -91,7 +124,9 @@ impl OperatorOAuthClientRegistry {
     /// Parses `FACTORY_MCP_OAUTH_CLIENTS` (JSON array).
     /// # Errors
     /// Rejects malformed JSON, duplicate profiles/issuers, empty profile or
-    /// `client_id`, non-HTTPS endpoints, and half-specified endpoint pairs.
+    /// `client_id`, non-HTTPS endpoints, half-specified endpoint pairs, and
+    /// contradictory secret/auth-method combinations (a secret that would
+    /// never be sent, or post/basic without a secret).
     pub fn parse(json: &str) -> Result<Self, OperatorRegistryError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -169,6 +204,14 @@ impl OperatorOAuthClientRegistry {
                     wire.profile
                 )));
             }
+            let auth_method = wire
+                .token_endpoint_auth_method
+                .unwrap_or(TokenEndpointAuthMethod::None);
+            // A secret with method `none` is never sent, and post/basic
+            // without a secret sends nothing either: both combinations
+            // only fail later at the token endpoint, so reject them here.
+            let has_secret = wire.client_secret.as_ref().is_some_and(|s| !s.is_empty());
+            check_secret_auth(&wire.profile, auth_method, has_secret)?;
             clients.push(OperatorOAuthClient {
                 profile: wire.profile,
                 issuer: wire.issuer,
@@ -176,9 +219,7 @@ impl OperatorOAuthClientRegistry {
                 token_endpoint,
                 client_id: wire.client_id,
                 client_secret: wire.client_secret.map(SecretString::from),
-                token_endpoint_auth_method: wire
-                    .token_endpoint_auth_method
-                    .unwrap_or(TokenEndpointAuthMethod::None),
+                token_endpoint_auth_method: auth_method,
                 send_scopes: wire.send_scopes,
                 default_scopes: wire.default_scopes.filter(|s| !s.trim().is_empty()),
             });
@@ -372,6 +413,26 @@ mod tests {
         let half = r#"[{"profile":"a","issuer":"https://x.example.com","client_id":"1","authorization_endpoint":"https://x.example.com/auth"}]"#;
         assert!(OperatorOAuthClientRegistry::parse(half).is_err());
         assert!(OperatorOAuthClientRegistry::parse("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn registry_rejects_contradictory_secret_and_auth_method() {
+        // Secret but no auth method: the secret would never be sent.
+        let secret_without_method = r#"[{"profile":"a","issuer":"https://x.example.com","client_id":"1","client_secret":"s"}]"#;
+        assert!(OperatorOAuthClientRegistry::parse(secret_without_method).is_err());
+        // Post/basic without a secret: nothing to send.
+        for method in ["client_secret_post", "client_secret_basic"] {
+            let without_secret = format!(
+                r#"[{{"profile":"a","issuer":"https://x.example.com","client_id":"1","token_endpoint_auth_method":"{method}"}}]"#
+            );
+            assert!(
+                OperatorOAuthClientRegistry::parse(&without_secret).is_err(),
+                "{method} without a secret must be rejected"
+            );
+        }
+        // A public client (no secret, method none) still parses.
+        let public = r#"[{"profile":"a","issuer":"https://x.example.com","client_id":"1"}]"#;
+        assert!(OperatorOAuthClientRegistry::parse(public).is_ok());
     }
 
     #[test]
