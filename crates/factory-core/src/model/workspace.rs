@@ -51,7 +51,91 @@ pub struct RunEvent {
     pub seq: i64,
     pub run_id: RunId,
     pub task_id: Option<TaskId>,
-    pub event_type: String,
+    pub event_type: RunEventKind,
     pub payload_json: serde_json::Value,
     pub created_at: DateTime<Utc>,
+}
+
+/// Kind of a `RunEvent`. Serializes to the exact strings stored in
+/// `run_events.event_type` and returned by the API, so adding a variant
+/// requires a label everywhere downstream (web matches are exhaustive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RunEventKind {
+    RunCreated,
+    RunCompleted,
+    RunTimedOut,
+    TaskClaimed,
+    TaskFailed,
+    TaskRetryScheduled,
+    TaskRetryPromoted,
+    TaskLeaseExpired,
+    TaskOutcomeUnknown,
+    TaskQuarantined,
+    ApprovalRequested,
+    ApprovalGranted,
+    ApprovalRejected,
+    ApprovalTimedOut,
+    ArtifactCreated,
+    AttemptStarted,
+    SpendRecorded,
+    StepCompleted,
+}
+
+impl RunEventKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RunCreated => "RunCreated",
+            Self::RunCompleted => "RunCompleted",
+            Self::RunTimedOut => "RunTimedOut",
+            Self::TaskClaimed => "TaskClaimed",
+            Self::TaskFailed => "TaskFailed",
+            Self::TaskRetryScheduled => "TaskRetryScheduled",
+            Self::TaskRetryPromoted => "TaskRetryPromoted",
+            Self::TaskLeaseExpired => "TaskLeaseExpired",
+            Self::TaskOutcomeUnknown => "TaskOutcomeUnknown",
+            Self::TaskQuarantined => "TaskQuarantined",
+            Self::ApprovalRequested => "ApprovalRequested",
+            Self::ApprovalGranted => "ApprovalGranted",
+            Self::ApprovalRejected => "ApprovalRejected",
+            Self::ApprovalTimedOut => "ApprovalTimedOut",
+            Self::ArtifactCreated => "ArtifactCreated",
+            Self::AttemptStarted => "AttemptStarted",
+            Self::SpendRecorded => "SpendRecorded",
+            Self::StepCompleted => "StepCompleted",
+        }
+    }
+
+    /// Parses a stored `event_type` string. Every variant is produced by
+    /// the store, so an unknown value is corrupt data, not a new kind.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "RunCreated" => Some(Self::RunCreated),
+            "RunCompleted" => Some(Self::RunCompleted),
+            "RunTimedOut" => Some(Self::RunTimedOut),
+            "TaskClaimed" => Some(Self::TaskClaimed),
+            "TaskFailed" => Some(Self::TaskFailed),
+            "TaskRetryScheduled" => Some(Self::TaskRetryScheduled),
+            "TaskRetryPromoted" => Some(Self::TaskRetryPromoted),
+            "TaskLeaseExpired" => Some(Self::TaskLeaseExpired),
+            "TaskOutcomeUnknown" => Some(Self::TaskOutcomeUnknown),
+            "TaskQuarantined" => Some(Self::TaskQuarantined),
+            "ApprovalRequested" => Some(Self::ApprovalRequested),
+            "ApprovalGranted" => Some(Self::ApprovalGranted),
+            "ApprovalRejected" => Some(Self::ApprovalRejected),
+            "ApprovalTimedOut" => Some(Self::ApprovalTimedOut),
+            "ArtifactCreated" => Some(Self::ArtifactCreated),
+            "AttemptStarted" => Some(Self::AttemptStarted),
+            "SpendRecorded" => Some(Self::SpendRecorded),
+            "StepCompleted" => Some(Self::StepCompleted),
+            _ => None,
+        }
+    }
+
+    /// Terminal kinds end a run; every run-ending path emits exactly one.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::RunCompleted | Self::RunTimedOut)
+    }
 }

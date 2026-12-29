@@ -12,7 +12,8 @@ use factory_core::ids::{
 use factory_core::intake::RunWorkOrigin;
 use factory_core::llm_provider::LlmProviderKind;
 use factory_core::model::{
-    CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunCreator, RunLimits,
+    CostUsd, CreateRunRequest, IdempotencyPolicy, IdempotentOutcome, RunCreator, RunEventKind,
+    RunLimits,
     RunStatus, RunTarget, RunWorkflowSource, TaskStatus, WorkflowRun,
 };
 use factory_core::repository::WorkflowPolicy;
@@ -426,7 +427,7 @@ async fn seed_first_task_tx(
         tx,
         run.id,
         Some(task_id),
-        "RunCreated",
+        RunEventKind::RunCreated,
         serde_json::json!({ "workflow_name": run.workflow_name }),
         run.created_at,
     )

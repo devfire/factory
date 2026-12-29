@@ -4,7 +4,8 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RepositoryId, RunId, TaskId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, TaskStatus,
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotentOutcome, RunEventKind,
+    TaskStatus,
 };
 use factory_core::repository::RunAccess;
 
@@ -301,7 +302,7 @@ async fn advance_past_gate_tx(
                 "approval_id": approval.id,
                 "binding": approval.binding,
             }),
-            "ApprovalGranted",
+            RunEventKind::ApprovalGranted,
         ),
         ApprovalDecision::Reject { feedback } => (
             false,
@@ -309,7 +310,7 @@ async fn advance_past_gate_tx(
                 "approval_feedback": feedback,
                 "rejected_approval_id": approval.id,
             }),
-            "ApprovalRejected",
+            RunEventKind::ApprovalRejected,
         ),
     };
     let (next_state_name, next_policy) =

@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RevisionId, RunId, StateName, TaskId};
 use factory_core::model::{
-    ApprovalBinding, CostUsd, IdempotencyPolicy, RunLimits, RunStatus, TaskStatus,
+    ApprovalBinding, CostUsd, IdempotencyPolicy, RunEventKind, RunLimits, RunStatus, TaskStatus,
 };
 use factory_core::ports::{CompleteTaskTransition, NextRunAction};
 use factory_dsl::TaskErrorCode;
@@ -145,7 +145,7 @@ impl PgStore {
             &mut tx,
             run_id,
             Some(transition.fence.task_id),
-            "StepCompleted",
+            RunEventKind::StepCompleted,
             serde_json::json!({ "state_name": state_name }),
             now,
         )
@@ -431,7 +431,7 @@ async fn enter_approval_wait_tx(
         tx,
         run_id,
         Some(gate_task_id),
-        "ApprovalRequested",
+        RunEventKind::ApprovalRequested,
         serde_json::json!({
             "approval_id": approval_id,
             "plan_artifact_id": binding.plan_artifact_id,
@@ -459,7 +459,7 @@ async fn finish_run_tx(
         tx,
         run_id,
         Some(task_id),
-        "RunCompleted",
+        RunEventKind::RunCompleted,
         serde_json::json!({ "status": encode_run_status(status).0 }),
         now,
     )

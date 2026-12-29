@@ -1,7 +1,9 @@
 //! Template row types for run/task/event/artifact tables in the Web UI,
 //! plus the choice-decision summary rendered on task rows.
 
-use factory_core::model::{ArtifactSummary, RunEvent, RunSummary, TaskAttempt, WorkflowTask};
+use factory_core::model::{
+    ArtifactSummary, RunEvent, RunEventKind, RunSummary, TaskAttempt, WorkflowTask,
+};
 use factory_dsl::{ChoiceCondition, ChoiceState, StateDef, WorkflowDef};
 
 use super::common::fmt_ts;
@@ -214,7 +216,7 @@ impl From<&RunEvent> for EventRow {
     fn from(event: &RunEvent) -> Self {
         Self {
             seq: event.seq,
-            event_type: event.event_type.clone(),
+            event_type: event.event_type.as_str().to_owned(),
             created_at: event.created_at.to_rfc3339(),
             message: event
                 .payload_json
@@ -224,8 +226,12 @@ impl From<&RunEvent> for EventRow {
                 .to_owned(),
             payload_json: PreviewBlock::from_json(&event.payload_json, MAX_UI_EVENT_PREVIEW_BYTES),
             is_error: matches!(
-                event.event_type.as_str(),
-                "TaskFailed" | "TaskRetryScheduled" | "TaskLeaseExpired" | "TaskOutcomeUnknown"
+                event.event_type,
+                RunEventKind::TaskFailed
+                    | RunEventKind::TaskRetryScheduled
+                    | RunEventKind::TaskLeaseExpired
+                    | RunEventKind::TaskOutcomeUnknown
+                    | RunEventKind::TaskQuarantined
             ),
         }
     }
@@ -338,7 +344,7 @@ mod tests {
             seq,
             run_id: task.run_id,
             task_id: Some(task.id),
-            event_type: "TaskClaimed".to_owned(),
+            event_type: RunEventKind::TaskClaimed,
             payload_json: serde_json::json!({ "state_name": task.state_name.as_str() }),
             created_at: now,
         };

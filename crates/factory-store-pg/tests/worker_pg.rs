@@ -5,7 +5,8 @@ use factory_core::error::StoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, WorkerId};
 use factory_core::model::{
-    ApprovalDecision, ApprovalStatus, CostUsd, RetryPolicy, RunLimits, RunStatus, TaskStatus,
+    ApprovalDecision, ApprovalStatus, CostUsd, RetryPolicy, RunEventKind, RunLimits, RunStatus,
+    TaskStatus,
 };
 use factory_core::ports::{ArtifactStore, Clock, RunControlStore, RunQueryStore};
 use factory_core::worker::{Worker, WorkerConfig};
@@ -128,9 +129,9 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         RunStatus::Succeeded
     );
     let events = store.list_events(&auth, run.id, 0, 100).await.unwrap();
-    assert!(events.iter().any(|e| e.event_type == "ApprovalRejected"));
-    assert!(events.iter().any(|e| e.event_type == "ApprovalGranted"));
-    assert!(events.iter().any(|e| e.event_type == "RunCompleted"));
+    assert!(events.iter().any(|e| e.event_type == RunEventKind::ApprovalRejected));
+    assert!(events.iter().any(|e| e.event_type == RunEventKind::ApprovalGranted));
+    assert!(events.iter().any(|e| e.event_type == RunEventKind::RunCompleted));
 }
 
 #[sqlx::test(migrations = "./migrations")]

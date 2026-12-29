@@ -112,7 +112,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             seq: 1,
             run_id,
             task_id: Some(task_id),
-            event_type: "TaskCompleted".to_owned(),
+            event_type: factory_core::model::RunEventKind::StepCompleted,
             payload_json: serde_json::json!({ "blob": "e".repeat(256 * 1024) }),
             created_at: now,
         }],

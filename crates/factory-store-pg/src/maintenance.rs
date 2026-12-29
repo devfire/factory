@@ -3,7 +3,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{ApprovalId, RunId, TaskId};
-use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunStatus};
+use factory_core::model::{AttemptStatus, IdempotencyPolicy, RunEventKind, RunStatus};
 use factory_core::ports::SweepReport;
 use factory_dsl::TaskErrorCode;
 use uuid::Uuid;
@@ -158,8 +158,18 @@ impl PgStore {
                     &mut tx,
                     rid,
                     Some(tid),
-                    "TaskOutcomeUnknown",
+                    RunEventKind::TaskOutcomeUnknown,
                     serde_json::json!({}),
+                    now,
+                )
+                .await?;
+                // Terminal event: the run ended failed with the outcome unknown.
+                push_event_tx(
+                    &mut tx,
+                    rid,
+                    Some(tid),
+                    RunEventKind::RunCompleted,
+                    serde_json::json!({ "status": "failed" }),
                     now,
                 )
                 .await?;
@@ -169,7 +179,7 @@ impl PgStore {
                     &mut tx,
                     rid,
                     Some(tid),
-                    "TaskLeaseExpired",
+                    RunEventKind::TaskLeaseExpired,
                     serde_json::json!({"action": "requeued_ready"}),
                     now,
                 )
@@ -234,7 +244,7 @@ impl PgStore {
                 &mut tx,
                 rid,
                 Some(tid),
-                "TaskRetryPromoted",
+                RunEventKind::TaskRetryPromoted,
                 serde_json::json!({}),
                 now,
             )
@@ -315,8 +325,18 @@ impl PgStore {
                 &mut tx,
                 rid,
                 Some(tid),
-                "ApprovalTimedOut",
+                RunEventKind::ApprovalTimedOut,
                 serde_json::json!({"approval_id": aid}),
+                now,
+            )
+            .await?;
+            // Terminal event: the run ended timed out waiting for approval.
+            push_event_tx(
+                &mut tx,
+                rid,
+                Some(tid),
+                RunEventKind::RunTimedOut,
+                serde_json::json!({"reason": "approval_timed_out"}),
                 now,
             )
             .await?;
@@ -434,7 +454,7 @@ impl PgStore {
             &mut tx,
             rid,
             None,
-            "RunTimedOut",
+            RunEventKind::RunTimedOut,
             serde_json::json!({"reason": "wall_clock_deadline_exceeded"}),
             now,
         )

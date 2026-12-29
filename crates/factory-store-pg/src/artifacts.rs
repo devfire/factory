@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use factory_core::error::{DomainError, StoreError};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ArtifactId, RunId, TaskId};
-use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES};
+use factory_core::model::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES, RunEventKind};
 use factory_core::ports::{ArtifactSlice, ArtifactStore, NewArtifact, PutArtifactRequest};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -64,7 +64,7 @@ pub(crate) async fn insert_artifact_tx(
         tx,
         run_id,
         Some(task_id),
-        "ArtifactCreated",
+        RunEventKind::ArtifactCreated,
         serde_json::json!({
             "artifact_id": artifact.id(),
             "logical_path": artifact.logical_path().as_str(),

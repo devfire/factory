@@ -5,7 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{RunId, TaskId, WorkerId};
-use factory_core::model::{ClaimedTask, TaskStatus};
+use factory_core::model::{ClaimedTask, RunEventKind, TaskStatus};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -168,7 +168,7 @@ impl PgStore {
                 &mut tx,
                 run_id,
                 Some(task_id),
-                "TaskQuarantined",
+                RunEventKind::TaskQuarantined,
                 serde_json::json!({ "error": message }),
                 now,
             )
@@ -251,7 +251,7 @@ async fn lease_row_tx(
         tx,
         task.run_id,
         Some(task.id),
-        "TaskClaimed",
+        RunEventKind::TaskClaimed,
         serde_json::json!({
             "worker_id": worker_id.as_str(),
             "lease_epoch": new_epoch.as_i64(),

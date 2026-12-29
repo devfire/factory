@@ -361,7 +361,7 @@ impl From<RunEvent> for EventResponse {
             seq: e.seq,
             run_id: e.run_id.as_uuid(),
             task_id: e.task_id.map(|t| t.as_uuid()),
-            event_type: e.event_type,
+            event_type: e.event_type.as_str().to_owned(),
             payload_json: e.payload_json,
             created_at: e.created_at,
         }

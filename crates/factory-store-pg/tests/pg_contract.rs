@@ -12,7 +12,8 @@ use factory_core::model::{
     AttemptStatus, ClaimedTask, CostUsd, CreateRunRequest, RunLimits, RunStatus, RunWorkflowSource,
 };
 use factory_core::ports::{
-    ArtifactStore, CompleteTaskTransition, FinishAttemptRequest, LeaseFence, NewWorkspaceRevision,
+    ArtifactStore, CompleteTaskTransition, FailTaskTransition, FinishAttemptRequest, LeaseFence,
+    NewWorkspaceRevision,
     NextRunAction, PutArtifactRequest, RunControlStore, RunQueryStore, RunWorkerStore,
 };
 use factory_store_pg::PgStore;
@@ -257,6 +258,80 @@ async fn pg_concurrent_claim_skip_locked_and_fencing(pool: PgPool) {
     assert!(types.contains(&"ArtifactCreated"));
     assert!(types.contains(&"ApprovalRequested"));
     assert!(types.contains(&"ApprovalGranted"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_failed_task_emits_exactly_one_terminal_event(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let auth = test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+
+    let req = CreateRunRequest {
+        workflow: RunWorkflowSource::Inline {
+            workflow_name: "walking-skeleton".to_owned(),
+            workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+        },
+        target: factory_core::model::RunTarget::Url("/tmp/repo".to_owned()),
+        base_commit_sha: factory_core::ids::CommitSha::parse(
+            "abc1234000000000000000000000000000000000",
+        )
+        .unwrap(),
+        prompt: "Build feature".to_owned(),
+        verify_command: vec!["cargo".to_owned(), "test".to_owned()],
+        limits: RunLimits::default(),
+        llm_provider_ids: vec![],
+        mcp_server_ids: vec![],
+    };
+    let run = store
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("pg-terminal-1").unwrap(),
+            &req,
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let claimed = store
+        .claim_next_task(
+            &WorkerId::parse("worker-a").unwrap(),
+            Duration::from_secs(60),
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fail_task_fenced(
+            FailTaskTransition {
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: claimed.lease_owner.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                },
+                task_status: factory_core::model::TaskStatus::Failed,
+                error_code: "Boom".to_owned(),
+                message: "boom".to_owned().into(),
+                artifacts: Vec::new(),
+                active_seconds_delta: 1,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let events = store.list_events(&auth, run.id, 0, 100).await.unwrap();
+    let terminal: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type.is_terminal())
+        .collect();
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type.as_str(), "RunCompleted");
+    assert_eq!(
+        terminal[0].payload_json.get("status").and_then(|v| v.as_str()),
+        Some("failed")
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

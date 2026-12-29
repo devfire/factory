@@ -350,7 +350,7 @@ pub(crate) fn make_event(run_id: RunId, seq: i64, event_type: &str) -> RunEvent 
         seq,
         run_id,
         task_id: None,
-        event_type: event_type.to_owned(),
+        event_type: factory_core::model::RunEventKind::parse(event_type).unwrap(),
         payload_json: serde_json::json!({ "seq": seq }),
         created_at: FixedClock.now(),
     }

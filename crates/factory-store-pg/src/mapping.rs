@@ -9,7 +9,8 @@ use factory_core::ids::{
 use factory_core::intake::RunWorkOrigin;
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
-    IdempotencyPolicy, RunEvent, RunLimits, RunStatus, RunSummary, TaskStatus, WorkflowRun,
+    IdempotencyPolicy, RunEvent, RunEventKind, RunLimits, RunStatus, RunSummary, TaskStatus,
+    WorkflowRun,
     WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::ArtifactSlice;
@@ -404,15 +405,20 @@ pub(crate) struct EventRow {
 }
 
 impl EventRow {
-    pub(crate) fn into_domain(self) -> RunEvent {
-        RunEvent {
+    pub(crate) fn into_domain(self) -> Result<RunEvent, StoreError> {
+        let event_type = RunEventKind::parse(&self.event_type).ok_or_else(|| StoreError::Decode {
+            entity: "run_event",
+            message: format!("unknown event_type: {}", self.event_type),
+            source: None,
+        })?;
+        Ok(RunEvent {
             seq: self.seq,
             run_id: RunId::from_uuid(self.run_id),
             task_id: self.task_id.map(TaskId::from_uuid),
-            event_type: self.event_type,
+            event_type,
             payload_json: self.payload_json,
             created_at: self.created_at,
-        }
+        })
     }
 }
 

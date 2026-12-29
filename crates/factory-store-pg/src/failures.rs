@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::RunId;
-use factory_core::model::{RunStatus, TaskStatus};
+use factory_core::model::{RunEventKind, RunStatus, TaskStatus};
 use factory_core::ports::{FailTaskTransition, ScheduleRetryTransition};
 
 use crate::PgStore;
@@ -69,12 +69,24 @@ impl PgStore {
             &mut tx,
             run_id,
             Some(failure.fence.task_id),
-            "TaskFailed",
+            RunEventKind::TaskFailed,
             serde_json::json!({
                 "task_status": failure.task_status.as_db_str(),
                 "error_code": failure.error_code,
                 "message": failure.message.as_str(),
             }),
+            now,
+        )
+        .await?;
+
+        // Terminal event: the run ended failed, so stream consumers must
+        // not wait for a RunCompleted that would never come.
+        push_event_tx(
+            &mut tx,
+            run_id,
+            Some(failure.fence.task_id),
+            RunEventKind::RunCompleted,
+            serde_json::json!({ "status": "failed" }),
             now,
         )
         .await?;
@@ -132,7 +144,7 @@ impl PgStore {
                 &mut tx,
                 run_id,
                 Some(task_id),
-                "TaskFailed",
+                RunEventKind::TaskFailed,
                 serde_json::json!({
                     "task_status": task_status.as_db_str(),
                     "error_code": retry.error_code,
@@ -147,7 +159,7 @@ impl PgStore {
                 &mut tx,
                 run_id,
                 Some(task_id),
-                "TaskRetryScheduled",
+                RunEventKind::TaskRetryScheduled,
                 serde_json::json!({
                     "next_run_at": retry.next_run_at,
                     "error_code": retry.error_code,

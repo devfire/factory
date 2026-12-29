@@ -3,7 +3,9 @@ use factory_core::error::StoreError;
 use factory_core::events::ChangeEvent;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, StateName, TaskId};
 use factory_core::intake::WorkItemStatus;
-use factory_core::model::{IdempotencyPolicy, IdempotentOutcome, RunStatus, TaskStatus};
+use factory_core::model::{
+    IdempotencyPolicy, IdempotentOutcome, RunEventKind, RunStatus, TaskStatus,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -175,7 +177,7 @@ pub(crate) async fn push_event_tx(
     tx: &mut Transaction<'_, Postgres>,
     run_id: RunId,
     task_id: Option<TaskId>,
-    event_type: &str,
+    event_type: RunEventKind,
     payload_json: serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
@@ -206,7 +208,7 @@ pub(crate) async fn push_event_tx(
     .bind(seq)
     .bind(run_id.as_uuid())
     .bind(task_id.map(|t| t.as_uuid()))
-    .bind(event_type)
+    .bind(event_type.as_str())
     .bind(payload_json)
     .bind(now)
     .execute(&mut **tx)

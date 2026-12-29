@@ -26,7 +26,11 @@ pub struct SseEventsQuery {
 /// `change` event that tells the page to refetch the run fragment.
 pub(super) fn frame(run_id: RunId, item: RunStreamItem) -> Option<Event> {
     let (seq, name, data) = match item {
-        RunStreamItem::Event(ev) => (ev.seq, ev.event_type, ev.payload_json),
+        RunStreamItem::Event(ev) => (
+            ev.seq,
+            ev.event_type.as_str().to_owned(),
+            ev.payload_json,
+        ),
         RunStreamItem::BatchEnd { seq, event_type } => (
             seq,
             "change".to_owned(),
@@ -109,7 +113,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(
             vec![],
-            vec![make_event(run_id, 1, "run_started")],
+            vec![make_event(run_id, 1, "RunCreated")],
         ));
         let (sse, body, auth) =
             build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
@@ -120,7 +124,7 @@ mod tests {
             // Simulate the run appending its final event and becoming terminal
             // after `list_events` has already snapshotted batch 1.
             st.finish_during_first_list_events =
-                Some((run_id, make_event(run_id, 2, "run_succeeded")));
+                Some((run_id, make_event(run_id, 2, "RunCompleted")));
         }
 
         // The notification the appending transaction would send. It arrives
@@ -136,11 +140,11 @@ mod tests {
         driver.await.unwrap();
 
         assert!(
-            output.contains("event: run_started"),
+            output.contains("event: RunCreated"),
             "missing first event: {output}"
         );
         assert!(
-            output.contains("event: run_succeeded"),
+            output.contains("event: RunCompleted"),
             "final event dropped when run finished mid-batch: {output}"
         );
         assert!(
@@ -156,7 +160,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let total = i64::from(RUN_STREAM_BATCH_LIMIT) + 5;
         let events: Vec<RunEvent> = (1..=total)
-            .map(|seq| make_event(run_id, seq, "step_logged"))
+            .map(|seq| make_event(run_id, seq, "StepCompleted"))
             .collect();
         let store = Arc::new(FakeStore::new(vec![], events));
         let (sse, body, auth) =
@@ -188,7 +192,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(
             vec![],
-            vec![make_event(run_id, 1, "run_started")],
+            vec![make_event(run_id, 1, "RunCreated")],
         ));
         let (sse, mut body, auth) =
             build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
@@ -201,7 +205,7 @@ mod tests {
 
         let driver = tokio::spawn(drive_run_events(sse, run_id, 0));
 
-        // Read initial batch (`run_started` + `change`) so the stream parks.
+        // Read initial batch (`RunCreated` + `change`) so the stream parks.
         let mut buf = String::new();
         while !buf.contains("event: change") {
             let chunk = body.next().await.unwrap().unwrap();
@@ -211,7 +215,7 @@ mod tests {
         // Mutate store WITHOUT publishing any ChangeEvent (simulating a dead LISTEN).
         {
             let mut st = store.state.lock().unwrap();
-            st.events.push(make_event(run_id, 2, "run_succeeded"));
+            st.events.push(make_event(run_id, 2, "RunCompleted"));
             st.runs[0].status = RunStatus::Succeeded;
         }
 
@@ -225,7 +229,7 @@ mod tests {
         driver.await.unwrap();
 
         assert!(
-            buf.contains("event: run_succeeded"),
+            buf.contains("event: RunCompleted"),
             "missed resync event: {buf}"
         );
         assert!(
@@ -241,7 +245,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let store = Arc::new(FakeStore::new(
             vec![],
-            vec![make_event(run_id, 1, "run_succeeded")],
+            vec![make_event(run_id, 1, "RunCompleted")],
         ));
         let (sse, body, auth) =
             build_run_loop(store.clone(), &bus, cancel.clone(), run_id, Duration::ZERO).await;
@@ -257,7 +261,7 @@ mod tests {
         driver.await.unwrap();
 
         assert!(
-            output.contains("event: run_succeeded"),
+            output.contains("event: RunCompleted"),
             "missing event after retry: {output}"
         );
         assert!(

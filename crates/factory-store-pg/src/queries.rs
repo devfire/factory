@@ -254,7 +254,7 @@ impl PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(rows.into_iter().map(EventRow::into_domain).collect())
+        rows.into_iter().map(EventRow::into_domain).collect()
     }
 
     pub(crate) async fn list_recent_events_impl(
@@ -276,6 +276,6 @@ impl PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(rows.into_iter().rev().map(EventRow::into_domain).collect())
+        rows.into_iter().rev().map(EventRow::into_domain).collect()
     }
 }

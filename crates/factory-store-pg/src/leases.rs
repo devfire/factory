@@ -10,7 +10,8 @@ use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, ExternalExecutionId, LeaseEpoch, RunId, TaskId, WorkerId};
 use factory_core::model::{
-    AttemptErrorKind, AttemptKind, AttemptStatus, RunLimits, RunStatus, TaskAttempt, TaskStatus,
+    AttemptErrorKind, AttemptKind, AttemptStatus, RunEventKind, RunLimits, RunStatus, TaskAttempt,
+    TaskStatus,
 };
 use factory_core::ports::FinishAttemptRequest;
 use factory_dsl::TaskErrorCode;
@@ -116,12 +117,23 @@ impl PgStore {
                 &mut tx,
                 run_id,
                 Some(task_id),
-                "TaskFailed",
+                RunEventKind::TaskFailed,
                 serde_json::json!({
                     "task_status": TaskStatus::Failed.as_db_str(),
                     "error_code": TaskErrorCode::BudgetExceeded.name(),
                     "message": reason,
                 }),
+                now,
+            )
+            .await?;
+
+            // Terminal event: the run ended failed on the budget.
+            push_event_tx(
+                &mut tx,
+                run_id,
+                Some(task_id),
+                RunEventKind::RunCompleted,
+                serde_json::json!({ "status": "failed" }),
                 now,
             )
             .await?;
@@ -158,7 +170,7 @@ impl PgStore {
             &mut tx,
             run_id,
             Some(task_id),
-            "AttemptStarted",
+            RunEventKind::AttemptStarted,
             serde_json::json!({
                 "attempt_id": attempt_id.as_uuid(),
                 "attempt_number": attempt_num_i32,

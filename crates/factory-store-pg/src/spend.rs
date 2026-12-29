@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use factory_core::error::StoreError;
 use factory_core::ids::{AttemptId, RunId, TaskId};
-use factory_core::model::CostUsd;
+use factory_core::model::{CostUsd, RunEventKind};
 use uuid::Uuid;
 
 use crate::PgStore;
@@ -92,7 +92,7 @@ impl PgStore {
             &mut tx,
             RunId::from_uuid(run_id),
             Some(TaskId::from_uuid(task_id)),
-            "SpendRecorded",
+            RunEventKind::SpendRecorded,
             serde_json::json!({ "cost_usd_micros": cost_usd.as_micros() }),
             now,
         )

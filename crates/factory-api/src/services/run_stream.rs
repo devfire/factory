@@ -150,7 +150,7 @@ pub async fn drive_run_events(mut stream: StreamLoop<RunStreamItem>, id: RunId, 
         let mut last_event: Option<(i64, String)> = None;
         for event in events {
             cursor = event.seq;
-            last_event = Some((event.seq, event.event_type.clone()));
+            last_event = Some((event.seq, event.event_type.as_str().to_owned()));
             if !stream.send(RunStreamItem::Event(event)).await {
                 return;
             }

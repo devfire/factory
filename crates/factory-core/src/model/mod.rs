@@ -36,4 +36,6 @@ pub use workflow::{
     WorkflowDetail, WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary,
     validate_workflow_description,
 };
-pub use workspace::{Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES, RunEvent, WorkspaceRevision};
+pub use workspace::{
+    Artifact, ArtifactSummary, MAX_ARTIFACT_BYTES, RunEvent, RunEventKind, WorkspaceRevision,
+};

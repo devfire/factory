@@ -2,7 +2,7 @@ use super::layout::{RenderMode, build_graph};
 use super::{MAX_STAGE_EVENTS, Stage, StageEvent, attach_events};
 use chrono::{TimeZone, Utc};
 use factory_core::ids::{RunId, TaskId};
-use factory_core::model::{RunEvent, TaskStatus};
+use factory_core::model::{RunEvent, RunEventKind, TaskStatus};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -16,7 +16,7 @@ fn event(
         seq,
         run_id: RunId::from_uuid(Uuid::from_u128(1)),
         task_id,
-        event_type: event_type.to_owned(),
+        event_type: RunEventKind::parse(event_type).unwrap(),
         payload_json: payload,
         created_at: Utc.timestamp_opt(0, 0).unwrap(),
     }
@@ -227,6 +227,26 @@ fn events_map_to_stages_by_task_payload_and_run_fallbacks() {
     assert_eq!(failed.label, "Failed");
     assert_eq!(failed.detail, "boom");
     assert_eq!(failed.tone, "bad");
+}
+
+#[test]
+fn failed_run_completed_event_is_not_shown_as_success() {
+    let failed = StageEvent::new(&event(
+        1,
+        None,
+        "RunCompleted",
+        serde_json::json!({ "status": "failed" }),
+    ));
+    assert_eq!(failed.label, "Run failed");
+    assert_eq!(failed.tone, "bad");
+    let succeeded = StageEvent::new(&event(
+        2,
+        None,
+        "RunCompleted",
+        serde_json::json!({ "status": "succeeded" }),
+    ));
+    assert_eq!(succeeded.label, "Run completed");
+    assert_eq!(succeeded.tone, "ok");
 }
 
 #[test]

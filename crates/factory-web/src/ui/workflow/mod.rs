@@ -5,7 +5,9 @@ mod routing;
 mod tests;
 
 use factory_core::ids::TaskId;
-use factory_core::model::{RunEvent, RunStatus, TaskStatus, WorkflowRun, WorkflowTask};
+use factory_core::model::{
+    RunEvent, RunEventKind, RunStatus, TaskStatus, WorkflowRun, WorkflowTask,
+};
 use factory_dsl::WorkflowDef;
 use std::collections::HashMap;
 
@@ -113,23 +115,38 @@ pub(super) struct StageEvent {
 
 impl StageEvent {
     pub(super) fn new(event: &RunEvent) -> Self {
-        let (label, tone): (String, &'static str) = match event.event_type.as_str() {
-            "TaskClaimed" => ("Claimed".into(), "run"),
-            "StepCompleted" => ("Completed".into(), "ok"),
-            "TaskFailed" => ("Failed".into(), "bad"),
-            "TaskRetryScheduled" => ("Retry scheduled".into(), "warn"),
-            "TaskRetryPromoted" => ("Retry promoted".into(), "warn"),
-            "TaskLeaseExpired" => ("Lease expired".into(), "bad"),
-            "TaskOutcomeUnknown" => ("Outcome unknown".into(), "bad"),
-            "ApprovalRequested" => ("Approval requested".into(), "run"),
-            "ApprovalGranted" => ("Approved".into(), "ok"),
-            "ApprovalRejected" => ("Rejected".into(), "bad"),
-            "ApprovalTimedOut" => ("Approval timed out".into(), "warn"),
-            "RunCreated" => ("Run created".into(), "run"),
-            "RunCompleted" => ("Run completed".into(), "ok"),
-            "RunTimedOut" => ("Run timed out".into(), "bad"),
-            "ArtifactCreated" => ("Artifact".into(), "run"),
-            other => (other.to_owned(), "run"),
+        // The tone of a terminal event comes from its final status, not
+        // from the kind: a failed run must never render as a green
+        // "Run completed".
+        let (label, tone): (String, &'static str) = match event.event_type {
+            RunEventKind::TaskClaimed => ("Claimed".into(), "run"),
+            RunEventKind::StepCompleted => ("Completed".into(), "ok"),
+            RunEventKind::TaskFailed => ("Failed".into(), "bad"),
+            RunEventKind::TaskRetryScheduled => ("Retry scheduled".into(), "warn"),
+            RunEventKind::TaskRetryPromoted => ("Retry promoted".into(), "warn"),
+            RunEventKind::TaskLeaseExpired => ("Lease expired".into(), "bad"),
+            RunEventKind::TaskOutcomeUnknown => ("Outcome unknown".into(), "bad"),
+            RunEventKind::TaskQuarantined => ("Quarantined".into(), "bad"),
+            RunEventKind::ApprovalRequested => ("Approval requested".into(), "run"),
+            RunEventKind::ApprovalGranted => ("Approved".into(), "ok"),
+            RunEventKind::ApprovalRejected => ("Rejected".into(), "bad"),
+            RunEventKind::ApprovalTimedOut => ("Approval timed out".into(), "warn"),
+            RunEventKind::RunCreated => ("Run created".into(), "run"),
+            RunEventKind::RunCompleted => match event
+                .payload_json
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("succeeded") => ("Run completed".into(), "ok"),
+                Some("failed") => ("Run failed".into(), "bad"),
+                Some("cancelled") => ("Run cancelled".into(), "bad"),
+                Some("timed_out") => ("Run timed out".into(), "bad"),
+                _ => ("Run completed".into(), "run"),
+            },
+            RunEventKind::RunTimedOut => ("Run timed out".into(), "bad"),
+            RunEventKind::ArtifactCreated => ("Artifact".into(), "run"),
+            RunEventKind::AttemptStarted => ("Attempt started".into(), "run"),
+            RunEventKind::SpendRecorded => ("Spend recorded".into(), "run"),
         };
         // First human-readable payload field wins; ids/hashes stay out of the strip.
         let detail = [
@@ -194,11 +211,26 @@ pub(super) fn attach_events(
                     .and_then(|task_id| task_stage.get(task_id).copied())
                     .and_then(|name| by_name(stages, name))
             })
-            .or_else(|| match event.event_type.as_str() {
-                "RunCreated" => Some(0),
-                "RunCompleted" | "RunTimedOut" => Some(last_active),
-                kind if kind.starts_with("Approval") => gate,
-                _ => None,
+            .or_else(|| match event.event_type {
+                RunEventKind::RunCreated => Some(0),
+                kind if kind.is_terminal() => Some(last_active),
+                RunEventKind::ApprovalRequested
+                | RunEventKind::ApprovalGranted
+                | RunEventKind::ApprovalRejected
+                | RunEventKind::ApprovalTimedOut => gate,
+                RunEventKind::RunCompleted
+                | RunEventKind::RunTimedOut
+                | RunEventKind::TaskClaimed
+                | RunEventKind::TaskFailed
+                | RunEventKind::TaskRetryScheduled
+                | RunEventKind::TaskRetryPromoted
+                | RunEventKind::TaskLeaseExpired
+                | RunEventKind::TaskOutcomeUnknown
+                | RunEventKind::TaskQuarantined
+                | RunEventKind::ArtifactCreated
+                | RunEventKind::AttemptStarted
+                | RunEventKind::SpendRecorded
+                | RunEventKind::StepCompleted => None,
             });
         if let Some(bucket) = index.and_then(|index| buckets.get_mut(index)) {
             bucket.push(StageEvent::new(event));
