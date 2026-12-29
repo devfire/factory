@@ -61,7 +61,7 @@ pub async fn callback(
         Ok(context) => context,
         Err(res) => return res,
     };
-    let (code, oauth_state) = match query.into_code_and_state() {
+    let (code, oauth_state, iss) = match query.into_code_state_and_iss() {
         Ok(pair) => pair,
         Err(res) => return res,
     };
@@ -70,7 +70,16 @@ pub async fn callback(
         Ok(origin) => origin,
         Err(res) => return res,
     };
-    match mcp_connect::complete(&state.api, &context, &code, &oauth_state, &origin).await {
+    match mcp_connect::complete(
+        &state.api,
+        &context,
+        &code,
+        &oauth_state,
+        iss.as_deref(),
+        &origin,
+    )
+    .await
+    {
         Ok(()) => Redirect::to("/ui/mcp-servers").into_response(),
         Err(err) => error_page(err),
     }

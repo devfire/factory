@@ -10,7 +10,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::McpServerId;
 use factory_core::llm_crypto::{SecretEncryption, canonical_mcp_aad};
 use factory_core::mcp::{
-    McpAuthMode, McpOAuthSecretBundle, NewMcpOAuthRequest, StoreMcpOAuthTokens,
+    McpAuthMode, McpOAuthMetadata, McpOAuthSecretBundle, NewMcpOAuthRequest, StoreMcpOAuthTokens,
 };
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
@@ -158,6 +158,7 @@ pub async fn complete(
     auth: &AuthContext,
     code: &str,
     oauth_state: &str,
+    iss: Option<&str>,
     origin: &Url,
 ) -> Result<(), ApiError> {
     let (oauth, sealer) = configured(state)?;
@@ -170,6 +171,7 @@ pub async fn complete(
         .ok_or_else(|| {
             ApiError::bad_request("this connect link is unknown, expired, or not yours")
         })?;
+    check_callback_iss(&consumed.oauth_metadata, iss)?;
     let profile = consumed
         .oauth_metadata
         .client_profile
@@ -222,4 +224,52 @@ pub async fn complete(
         .store_mcp_oauth_tokens(auth, consumed.mcp_server_id, &tokens, now)
         .await?;
     Ok(())
+}
+
+/// RFC 9207 mix-up defense (issue #309): the callback's `iss`, when the AS
+/// sends one, must equal the issuer recorded at discovery; an AS that
+/// advertised support must send one. Nothing is exchanged unless this passes.
+/// # Errors
+/// `400` when the reported issuer differs or a supported one is missing.
+fn check_callback_iss(metadata: &McpOAuthMetadata, iss: Option<&str>) -> Result<(), ApiError> {
+    match iss {
+        Some(reported) if Some(reported) != metadata.issuer.as_deref() => Err(
+            ApiError::bad_request("the authorization server reported a different issuer"),
+        ),
+        None if metadata.authorization_response_iss_parameter_supported == Some(true) => Err(
+            ApiError::bad_request("the authorization server did not report its issuer"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(iss_supported: Option<bool>) -> McpOAuthMetadata {
+        McpOAuthMetadata {
+            issuer: Some("https://auth.example".to_owned()),
+            resource: None,
+            authorization_endpoint: None,
+            token_endpoint: None,
+            registration_endpoint: None,
+            client_id: None,
+            client_profile: None,
+            token_endpoint_auth_method: None,
+            scopes_requested: None,
+            scopes_granted: None,
+            authorization_response_iss_parameter_supported: iss_supported,
+        }
+    }
+
+    #[test]
+    fn callback_iss_must_match_recorded_issuer() {
+        assert!(check_callback_iss(&metadata(None), Some("https://auth.example")).is_ok());
+        assert!(check_callback_iss(&metadata(None), Some("https://attacker.example")).is_err());
+        assert!(check_callback_iss(&metadata(Some(true)), None).is_err());
+        assert!(check_callback_iss(&metadata(Some(true)), Some("https://auth.example")).is_ok());
+        assert!(check_callback_iss(&metadata(Some(false)), None).is_ok());
+        assert!(check_callback_iss(&metadata(None), None).is_ok());
+    }
 }

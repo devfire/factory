@@ -206,6 +206,8 @@ pub struct McpOAuthMetadata {
     pub token_endpoint_auth_method: Option<String>,
     pub scopes_requested: Option<String>,
     pub scopes_granted: Option<String>,
+    /// From AS metadata (RFC 9207): true refuses a callback without iss.
+    pub authorization_response_iss_parameter_supported: Option<bool>,
 }
 
 /// OAuth token bundle sealed at rest. Redacted `Debug`, no `Clone`/`Display`/`Serialize`.

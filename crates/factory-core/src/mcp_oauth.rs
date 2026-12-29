@@ -191,12 +191,6 @@ impl OperatorOAuthClientRegistry {
         self.clients.iter().find(|c| c.profile == profile)
     }
 
-    /// Verbatim issuer match — never normalized.
-    #[must_use]
-    pub fn by_issuer(&self, issuer: &str) -> Option<&OperatorOAuthClient> {
-        self.clients.iter().find(|c| c.issuer == issuer)
-    }
-
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.clients.is_empty()
@@ -366,8 +360,6 @@ mod tests {
     #[test]
     fn registry_verbatim_issuer_and_redacted_debug() {
         let reg = OperatorOAuthClientRegistry::parse(JSON).unwrap();
-        assert!(reg.by_issuer("https://github.com/login/oauth").is_some());
-        assert!(reg.by_issuer("https://github.com").is_none());
         assert!(reg.by_profile("github").is_some());
         let dbg = format!("{:?}", reg.by_profile("github").unwrap());
         assert!(!dbg.contains("super-secret"), "{dbg}");

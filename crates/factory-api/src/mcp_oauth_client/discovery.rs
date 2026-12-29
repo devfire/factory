@@ -1,9 +1,7 @@
 //! RFC 9728 PRM + RFC 8414/OIDC discovery with operator-profile short-circuit.
 
 use factory_core::mcp::McpEndpointUrl;
-use factory_core::mcp_oauth::{
-    OperatorOAuthClient, OperatorOAuthClientRegistry, resolve_oauth_scopes,
-};
+use factory_core::mcp_oauth::{OperatorOAuthClient, resolve_oauth_scopes};
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
@@ -21,6 +19,8 @@ pub struct McpOAuthPlan {
     /// Operator profile name when a profile supplied the client; `None` for DCR.
     pub operator_profile: Option<String>,
     pub client_id: Option<String>,
+    /// RFC 9207 support reported by the AS metadata, if discovery saw it.
+    pub authorization_response_iss_parameter_supported: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +42,9 @@ struct AsMetadata {
     code_challenge_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     scopes_supported: Option<Vec<String>>,
+    /// RFC 9207: whether the AS returns an iss parameter on the callback.
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: Option<bool>,
 }
 
 fn well_known_url(base: &Url, kind: &str) -> Url {
@@ -188,27 +191,20 @@ async fn fetch_as_metadata(
 /// Resolve the OAuth plan for an MCP endpoint.
 ///
 /// `explicit_profile` is the server row's `oauth_client_profile` looked up by the
-/// caller; when `None`, a profile may still auto-match a PRM-advertised issuer
-/// verbatim. Strict binding: an explicit profile whose issuer is not in the
+/// caller; when `None`, no operator profile applies (issue #309: a server's own
+/// PRM may not select one — an operator profile only ever comes from admin
+/// configuration). Strict binding: an explicit profile whose issuer is not in the
 /// PRM's `authorization_servers` (verbatim) fails closed.
 ///
 /// # Errors
 /// Returns [`McpOAuthError`] on resource/issuer mismatch, missing S256, or transport failure.
 pub async fn resolve_mcp_oauth_plan(
     client: &McpOAuthHttpClient,
-    registry: &OperatorOAuthClientRegistry,
     endpoint: &McpEndpointUrl,
     explicit_profile: Option<&OperatorOAuthClient>,
     server_scopes: Option<&str>,
 ) -> Result<McpOAuthPlan, McpOAuthError> {
-    resolve_plan_inner(
-        client,
-        registry,
-        endpoint.url(),
-        explicit_profile,
-        server_scopes,
-    )
-    .await
+    resolve_plan_inner(client, endpoint.url(), explicit_profile, server_scopes).await
 }
 
 /// URL variant of [`resolve_mcp_oauth_plan`] for callers that already validated
@@ -217,17 +213,15 @@ pub async fn resolve_mcp_oauth_plan(
 /// Same as [`resolve_mcp_oauth_plan`].
 pub async fn resolve_mcp_oauth_plan_for_url(
     client: &McpOAuthHttpClient,
-    registry: &OperatorOAuthClientRegistry,
     endpoint: &Url,
     explicit_profile: Option<&OperatorOAuthClient>,
     server_scopes: Option<&str>,
 ) -> Result<McpOAuthPlan, McpOAuthError> {
-    resolve_plan_inner(client, registry, endpoint, explicit_profile, server_scopes).await
+    resolve_plan_inner(client, endpoint, explicit_profile, server_scopes).await
 }
 
 pub(crate) async fn resolve_plan_inner(
     client: &McpOAuthHttpClient,
-    registry: &OperatorOAuthClientRegistry,
     endpoint: &Url,
     explicit_profile: Option<&OperatorOAuthClient>,
     server_scopes: Option<&str>,
@@ -247,17 +241,9 @@ pub(crate) async fn resolve_plan_inner(
         )));
     }
 
-    // Auto-match by verbatim issuer when no explicit profile.
-    let auto_profile: Option<&OperatorOAuthClient> = if explicit_profile.is_none() {
-        prm.as_ref().and_then(|p| {
-            p.authorization_servers
-                .iter()
-                .find_map(|iss| registry.by_issuer(iss))
-        })
-    } else {
-        None
-    };
-    let profile = explicit_profile.or(auto_profile);
+    // No auto-matching (issue #309): the PRM must never grant an operator
+    // profile; only the admin's oauth_client_profile names one.
+    let profile = explicit_profile;
 
     let resource = prm
         .as_ref()
@@ -279,6 +265,7 @@ pub(crate) async fn resolve_plan_inner(
             scopes,
             operator_profile: Some(p.profile.clone()),
             client_id: Some(p.client_id.clone()),
+            authorization_response_iss_parameter_supported: None,
         });
     }
 
@@ -307,5 +294,7 @@ pub(crate) async fn resolve_plan_inner(
         scopes,
         operator_profile: profile.map(|p| p.profile.clone()),
         client_id: profile.map(|p| p.client_id.clone()),
+        authorization_response_iss_parameter_supported: meta
+            .authorization_response_iss_parameter_supported,
     })
 }

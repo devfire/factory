@@ -69,6 +69,7 @@ pub(crate) async fn callback_session(
 pub struct ProviderCallback {
     code: Option<String>,
     state: Option<String>,
+    iss: Option<String>,
 }
 
 impl ProviderCallback {
@@ -78,6 +79,17 @@ impl ProviderCallback {
             return Err((StatusCode::BAD_REQUEST, "Missing code or state.").into_response());
         };
         Ok((code, state))
+    }
+
+    /// The `(code, state, iss)` triple for flows that verify the responding
+    /// authorization server (RFC 9207; issue #309).
+    pub(crate) fn into_code_state_and_iss(
+        self,
+    ) -> Result<(String, String, Option<String>), Response> {
+        let (Some(code), Some(state)) = (self.code, self.state) else {
+            return Err((StatusCode::BAD_REQUEST, "Missing code or state.").into_response());
+        };
+        Ok((code, state, self.iss))
     }
 }
 

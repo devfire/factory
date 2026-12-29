@@ -169,7 +169,6 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         }
         let plan = resolve_mcp_oauth_plan(
             &self.client,
-            &self.registry,
             &server.endpoint_url,
             profile,
             server.oauth_scopes.as_deref(),
@@ -222,6 +221,8 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
                 token_endpoint_auth_method: auth_method,
                 scopes_requested: plan.scopes,
                 scopes_granted: None,
+                authorization_response_iss_parameter_supported: plan
+                    .authorization_response_iss_parameter_supported,
             },
         })
     }
