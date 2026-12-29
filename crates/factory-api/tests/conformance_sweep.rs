@@ -36,13 +36,14 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Refusals that only an existing resource provokes; the scenarios cover them.
-const NEEDS_A_RESOURCE: [(&str, u16); 9] = [
+const NEEDS_A_RESOURCE: [(&str, u16); 10] = [
     // Only a `workflow_id` filter names something that can be missing.
     ("stream_runs", 404),
     ("switch_tenant", 403),
     ("resolve_repository_ref", 403),
     ("create_run", 403),
     ("decide_approval", 403),
+    ("cancel_run", 403),
     ("create_work_item", 403),
     ("update_work_item", 403),
     ("cancel_work_item", 403),

@@ -388,6 +388,15 @@ enum Commands {
         api: ApiClientArgs,
         run_id: Uuid,
     },
+    /// Cancel an active workflow run via the control-plane API.
+    Cancel {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        run_id: Uuid,
+        /// Client idempotency key (pass explicitly in resumable CI/automation).
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
     /// Print the latest generated plan.md artifact for a run via the control-plane API.
     ///
     /// Control characters are shown escaped when stdout is a terminal.
@@ -615,6 +624,11 @@ async fn run() -> Result<()> {
         }
         Commands::Run { api, args } => client_cmds::cmd_run(&api, args).await,
         Commands::Status { api, run_id } => client_cmds::cmd_status(&api, run_id).await,
+        Commands::Cancel {
+            api,
+            run_id,
+            idempotency_key,
+        } => client_cmds::cmd_cancel_run(&api, run_id, idempotency_key).await,
         Commands::Plan { api, run_id, raw } => client_cmds::cmd_plan(&api, run_id, raw).await,
         Commands::Approve {
             api,

@@ -54,6 +54,25 @@ pub trait RunControlStore: Send + Sync + 'static {
         decision: &ApprovalDecision,
         now: DateTime<Utc>,
     ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError>;
+
+    /// Atomically cancels an active run under
+    /// `(cancel_run:{tenant_id}:{user_id}:{run_id}, key)`: pending
+    /// approvals and non-terminal tasks become `cancelled`, running
+    /// attempts become `cancelled`, and active leases are fenced by
+    /// clearing their owner/expiry and bumping `lease_epoch`, so the
+    /// lease heartbeater stops harness work on its next renewal.
+    /// Recorded spend is retained. A run outside `auth.tenant_id`
+    /// behaves as if it did not exist; a repository's `run_access`
+    /// gates who may cancel its runs. An already-cancelled run returns
+    /// as-is, while any other terminal status is `InvalidTransition`,
+    /// so racing completion yields exactly one terminal state.
+    async fn cancel_run_idempotent(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        run_id: RunId,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError>;
 }
 
 /// Keyset cursor for run lists ordered by `created_at DESC, id DESC`:

@@ -22,6 +22,7 @@ mod queries;
 mod queue_stats;
 mod repositories;
 mod retry;
+mod run_cancel;
 mod runs;
 mod skills;
 mod spend;

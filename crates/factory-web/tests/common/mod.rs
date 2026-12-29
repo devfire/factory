@@ -73,6 +73,16 @@ impl RunControlStore for FixtureStore {
     ) -> Result<IdempotentOutcome<ApprovalRequest>, RunStoreError> {
         unimplemented!()
     }
+
+    async fn cancel_run_idempotent(
+        &self,
+        _: &AuthContext,
+        _: &IdempotencyKey,
+        _: RunId,
+        _: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
+        unimplemented!()
+    }
 }
 
 #[async_trait]

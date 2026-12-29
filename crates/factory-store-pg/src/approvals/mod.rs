@@ -166,7 +166,7 @@ async fn check_reviewer_may_decide_tx(
 /// The `run_access` of a run's repository, in the decision transaction.
 /// A missing row fails closed: archived repositories keep their row, so a
 /// run with a repository id should always find it.
-async fn run_access_for_repository_tx(
+pub(crate) async fn run_access_for_repository_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: uuid::Uuid,
     repository_id: RepositoryId,

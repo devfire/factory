@@ -433,6 +433,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                 )
                 .ui_route("/ui/runs/{run_id}", get(ui::run_detail))
                 .ui_route("/ui/runs/{run_id}/decision", post(ui::decide_approval))
+                .ui_route("/ui/runs/{run_id}/cancel", post(ui::cancel_run))
                 .with_state(web_state)
                 .merge(tenant_switch_route),
             origin_policy.clone(),

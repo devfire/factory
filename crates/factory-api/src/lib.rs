@@ -266,6 +266,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         ))
         .routes(routes!(repositories::resolve_repository_ref))
         .routes(routes!(runs::get_run_detail))
+        .routes(routes!(runs::cancel_run))
         .routes(routes!(runs::list_events))
         .routes(routes!(runs::stream_events))
         .routes(routes!(runs::stream_output))

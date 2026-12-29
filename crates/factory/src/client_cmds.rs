@@ -300,6 +300,20 @@ pub(crate) async fn cmd_plan(api: &ApiClientArgs, run_id: Uuid, raw: bool) -> Re
     Ok(())
 }
 
+pub(crate) async fn cmd_cancel_run(
+    api: &ApiClientArgs,
+    run_id: Uuid,
+    idempotency_key: Option<String>,
+) -> Result<()> {
+    let client = build_client(api)?;
+    let key = resolve_idempotency_key(idempotency_key, "cancel")?;
+    let run = client
+        .cancel_run(run_id, &key)
+        .await
+        .context("failed to cancel run")?;
+    print_json(&run)
+}
+
 pub(crate) async fn cmd_decide_approval(
     api: &ApiClientArgs,
     run_id: Uuid,

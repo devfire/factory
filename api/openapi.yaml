@@ -3915,6 +3915,112 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/runs/{run_id}/cancel":
+    post:
+      tags:
+      - runs
+      summary: Cancel an active workflow run idempotently under `(principal, Idempotency-Key)`.
+      description: |-
+        Pending approvals and tasks are cancelled and active leases are fenced in the
+        same transaction, so a worker stops its harness work on its next lease
+        renewal. Cancelling an already-cancelled run succeeds again; cancelling a
+        run that reached any other terminal state is refused with `409`.
+
+        A caller the run's repository excludes through its run access is refused
+        with `403`. The caller identity is always derived from the authenticated
+        Bearer principal.
+      operationId: cancel_run
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        description: >-
+          Client-generated idempotency key scoped per authenticated principal (1..=128
+          printable ASCII, no spaces)
+        required: true
+        schema:
+          type: string
+          maxLength: 128
+          minLength: 1
+          pattern: ^[!-~]{1,128}$
+      responses:
+        "200":
+          description: Workflow run cancelled, or cancellation replayed
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunResponse"
+        "400":
+          description: Bad request or missing Idempotency-Key
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not permitted to cancel runs against this repository
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: >-
+            Run already reached another terminal state, idempotency payload conflict, or
+            request in progress
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait while the same idempotency key is still in progress
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/runs/{run_id}/events":
     get:
       tags:
@@ -8030,6 +8136,7 @@ components:
       - approved
       - rejected
       - timed_out
+      - cancelled
     ArtifactListResponse:
       type: object
       description: Response body for `GET /v1/runs/{run_id}/artifacts`.

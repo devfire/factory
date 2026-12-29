@@ -94,6 +94,29 @@ impl RunService {
         Ok(self.runs.get_run(auth, id).await?)
     }
 
+    /// Cancels an active run under `(principal, key)`, or replays the
+    /// earlier cancellation. An already-cancelled run succeeds again;
+    /// any other terminal status is a `409`. Only a fresh cancellation
+    /// (not a replay) is counted.
+    pub async fn cancel(
+        &self,
+        auth: &AuthContext,
+        key: &IdempotencyKey,
+        run_id: RunId,
+    ) -> Result<WorkflowRun, ApiError> {
+        let outcome = self
+            .control
+            .cancel_run_idempotent(auth, key, run_id, self.clock.now())
+            .await?;
+        Ok(match outcome {
+            IdempotentOutcome::Created(run) => {
+                metrics::counter!("factory_runs_cancelled_total").increment(1);
+                run
+            }
+            IdempotentOutcome::Replayed(run) => run,
+        })
+    }
+
     pub async fn list(
         &self,
         auth: &AuthContext,

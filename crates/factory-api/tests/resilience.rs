@@ -10,7 +10,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use common::delay_store::DelayStore;
 use factory_api::client::{ClientError, ClientRetryPolicy, FactoryClient};
-use factory_api::dto::{ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse};
+use factory_api::dto::{
+    ArtifactListResponse, CreateRunApiRequest, EventListResponse, RunResponse, RunStatusResponse,
+};
 use factory_api::error::ProblemDetails;
 use factory_api::middleware::{handle_tower_error, request_id_middleware};
 use factory_api::{ApiConfig, ApiState, ApiStateDeps, ServeError, serve_with_graceful_shutdown};
@@ -885,6 +887,74 @@ async fn client_treats_404_after_a_retryable_delete_attempt_as_success() {
     )
     .unwrap();
     client.delete_skill(skill_id).await.unwrap();
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn cancel_run_endpoint_is_idempotent(pool: PgPool) {
+    let store = common::pg_store(pool);
+    let router = common::build_router(common::api_state_pg(store, false).await);
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "repo_url": "ssh://git@github.com/org/repo.git",
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "prompt": "cancel me",
+        "verify_command": ["true"],
+        "workflow_name": "walking-skeleton",
+        "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml"),
+    }))
+    .unwrap();
+    let created = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/runs")
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "cancel-http-create")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let run: RunResponse =
+        serde_json::from_slice(&to_bytes(created.into_body(), 64 * 1024).await.unwrap()).unwrap();
+
+    // First cancel and its replay both answer 200 with the cancelled run.
+    for key in ["cancel-http-1", "cancel-http-1", "cancel-http-2"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/runs/{}/cancel", run.id))
+                    .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                    .header("idempotency-key", key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "key {key}");
+        let cancelled: RunResponse =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(cancelled.id, run.id);
+        assert!(matches!(cancelled.status, RunStatusResponse::Cancelled));
+    }
+
+    // Without the idempotency key the request is a 400.
+    let no_key = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/runs/{}/cancel", run.id))
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_key.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

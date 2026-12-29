@@ -288,6 +288,32 @@ impl FactoryClient {
         self.get_json(&format!("v1/runs/{run_id}")).await
     }
 
+    /// Cancels a run via `POST /v1/runs/{run_id}/cancel` under `idempotency_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Api`] or [`ClientError::UnexpectedStatus`] for a non-success
+    /// response (for example `404` for an unknown run, or `409` when the run already
+    /// reached another terminal state) from `POST /v1/runs/{run_id}/cancel`,
+    /// [`ClientError::Transport`] on request failure, [`ClientError::ResponseTooLarge`] or
+    /// [`ClientError::Decode`] for an oversized or undecodable body,
+    /// [`ClientError::InvalidUrl`] if the endpoint URL cannot be joined, or
+    /// [`ClientError::DeadlineExceeded`] if the overall deadline expires during retries.
+    pub async fn cancel_run(
+        &self,
+        run_id: Uuid,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<RunResponse, ClientError> {
+        let path = format!("v1/runs/{run_id}/cancel");
+        self.request_json(
+            reqwest::Method::POST,
+            &path,
+            Some(idempotency_key),
+            None::<&()>,
+        )
+        .await
+    }
+
     /// Fetches the plan via `GET /v1/runs/{run_id}/plan`.
     ///
     /// # Errors

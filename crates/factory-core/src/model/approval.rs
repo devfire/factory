@@ -19,6 +19,7 @@ pub enum ApprovalStatus {
     Approved,
     Rejected,
     TimedOut,
+    Cancelled,
 }
 
 db_enum!(ApprovalStatus, kind = "approval_status" {
@@ -26,6 +27,7 @@ db_enum!(ApprovalStatus, kind = "approval_status" {
     Approved => "approved",
     Rejected => "rejected",
     TimedOut => "timed_out",
+    Cancelled => "cancelled",
 });
 
 /// Decision submitted by an approver.

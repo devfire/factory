@@ -63,6 +63,7 @@ struct RunTemplate {
     approval_id: String,
     approval_status: Option<ApprovalStatus>,
     can_decide: bool,
+    can_cancel: bool,
     approval_plan_sha256: String,
     approval_workflow_sha256: String,
     approval_workflow_revision: Option<u32>,
@@ -263,6 +264,9 @@ pub async fn run_detail(
         },
         None => true,
     };
+    // Cancellation is gated by the same run access in the store; the
+    // button is only offered while the run can still be cancelled.
+    let can_cancel = can_decide && !run.status.is_terminal();
     render_html(&RunTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
@@ -278,6 +282,7 @@ pub async fn run_detail(
         approval_id: approval.as_ref().map_or_default(|req| req.id.to_string()),
         approval_status: approval.as_ref().map(|req| req.status),
         can_decide,
+        can_cancel,
         approval_plan_sha256: approval
             .as_ref()
             .map_or_default(|req| req.binding.plan_sha256.as_str().to_owned()),
@@ -345,6 +350,40 @@ fn ui_decision_idempotency_key(
     };
     IdempotencyKey::parse(&format!("ui-approval-{approval_id}-{label}"))
         .map_err(|_| internal_error("failed to generate idempotency key"))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiCancelForm {
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+/// Cancels the run from its detail page.
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF failure or any error of
+/// [`RunService::cancel`](factory_api::services::runs::RunService::cancel).
+pub async fn cancel_run(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(csrf): Extension<CsrfToken>,
+    Path(run_id): Path<Uuid>,
+    Form(form): Form<UiCancelForm>,
+) -> Result<Redirect, ApiError> {
+    require_csrf(&csrf, Some(&form.csrf_token))?;
+    // An HTML form cannot carry an `Idempotency-Key`, so derive one from
+    // the run: a double submit (or a retried post) replays the first
+    // cancellation instead of erroring on the second.
+    let key = IdempotencyKey::parse(&format!("ui-run-cancel-{run_id}"))
+        .map_err(|_| internal_error("failed to generate idempotency key"))?;
+    state
+        .api
+        .runs()
+        .cancel(&auth, &key, RunId::from_uuid(run_id))
+        .await?;
+    Ok(Redirect::to(&format!("/ui/runs/{run_id}")))
 }
 
 /// Records the decision of the run page's approval form.

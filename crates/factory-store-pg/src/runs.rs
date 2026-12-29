@@ -112,6 +112,17 @@ impl RunControlStore for PgStore {
         )
         .await
     }
+
+    async fn cancel_run_idempotent(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        run_id: RunId,
+        now: DateTime<Utc>,
+    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
+        self.cancel_run_idempotent_inner(auth, idempotency_key, run_id, now)
+            .await
+    }
 }
 
 impl PgStore {

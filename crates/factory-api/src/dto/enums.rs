@@ -101,6 +101,7 @@ wire_enum!(
         Approved => "approved",
         Rejected => "rejected",
         TimedOut => "timed_out",
+        Cancelled => "cancelled",
     }
 );
 

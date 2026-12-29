@@ -130,6 +130,46 @@ pub async fn list_runs(
     }))
 }
 
+/// Cancel an active workflow run idempotently under `(principal, Idempotency-Key)`.
+///
+/// Pending approvals and tasks are cancelled and active leases are fenced in the
+/// same transaction, so a worker stops its harness work on its next lease
+/// renewal. Cancelling an already-cancelled run succeeds again; cancelling a
+/// run that reached any other terminal state is refused with `409`.
+///
+/// A caller the run's repository excludes through its run access is refused
+/// with `403`. The caller identity is always derived from the authenticated
+/// Bearer principal.
+#[utoipa::path(
+    post,
+    path = "/v1/runs/{run_id}/cancel",
+    tag = "runs",
+    security(("bearer" = [])),
+    params(
+        ("run_id" = Uuid, Path, description = "Workflow run UUID"),
+        ("Idempotency-Key" = String, Header, description = "Client-generated idempotency key scoped per authenticated principal (1..=128 printable ASCII, no spaces)", min_length = 1, max_length = 128, pattern = "^[!-~]{1,128}$")
+    ),
+    responses(
+        (status = 200, description = "Workflow run cancelled, or cancellation replayed", body = RunResponse),
+        (status = 400, description = "Bad request or missing Idempotency-Key", body = ProblemDetails),
+        (status = 403, description = "Not permitted to cancel runs against this repository", body = ProblemDetails),
+        (status = 404, description = "Workflow run not found", body = ProblemDetails),
+        (status = 409, description = "Run already reached another terminal state, idempotency payload conflict, or request in progress", body = ProblemDetails),
+    )
+)]
+pub async fn cancel_run(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    IdempotencyKeyHeader(key): IdempotencyKeyHeader,
+) -> Result<Json<RunResponse>, ApiError> {
+    let run = state
+        .runs()
+        .cancel(&auth, &key, RunId::from_uuid(run_id))
+        .await?;
+    Ok(Json(run.into()))
+}
+
 /// Fetch a workflow run together with its tasks and latest approval gate.
 #[utoipa::path(
     get,

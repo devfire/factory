@@ -30,7 +30,7 @@ pub use mcp_servers::{
 pub use repositories::{
     disconnect_connection, list_repositories, register_repositories, remove_repository,
 };
-pub use run_detail::{UiDecisionForm, decide_approval, run_detail};
+pub use run_detail::{UiDecisionForm, cancel_run, decide_approval, run_detail};
 pub use run_start::{UiCreateRunForm, create_run, run_new};
 pub use runs::index;
 pub use schedules::{create_schedule, delete_schedule, list_schedules, set_schedule_enabled};
