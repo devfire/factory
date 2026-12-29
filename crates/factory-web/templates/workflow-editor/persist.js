@@ -1,7 +1,7 @@
   // Dirty state is a comparison with the saved content, not a record of edits, so
   // that undoing or retyping a change counts as no change.
   const canon = v => JSON.stringify(v, (_, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x);
-  const posOf = name => S.layout.nodes[name] || { x: 20, y: 20 }; // renderCanvas's default
+  const posOf = name => S.layout.nodes[name] || { x: 20, y: 20 }; // defensive: missing cards are placed in restoreDraft
   const content = () => ({
     yaml: S.yaml, def: canon(S.def), description: S.description,
     nodes: Object.fromEntries(Object.keys(S.def.states || {}).map(n => [n, { ...posOf(n) }])),
@@ -42,6 +42,10 @@
   };
 
   function restoreDraft() {
+    // A stored layout may lack a state (e.g. added by a later revision); give
+    // it the same free spot renderCanvas would, before recording `saved`, so
+    // opening the workflow does not immediately read as unsaved (#330 §6).
+    for (const [name, st] of Object.entries(S.def.states || {})) S.layout.nodes[name] ||= freeSpot(estimateHeight(st));
     saved = content();
     try {
       const d = JSON.parse(sessionStorage.getItem(slot) || 'null');
