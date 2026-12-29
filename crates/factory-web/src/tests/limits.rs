@@ -235,6 +235,34 @@ fn assert_security_and_request_id(headers: &axum::http::HeaderMap) {
 }
 
 #[tokio::test]
+async fn skills_sign_in_page_carries_security_headers() {
+    let (app, _api_state) = mounted_test_app(test_store(), Arc::new(FakeClock::new()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui/skills")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(res.headers().get(&CSP_HEADER).unwrap(), STRICT_UI_CSP);
+    assert_eq!(
+        res.headers().get(&X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        res.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+        "DENY"
+    );
+}
+
+#[tokio::test]
 async fn cross_origin_login_posts_do_not_spend_rate_limit_budget() {
     let store = Arc::new(InMemoryIdentityStore::new());
     let clock = Arc::new(FakeClock::new());

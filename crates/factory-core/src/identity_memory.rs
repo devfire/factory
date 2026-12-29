@@ -68,6 +68,7 @@ pub(crate) struct Inner {
     pub(crate) device_codes: HashMap<String, DeviceRec>,
     pub(crate) audit: Vec<MembershipAuditEvent>,
     pub(crate) resolve_session_failures: usize,
+    pub(crate) revoke_session_failures: usize,
 }
 
 #[derive(Clone)]
@@ -155,6 +156,17 @@ impl InMemoryIdentityStore {
     #[allow(clippy::unwrap_used)]
     pub fn fail_next_resolve_sessions(&self, count: usize) {
         self.inner.lock().unwrap().resolve_session_failures = count;
+    }
+
+    /// Makes the next `count` `revoke_session` calls fail like an
+    /// unreachable backend.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the store lock is poisoned.
+    #[allow(clippy::unwrap_used)]
+    pub fn fail_next_revoke_sessions(&self, count: usize) {
+        self.inner.lock().unwrap().revoke_session_failures = count;
     }
 
     fn memberships_of(inner: &Inner, user_id: Uuid) -> Vec<TenantMembershipInfo> {
@@ -409,6 +421,10 @@ impl IdentityStore for InMemoryIdentityStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
+        if inner.revoke_session_failures > 0 {
+            inner.revoke_session_failures -= 1;
+            return Err(backend("injected revoke_session failure"));
+        }
         if let Some(rec) = inner.sessions.get_mut(token_sha256.as_str()) {
             rec.revoked_at = Some(now);
         }

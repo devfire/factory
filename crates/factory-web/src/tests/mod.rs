@@ -568,6 +568,69 @@ async fn session_survives_across_pods_and_rejects_revocation_or_expiry() {
     assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn session_store_error_is_503_not_signed_out() {
+    let store = test_store();
+    store.fail_next_resolve_sessions(1);
+    let app = test_app_with(store, Arc::new(FakeClock::new()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header(header::COOKIE, browser_cookie())
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem["type"], "urn:factory:error:service-unavailable");
+}
+
+#[tokio::test]
+async fn failed_logout_revoke_is_503_not_success() {
+    let store = test_store();
+    store.fail_next_revoke_sessions(1);
+    let app = test_app_with(store, Arc::new(FakeClock::new()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui/logout")
+                .header(header::COOKIE, browser_cookie())
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(format!(
+                    "csrf_token={}",
+                    session_csrf()
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        res.headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"),
+        "session cookie must still be cleared"
+    );
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body.contains("may still be active"),
+        "expected unconfirmed sign-out message, got: {body:.200}"
+    );
+}
+
 #[test]
 fn ui_route_accepts_only_browser_paths() {
     for path in ["/ui", "/ui/anything", "/", "/auth/device"] {

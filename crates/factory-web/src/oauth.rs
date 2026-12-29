@@ -13,7 +13,8 @@ use serde::Deserialize;
 
 use crate::auth::{
     AUTH_REQUEST_TTL_SECS, AuthState, append_cookie, authenticate_request,
-    clear_state_cookie_value, csrf_token_for, render_login, safe_next, start_session,
+    clear_state_cookie_value, csrf_token_for, render_login, safe_next, session_store_unavailable,
+    start_session,
     state_cookie_value, tokens_match, verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
@@ -221,7 +222,11 @@ pub async fn device_page(
     headers: HeaderMap,
     Query(query): Query<DevicePageQuery>,
 ) -> Response {
-    let Some((context, seed)) = authenticate_request(&headers, &auth).await else {
+    let resolved = match authenticate_request(&headers, &auth).await {
+        Ok(resolved) => resolved,
+        Err(err) => return session_store_unavailable(&err),
+    };
+    let Some((context, seed)) = resolved else {
         // Preserve the approval destination (incl. the CLI's user code)
         // through sign-in; dropping it stranded approved logins on `/ui`.
         let destination = match query.user_code.as_deref() {
@@ -283,7 +288,11 @@ pub async fn device_approve(
     headers: HeaderMap,
     Form(form): Form<DeviceApproveForm>,
 ) -> Response {
-    let Some((context, seed)) = authenticate_request(&headers, &auth).await else {
+    let resolved = match authenticate_request(&headers, &auth).await {
+        Ok(resolved) => resolved,
+        Err(err) => return session_store_unavailable(&err),
+    };
+    let Some((context, seed)) = resolved else {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };
     if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {

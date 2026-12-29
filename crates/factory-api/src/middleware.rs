@@ -208,6 +208,14 @@ fn bucket_key(ip: IpAddr) -> String {
     }
 }
 
+/// Parses one `X-Forwarded-For` entry: a bare IP, or `ip:port` /
+/// `[ip6]:port` as some proxies append.
+fn parse_forwarded_ip(part: &str) -> Option<IpAddr> {
+    part.parse::<IpAddr>()
+        .ok()
+        .or_else(|| part.parse::<std::net::SocketAddr>().ok().map(|addr| addr.ip()))
+}
+
 /// Resolves the client's rate-limit key (see [`bucket_key`]). The TCP peer is
 /// authoritative:
 /// `X-Forwarded-For` is only consulted when the peer is inside a configured
@@ -229,20 +237,28 @@ fn client_ip(req: &Request, trusted_proxy_cidrs: &[IpCidr]) -> String {
     {
         return bucket_key(peer);
     }
-    let forwarded: Vec<IpAddr> = req
+    let forwarded: Vec<Option<IpAddr>> = req
         .headers()
         .get_all("x-forwarded-for")
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(parse_forwarded_ip)
         .collect();
-    for ip in forwarded.iter().rev() {
-        if !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(ip)) {
-            return bucket_key(*ip);
+    for entry in forwarded.iter().rev() {
+        match entry {
+            Some(ip) if !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(ip)) => {
+                return bucket_key(*ip);
+            }
+            Some(_) => {}
+            // An entry added by the proxy that does not parse must not be
+            // skipped for one the client wrote: fall back to the peer.
+            None => return bucket_key(peer),
         }
     }
-    bucket_key(forwarded.first().copied().unwrap_or(peer))
+    bucket_key(forwarded.first().copied().flatten().unwrap_or(peer))
 }
 
 #[cfg(test)]
@@ -367,6 +383,19 @@ mod tests {
         );
         // All hops trusted: the leftmost address is the client.
         assert_eq!(client_ip(&req("10.0.0.3, 10.0.0.2"), &trusted), "10.0.0.3");
+        // Proxies that append a port: the port is stripped, not the entry.
+        assert_eq!(client_ip(&req("203.0.113.9:51234"), &trusted), "203.0.113.9");
+        assert_eq!(
+            client_ip(&req("203.0.113.9, 10.0.0.2:8443"), &trusted),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            client_ip(&req("[2001:db8:1:2::1]:443"), &trusted),
+            "2001:db8:1:2::/64"
+        );
+        // An unparsable entry added by the proxy must not be skipped for
+        // one the client wrote: fall back to the peer.
+        assert_eq!(client_ip(&req("203.0.113.9, not-an-ip"), &trusted), "10.0.0.1");
     }
 
     #[test]

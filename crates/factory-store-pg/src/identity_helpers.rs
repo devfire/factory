@@ -102,6 +102,21 @@ pub(crate) async fn lock_identity(
     Ok(())
 }
 
+/// Serializes session rotation and revocation for one user until the
+/// transaction ends: a rotation must not slip a fresh session past a
+/// concurrent revoke of the same user.
+pub(crate) async fn lock_user(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<(), StoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("user\u{1f}{user_id}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 /// Finds or creates the user for (`provider`, `subject`), updating the
 /// login snapshot when `login` is `Some`. Caller holds a transaction.
 pub(crate) async fn ensure_identity(

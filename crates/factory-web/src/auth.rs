@@ -350,24 +350,30 @@ pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
 pub(crate) async fn authenticate_request(
     headers: &HeaderMap,
     auth: &AuthState,
-) -> Option<(AuthContext, String)> {
-    let session_id = cookie_session_id(headers)?;
+) -> Result<Option<(AuthContext, String)>, factory_core::error::StoreError> {
+    let Some(session_id) = cookie_session_id(headers) else {
+        return Ok(None);
+    };
     let token_sha256 = hash_session_token(&session_id);
     let now = auth.clock.now();
-    let record = match auth
+    let Some(record) = auth
         .identity_store
         .resolve_session(&token_sha256, now)
-        .await
-    {
-        Ok(Some(record)) => record,
-        Ok(None) => return None,
-        Err(err) => {
-            tracing::warn!(error = %err, "ui session lookup failed; failing closed");
-            return None;
-        }
+        .await?
+    else {
+        return Ok(None);
     };
-    (record.kind == SessionKind::Browser)
-        .then(|| (record.context(), token_sha256.as_str().to_owned()))
+    Ok((record.kind == SessionKind::Browser)
+        .then(|| (record.context(), token_sha256.as_str().to_owned())))
+}
+
+/// A session-store outage is not a sign-out: answer 503 so page fetches
+/// retry it instead of concluding the session is gone.
+pub(crate) fn session_store_unavailable(
+    err: &factory_core::error::StoreError,
+) -> Response {
+    tracing::error!(error = %err, "ui session lookup failed");
+    ApiError::service_unavailable("session lookup failed; try again").into_response()
 }
 
 /// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.
@@ -386,8 +392,10 @@ pub async fn login_page(
     Query(query): Query<LoginQuery>,
 ) -> Response {
     let next = safe_next(query.next.as_deref());
-    if authenticate_request(&headers, &auth).await.is_some() {
-        return Redirect::to(&next).into_response();
+    match authenticate_request(&headers, &auth).await {
+        Ok(Some(_)) => return Redirect::to(&next).into_response(),
+        Ok(None) => {}
+        Err(err) => return session_store_unavailable(&err),
     }
     render_login(
         &auth,
@@ -490,12 +498,17 @@ pub async fn logout(
     headers: HeaderMap,
     Form(form): Form<LogoutForm>,
 ) -> Response {
-    let Some((_, seed)) = authenticate_request(&headers, &auth).await else {
-        return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
+    let seed = match authenticate_request(&headers, &auth).await {
+        Ok(Some((_, seed))) => seed,
+        Ok(None) => {
+            return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
+        }
+        Err(err) => return session_store_unavailable(&err),
     };
     if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {
         return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
     }
+    let mut revoke_failed = false;
     if let Some(session_id) = cookie_session_id(&headers)
         && let Err(err) = auth
             .identity_store
@@ -503,11 +516,22 @@ pub async fn logout(
             .await
     {
         tracing::warn!(error = %err, "failed to revoke ui session in store");
+        revoke_failed = true;
     }
     let secure = auth
         .origin_policy()
         .request_is_https(&headers, crate::origin::connect_peer(peer));
-    let mut res = Redirect::to("/ui/login").into_response();
+    // The cookie is cleared either way, but a failed revoke must not be
+    // reported as a successful sign-out: the session may still be active.
+    let mut res = if revoke_failed {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-out could not be confirmed: the session may still be active. Try again.",
+        )
+            .into_response()
+    } else {
+        Redirect::to("/ui/login").into_response()
+    };
     if let Ok(cookie) = HeaderValue::try_from(session_cookie_value("", secure, None)) {
         res.headers_mut().insert(header::SET_COOKIE, cookie);
     }
@@ -643,8 +667,10 @@ pub async fn require_ui_auth(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let resolved = authenticate_request(req.headers(), &auth).await;
-
+    let resolved = match authenticate_request(req.headers(), &auth).await {
+        Ok(resolved) => resolved,
+        Err(err) => return session_store_unavailable(&err),
+    };
     let Some((context, seed)) = resolved else {
         // Script assets, the SSE stream, and non-browser clients get a bare
         // 401; only genuine page loads get the in-page login screen (no Accept

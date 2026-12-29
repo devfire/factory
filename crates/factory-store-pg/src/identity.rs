@@ -16,7 +16,7 @@ use crate::db::{map_sqlx_err, purge_expired_rows};
 
 use crate::identity_helpers::{
     DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, MembershipSource, ResolvedRow, backend,
-    ensure_identity, insert_membership_audit, insert_session, parse_kind, parse_role,
+    ensure_identity, insert_membership_audit, insert_session, lock_user, parse_kind, parse_role,
     revoke_all_user_access, revoke_tenant_access, sync_login_in_tx, upsert_membership,
 };
 
@@ -99,6 +99,9 @@ impl IdentityStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Serialize with a concurrent revoke of this user's sessions: a
+        // rotation must not insert a session the revoke already passed.
+        lock_user(&mut tx, new_session.user_id).await?;
         // A password reset updates this row before revoking sessions; waiting
         // for it keeps the rotated session from outliving the reset.
         sqlx::query("SELECT 1 FROM local_credentials WHERE user_id = $1 FOR SHARE")
@@ -436,6 +439,9 @@ impl IdentityStore for PgStore {
             });
         }
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        // Serialize with a concurrent rotation of this user's sessions (see
+        // `rotate_session`) so the UPDATE below cannot miss a fresh one.
+        lock_user(&mut tx, target_user_id).await?;
         // Re-check admin against current membership, not the session snapshot.
         let actor_role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2",

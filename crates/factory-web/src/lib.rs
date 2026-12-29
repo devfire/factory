@@ -456,7 +456,7 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     // would reject valid 90–128 KiB skills with 413. They are kept out of
     // `ui_routes` so the tighter limit never applies to them; the decoded
     // 128 KiB cap is enforced again by `parse_skill_markdown`.
-    let skill_routes = with_observability_and_security(
+    let skill_routes = with_observability_layers(
         with_capacity_limits(
             with_skill_post_guards(
                 Router::new()
@@ -479,11 +479,16 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
             authenticated_pool.clone(),
             Some(request_timeout),
         ),
-        origin_policy.clone(),
     )
     .route_layer(axum_mw::from_fn_with_state(
         auth_state,
         auth::require_ui_auth,
+    ))
+    // Outermost, like the UI routes: the 401 sign-in page carries the
+    // security headers instead of bypassing them.
+    .route_layer(axum_mw::from_fn_with_state(
+        origin_policy.clone(),
+        security_headers_middleware,
     ));
 
     let misc_routes = Router::new().ui_route("/", get(|| async { Redirect::to("/ui") }));

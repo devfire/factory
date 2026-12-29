@@ -11,7 +11,9 @@ use factory_core::identity::AuthContext;
 use serde::Deserialize;
 use url::Url;
 
-use crate::auth::{AuthState, authenticate_request, csrf_token_for, tokens_match};
+use crate::auth::{
+    AuthState, authenticate_request, csrf_token_for, session_store_unavailable, tokens_match,
+};
 use crate::origin::{MaybeConnectInfo, connect_peer};
 
 /// State of the browser half of a connect flow that `factory-api` runs.
@@ -33,7 +35,11 @@ pub(crate) async fn require_admin_form(
     csrf_token: &str,
     action: &str,
 ) -> Result<AuthContext, Response> {
-    let Some((context, seed)) = authenticate_request(headers, auth).await else {
+    let resolved = match authenticate_request(headers, auth).await {
+        Ok(resolved) => resolved,
+        Err(err) => return Err(session_store_unavailable(&err)),
+    };
+    let Some((context, seed)) = resolved else {
         return Err((StatusCode::UNAUTHORIZED, "Unauthorized").into_response());
     };
     if !tokens_match(&csrf_token_for(&seed), csrf_token) {
@@ -51,17 +57,16 @@ pub(crate) async fn callback_session(
     auth: &AuthState,
     headers: &HeaderMap,
 ) -> Result<AuthContext, Response> {
-    authenticate_request(headers, auth)
-        .await
-        .map(|(context, _)| context)
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                "Sign in to Factory as the user who started this connect, then open the link \
-                 again.",
-            )
-                .into_response()
-        })
+    match authenticate_request(headers, auth).await {
+        Ok(Some((context, _))) => Ok(context),
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            "Sign in to Factory as the user who started this connect, then open the link \
+             again.",
+        )
+            .into_response()),
+        Err(err) => Err(session_store_unavailable(&err)),
+    }
 }
 
 /// The query of a provider callback.
