@@ -41,6 +41,10 @@ pub enum DeviceTokenOutcome {
     Expired,
     Consumed,
     InvalidGrant,
+    /// The server or a proxy failed temporarily (RFC 8628
+    /// `temporarily_unavailable`/`server_error`, a 502/503/504 page, or a
+    /// connect/timeout error). Keep polling with a longer interval.
+    Temporary,
 }
 
 impl FactoryClient {
@@ -69,8 +73,9 @@ impl FactoryClient {
 
     /// Polls `POST /auth/device/token` once. The polling states of RFC 8628
     /// are mapped onto [`DeviceTokenOutcome`] instead of [`ClientError`];
-    /// non-JSON proxy error pages (e.g. HTML 502/503) surface as
-    /// [`ClientError::UnexpectedStatus`] and the entire send + body read is
+    /// temporary failures (RFC 8628 `temporarily_unavailable`/`server_error`,
+    /// non-JSON proxy 502/503/504 pages, connect/timeout errors) surface as
+    /// [`DeviceTokenOutcome::Temporary`]. The entire send + body read is
     /// bounded by `policy.overall_deadline`.
     ///
     /// # Errors
@@ -85,7 +90,15 @@ impl FactoryClient {
         let request = DeviceTokenRequest {
             device_code: device_code.to_owned(),
         };
-        let (status, bytes) = self.post_device(&url, &request).await?;
+        let (status, bytes) = match self.post_device(&url, &request).await {
+            Ok(pair) => pair,
+            Err(ClientError::Transport(err))
+                if err.is_connect() || err.is_timeout() =>
+            {
+                return Ok(DeviceTokenOutcome::Temporary);
+            }
+            Err(error) => return Err(error),
+        };
         if status.is_success() {
             let ok: DeviceTokenResponse = serde_json::from_slice(&bytes)?;
             return Ok(DeviceTokenOutcome::Authorized {
@@ -103,10 +116,17 @@ impl FactoryClient {
                 DeviceErrorCode::ExpiredToken => return Ok(DeviceTokenOutcome::Expired),
                 DeviceErrorCode::Consumed => return Ok(DeviceTokenOutcome::Consumed),
                 DeviceErrorCode::InvalidGrant => return Ok(DeviceTokenOutcome::InvalidGrant),
-                DeviceErrorCode::InvalidRequest
-                | DeviceErrorCode::ServerError
-                | DeviceErrorCode::TemporarilyUnavailable => {}
+                DeviceErrorCode::ServerError | DeviceErrorCode::TemporarilyUnavailable => {
+                    return Ok(DeviceTokenOutcome::Temporary);
+                }
+                DeviceErrorCode::InvalidRequest => {}
             }
+        }
+        if matches!(
+            status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            return Ok(DeviceTokenOutcome::Temporary);
         }
         Err(device_failure(status, &url, &bytes))
     }
@@ -226,7 +246,6 @@ mod tests {
 
     use chrono::Utc;
     use factory_core::model::MAX_ARTIFACT_BYTES;
-    use reqwest::StatusCode;
     use secrecy::SecretString;
     use uuid::Uuid;
     use wiremock::matchers::{method, path};
@@ -236,7 +255,7 @@ mod tests {
     use crate::client_auth::DeviceTokenOutcome;
 
     #[tokio::test]
-    async fn device_token_poll_surfaces_non_json_proxy_error_as_unexpected_status() {
+    async fn device_token_poll_surfaces_non_json_proxy_error_as_temporary() {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/auth/device/token"))
@@ -249,17 +268,10 @@ mod tests {
             .await;
 
         let client = FactoryClient::anonymous(&mock.uri()).unwrap();
-        let err = client.device_token_poll("dev-code").await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ClientError::UnexpectedStatus {
-                    status: StatusCode::BAD_GATEWAY,
-                    ..
-                }
-            ),
-            "expected UnexpectedStatus(502), got: {err:?}"
-        );
+        assert!(matches!(
+            client.device_token_poll("dev-code").await.unwrap(),
+            DeviceTokenOutcome::Temporary
+        ));
     }
 
     #[tokio::test]
@@ -294,6 +306,27 @@ mod tests {
             matches!(err, ClientError::DeadlineExceeded),
             "expected DeadlineExceeded, got: {err:?}"
         );
+    }
+
+
+    #[tokio::test]
+    async fn device_token_poll_maps_temporarily_unavailable_as_temporary() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/device/token"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_json(serde_json::json!({ "error": "temporarily_unavailable" })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let client = FactoryClient::anonymous(&mock.uri()).unwrap();
+        assert!(matches!(
+            client.device_token_poll("dev-code").await.unwrap(),
+            DeviceTokenOutcome::Temporary
+        ));
     }
 
     #[tokio::test]

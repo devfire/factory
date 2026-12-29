@@ -101,6 +101,12 @@ async fn poll_for_token(
             DeviceTokenOutcome::InvalidGrant => {
                 anyhow::bail!("device code rejected; run `factory login` again");
             }
+            DeviceTokenOutcome::Temporary => {
+                interval = wait_duration(
+                    i64::try_from(interval.as_secs().saturating_mul(2).saturating_add(5))
+                        .unwrap_or(i64::MAX),
+                );
+            }
         }
     }
 }
@@ -119,6 +125,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(token.expose_secret(), "t");
+    }
+
+
+    #[tokio::test(start_paused = true)]
+    async fn temporary_poll_failure_keeps_polling_until_authorized() {
+        let mut calls = 0;
+        let token = poll_for_token(600, 1, async || {
+            calls += 1;
+            if calls == 1 {
+                Ok(DeviceTokenOutcome::Temporary)
+            } else {
+                Ok(DeviceTokenOutcome::Authorized {
+                    access_token: SecretString::from("t".to_owned()),
+                })
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(token.expose_secret(), "t");
+        assert_eq!(calls, 2);
     }
 
     #[tokio::test(start_paused = true)]

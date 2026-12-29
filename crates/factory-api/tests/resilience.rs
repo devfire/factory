@@ -571,6 +571,7 @@ async fn graceful_shutdown_drains_or_returns_drain_timeout_error(pool: PgPool) {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_409_conflict() {
     let mock_server = MockServer::start().await;
 
@@ -675,7 +676,19 @@ async fn client_retries_503_with_same_idempotency_key_and_does_not_retry_401_or_
         .await;
 
     let deadline_err = client.list_runs(None, None, None).await.unwrap_err();
-    assert!(matches!(deadline_err, ClientError::DeadlineExceeded));
+    assert!(
+        matches!(
+            &deadline_err,
+            ClientError::Api {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            } | ClientError::UnexpectedStatus {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
+        ),
+        "expected the 503 itself, got: {deadline_err:?}"
+    );
 }
 
 #[tokio::test]
@@ -803,3 +816,111 @@ async fn publishing_run_on_a_bare_https_url_is_refused(pool: PgPool) {
     let body = String::from_utf8_lossy(&body);
     assert!(body.contains("registered repository"), "{body}");
 }
+
+#[tokio::test]
+async fn client_accepts_a_list_page_larger_than_4_mib() {
+    let mock_server = MockServer::start().await;
+    let run = serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "workflow_name": "walking-skeleton",
+        "workflow_sha256": "0".repeat(64), "repo_url": "ssh://git@github.com/org/repo.git",
+        "requested_by": "alice",
+        "base_commit_sha": "0123456789abcdef0123456789abcdef01234567",
+        "prompt": "x".repeat(64 * 1024), "verify_command": [],
+        "status": { "state": "pending" },
+        "limits": {
+            "max_transitions": 50, "max_agent_invocations": 10, "max_repair_iterations": 3,
+            "max_cost_micros_usd": 25_000_000, "max_active_seconds": 7200, "max_wall_clock_seconds": 172_800
+        },
+        "transitions_count": 0, "active_seconds": 0, "cost_micros_usd": 0,
+        "created_at": "2026-12-16T12:00:00Z", "updated_at": "2026-12-16T12:00:00Z",
+        "wall_clock_deadline_at": "2026-12-18T12:00:00Z"
+    });
+    let runs: Vec<_> = (0..70).map(|_| run.clone()).collect();
+    Mock::given(method("GET"))
+        .and(path("/v1/runs"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "runs": runs, "next_cursor": null })),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = FactoryClient::new(
+        &mock_server.uri(),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
+    )
+    .unwrap();
+    let page = client.list_runs(None, None, None).await.unwrap();
+    assert_eq!(page.runs.len(), 70);
+}
+
+#[tokio::test]
+async fn client_treats_404_after_a_retryable_delete_attempt_as_success() {
+    let mock_server = MockServer::start().await;
+    let skill_id = uuid::Uuid::new_v4();
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/skills/{skill_id}")))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/skills/{skill_id}")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = FactoryClient::with_policy(
+        &mock_server.uri(),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
+        ClientRetryPolicy {
+            max_attempts: 3,
+            initial_interval: Duration::from_millis(10),
+            max_interval: Duration::from_millis(50),
+            connect_timeout: Duration::from_secs(2),
+            per_attempt_timeout: Duration::from_secs(2),
+            overall_deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    client.delete_skill(skill_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn client_rejects_a_non_event_stream_200_for_a_stream() {
+    let mock_server = MockServer::start().await;
+    let run_id = uuid::Uuid::new_v4();
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/runs/{run_id}/events/stream")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/html")
+                .set_body_string("<html><body>not a Factory server</body></html>"),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = FactoryClient::new(
+        &mock_server.uri(),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
+    )
+    .unwrap();
+    let Err(err) = client.stream_run_events(run_id, None).await else {
+        panic!("non-SSE stream must be rejected");
+    };
+    assert!(
+        matches!(
+            err,
+            ClientError::UnexpectedStatus {
+                status: StatusCode::OK,
+                ..
+            }
+        ),
+        "expected UnexpectedStatus(200), got: {err:?}"
+    );
+}
+

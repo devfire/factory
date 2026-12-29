@@ -25,6 +25,13 @@ use crate::middleware::IDEMPOTENCY_KEY_HEADER;
 use factory_core::ids::Sha256Hex;
 
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on list responses (and SSE snapshot events): a full page of
+/// max-size work items — `MAX_WORK_ITEMS_LIMIT` items, each with a body and
+/// a rendered prompt of up to 64 KiB — with room for JSON escaping, plus
+/// envelope slack. Runs and schedules carry only one 64 KiB prompt per item
+/// and stay well under this; skills use their own bound of the same order.
+pub(crate) const MAX_LIST_RESPONSE_BYTES: usize =
+    200 * 2 * 64 * 1024 * 2 + 1024 * 1024;
 /// Upper bound on `GET /v1/runs/{run_id}/plan` JSON responses: a legitimate
 /// `MAX_ARTIFACT_BYTES` plan plus JSON string escaping, the bound workflow
 /// YAML (at most 64 KiB, escaped), and `PlanResponse` envelope metadata.
@@ -49,8 +56,10 @@ impl Default for ClientRetryPolicy {
             initial_interval: Duration::from_millis(200),
             max_interval: Duration::from_secs(2),
             connect_timeout: Duration::from_secs(5),
-            per_attempt_timeout: Duration::from_secs(15),
-            overall_deadline: Duration::from_secs(45),
+            // Above the server's 30 s request timeout: a response the server
+            // is allowed to take 30 s for must not be aborted by the client.
+            per_attempt_timeout: Duration::from_secs(35),
+            overall_deadline: Duration::from_secs(120),
         }
     }
 }
@@ -498,7 +507,7 @@ impl FactoryClient {
             url,
             None,
             None,
-            MAX_JSON_RESPONSE_BYTES,
+            MAX_LIST_RESPONSE_BYTES,
         )
         .await
     }
@@ -626,6 +635,9 @@ impl FactoryClient {
             1
         };
         let deadline = Instant::now() + self.policy.overall_deadline;
+        // An earlier attempt of this call failed retryably: a DELETE that
+        // now answers 404 may be reporting its own earlier success.
+        let mut saw_retryable_failure = false;
 
         for attempt in 1..=max_attempts {
             let now = Instant::now();
@@ -655,6 +667,12 @@ impl FactoryClient {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
                     let status = resp.status();
+                    if status == StatusCode::NOT_FOUND
+                        && method == Method::DELETE
+                        && saw_retryable_failure
+                    {
+                        return Ok(resp);
+                    }
                     let retry_after = parse_retry_after(&resp);
                     let bytes = read_bounded_bytes(resp, MAX_JSON_RESPONSE_BYTES)
                         .await
@@ -663,10 +681,11 @@ impl FactoryClient {
 
                     let is_retryable = is_retryable_status(status, problem.as_ref());
                     if is_retryable && attempt < max_attempts {
+                        saw_retryable_failure = true;
                         let delay =
                             retry_after.unwrap_or_else(|| self.policy.backoff_delay(attempt));
                         if !sleep_within_deadline(delay, deadline).await {
-                            return Err(ClientError::DeadlineExceeded);
+                            return Err(status_error(status, &method, url, &bytes));
                         }
                         continue;
                     }
@@ -679,9 +698,10 @@ impl FactoryClient {
                     // TLS verification and request-building failures.
                     let is_retryable = err.is_timeout() || err.is_connect();
                     if is_retryable && attempt < max_attempts {
+                        saw_retryable_failure = true;
                         let delay = self.policy.backoff_delay(attempt);
                         if !sleep_within_deadline(delay, deadline).await {
-                            return Err(ClientError::DeadlineExceeded);
+                            return Err(ClientError::Transport(err));
                         }
                         continue;
                     }

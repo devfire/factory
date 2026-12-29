@@ -11,7 +11,8 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::client::{
-    ClientError, FactoryClient, parse_retry_after, read_bounded_bytes, status_error,
+    ClientError, FactoryClient, MAX_LIST_RESPONSE_BYTES, parse_retry_after, read_bounded_bytes,
+    status_error,
 };
 use crate::client_intake::ListWorkItemsParams;
 use crate::dto::{
@@ -26,8 +27,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Consecutive connections that delivered nothing before giving up.
 const MAX_RECONNECTS: u32 = 10;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(10);
-/// Bound on one line and on one event's data.
-const MAX_STREAM_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Bound on one line and on one event's data. Snapshot events carry whole
+/// lists, so this is the list bound, not the single-response bound.
+const MAX_STREAM_MESSAGE_BYTES: usize = MAX_LIST_RESPONSE_BYTES;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// What a run's event stream delivers.
@@ -137,9 +139,13 @@ impl<'a> SseConnection<'a> {
                 self.connect().await?;
             }
             while let Some(line) = self.parser.line()? {
-                // Any complete line, keep-alives included, proves the link.
-                self.failures = 0;
+                // Only a keep-alive comment or a complete frame proves the
+                // link; arbitrary lines must not reset the failure count.
+                if line.starts_with(':') {
+                    self.failures = 0;
+                }
                 if let Some(frame) = self.parser.feed(&line)? {
+                    self.failures = 0;
                     return Ok(frame);
                 }
             }
@@ -196,6 +202,18 @@ impl<'a> SseConnection<'a> {
                 tokio::time::timeout(client.policy.per_attempt_timeout, request.send()).await;
             match sent {
                 Ok(Ok(response)) if response.status().is_success() => {
+                    let is_event_stream = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.starts_with("text/event-stream"));
+                    if !is_event_stream {
+                        let status = response.status();
+                        let body = read_bounded_bytes(response, MAX_ERROR_BODY_BYTES)
+                            .await
+                            .unwrap_or_default();
+                        return Err(status_error(status, &Method::GET, &url, &body));
+                    }
                     self.response = Some(response);
                     return Ok(());
                 }
