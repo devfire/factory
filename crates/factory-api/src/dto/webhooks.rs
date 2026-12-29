@@ -14,7 +14,6 @@ pub enum WebhookOutcomeDto {
     DuplicateDelivery,
     CancelledQueued,
     Pong,
-    RateLimited,
     IgnoredUnregistered,
     IgnoredUnsupportedHost,
     IgnoredUnauthorized,

@@ -388,7 +388,23 @@ impl GithubIntakeService {
                 .await;
         };
         if !self.limiter.allow(target.tenant_id, &sender.id.to_string()) {
-            return Ok(WebhookAckResponse::simple(WebhookOutcomeDto::RateLimited));
+            // A 200 here would be recorded by GitHub as delivered and never
+            // redelivered, silently losing the trigger (#317.2). Fail with
+            // 429 before recording anything so it can be redelivered.
+            warn!(
+                tenant_id = %target.tenant_id,
+                sender_id = sender.id,
+                sender_login = %sender.login,
+                issue_number = issue.number,
+                issue_id = issue.id,
+                delivery_id = %meta.delivery_id,
+                event_type = %meta.event_type,
+                "GitHub webhook trigger rate-limited; returning 429 so GitHub redelivers"
+            );
+            return Err(ApiError::too_many_requests(
+                "GitHub webhook trigger rate limit exceeded; delivery not recorded, safe to redeliver",
+            )
+            .with_retry_after(60));
         }
 
         let new_item = build_github_issue_work_item(

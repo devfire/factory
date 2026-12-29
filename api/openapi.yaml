@@ -7846,6 +7846,19 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          description: >-
+            Per-sender trigger rate limit exceeded; delivery not recorded, GitHub can
+            redeliver it
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           description: Internal storage error
           headers:
@@ -11024,7 +11037,6 @@ components:
       - duplicate_delivery
       - cancelled_queued
       - pong
-      - rate_limited
       - ignored_unregistered
       - ignored_unsupported_host
       - ignored_unauthorized

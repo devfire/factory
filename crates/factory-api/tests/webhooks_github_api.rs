@@ -497,4 +497,37 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     assert_eq!(st, 200, "{canc45}");
     let kept = store.get_work_item(&auth, mention_id).await.unwrap();
     assert_eq!(kept.status, factory_core::intake::WorkItemStatus::Queued);
+
+    // 10. #317.2: once the per-sender budget is exhausted, further triggers
+    // are 429 (never a 200 `rate_limited` outcome) and record no delivery,
+    // so GitHub shows them as failed and can redeliver them.
+    let mut limited: Option<(String, Value)> = None;
+    for issue_num in 100..=130_u64 {
+        let delivery_id = format!("d-rate-{issue_num}");
+        let payload =
+            issue_labeled_payload(901, 9010, 7001, "ghalice", "User", issue_num, "factory");
+        let (st, res) = send_webhook(r, &delivery_id, "issues", &payload, true).await;
+        if st != 200 {
+            assert_eq!(st, 429, "{res}");
+            limited = Some((delivery_id, res));
+            break;
+        }
+        assert_eq!(res["outcome"], "accepted", "{res}");
+    }
+    let (delivery_id, res) = limited.expect("per-sender budget must eventually be exhausted");
+    assert_eq!(res["status"], 429);
+    assert!(
+        res["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rate limit"),
+        "{res}"
+    );
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM webhook_deliveries WHERE delivery_id = $1")
+            .bind(&delivery_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, 0, "rate-limited delivery must not be recorded");
 }

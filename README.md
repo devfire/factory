@@ -338,6 +338,7 @@ event was ignored, so check `outcome` in the response body:
 | `ignored_unregistered` | The repository is not registered, or the installation is not connected |
 | `ignored_unauthorized` | Step 4 |
 | `ignored_unmatched` | No rule matches the label or mention |
+| `429` (`rate_limited`) | Per-sender trigger rate limit exceeded; nothing was recorded, so redeliver the delivery from the App's Advanced page |
 
 ## Run
 

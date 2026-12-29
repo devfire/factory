@@ -16,8 +16,9 @@ use super::types::{NewWorkItem, WorkItem};
 
 /// Durable classification recorded in `webhook_deliveries.outcome`.
 ///
-/// `rate_limited` is intentionally NOT a variant so rate-limited deliveries
-/// are never persisted and can be redelivered once the rate-limit window clears.
+/// `rate_limited` is intentionally NOT a variant: rate-limited deliveries
+/// are answered 429 before any record is written (issue #317.2), so they
+/// are never persisted and GitHub can redeliver them once the window clears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebhookOutcome {
