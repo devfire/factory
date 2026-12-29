@@ -92,7 +92,10 @@ async fn read_body(
     let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {
         None
     } else {
-        serde_json::from_slice(&body_bytes).ok()
+        // Bounded parse (issue #312): an over-budget body is treated
+        // like malformed JSON, so it is never materialized as a DOM.
+        crate::bounded_json::parse_bounded_json(&body_bytes, crate::bounded_json::MAX_JSON_NODES)
+            .ok()
     };
     Ok((body_bytes, body_json))
 }

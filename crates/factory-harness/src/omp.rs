@@ -166,7 +166,9 @@ impl OmpStreamParser {
             }
             return;
         }
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+        if let Ok(val) =
+            crate::bounded_json::parse_bounded_json(trimmed, crate::bounded_json::MAX_JSON_NODES)
+        {
             if let Some(cost) = extract_cost(&val) {
                 self.cost_usd = Some(self.cost_usd.unwrap_or_default().saturating_add(cost));
             }
@@ -196,18 +198,30 @@ struct StreamingMessageUsage {
     cost: Option<StreamingUsageCost>,
 }
 
+/// Upper bound on a yield `details.data` payload materialized from the
+/// streaming parser (issue #312). The worker offloads payloads above
+/// 16 KiB anyway; 1 MiB is ample, and anything larger is dropped rather
+/// than parsed into a DOM.
+const MAX_YIELD_DATA_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Deserialize, Default)]
-struct StreamingDetails {
+#[serde(bound(deserialize = "'de: 'a"))]
+struct StreamingDetails<'a> {
     #[serde(default)]
     status: Option<String>,
     #[serde(default, rename = "type")]
     type_: Option<serde_json::Value>,
+    /// Borrowed raw JSON (issue #312): building a `Value` DOM for every
+    /// message in a large transcript cost many times the line size in
+    /// worker memory. Only confirmed yield items materialize it, and
+    /// only under `MAX_YIELD_DATA_BYTES`.
     #[serde(default)]
-    data: Option<serde_json::Value>,
+    data: Option<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct StreamingMessage {
+#[serde(bound(deserialize = "'de: 'a"))]
+struct StreamingMessage<'a> {
     #[serde(default)]
     role: Option<String>,
     #[serde(default, rename = "toolName")]
@@ -215,7 +229,7 @@ struct StreamingMessage {
     #[serde(default, rename = "isError")]
     is_error: Option<bool>,
     #[serde(default)]
-    details: Option<StreamingDetails>,
+    details: Option<StreamingDetails<'a>>,
     #[serde(default)]
     usage: Option<StreamingMessageUsage>,
 }
@@ -226,6 +240,12 @@ struct StreamingMessage {
 /// a DOM of their `content`).
 #[derive(Debug, Default)]
 struct YieldItemsOnly(Vec<YieldItem>);
+
+impl YieldItemsOnly {
+    fn empty() -> Self {
+        Self(Vec::new())
+    }
+}
 
 impl<'de> Deserialize<'de> for YieldItemsOnly {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -239,17 +259,17 @@ impl<'de> Deserialize<'de> for YieldItemsOnly {
                 f.write_str("messages array")
             }
             fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(YieldItemsOnly(Vec::new()))
+                Ok(YieldItemsOnly::empty())
             }
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(YieldItemsOnly(Vec::new()))
+                Ok(YieldItemsOnly::empty())
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut items = Vec::new();
-                while let Some(msg) = seq.next_element::<StreamingMessage>()? {
+                while let Some(msg) = seq.next_element::<StreamingMessage<'de>>()? {
                     if msg.role.as_deref() == Some("toolResult")
                         && msg.tool_name.as_deref() == Some("yield")
                         && msg.is_error != Some(true)
@@ -259,9 +279,17 @@ impl<'de> Deserialize<'de> for YieldItemsOnly {
                             .is_some_and(|d| d.status.as_deref() == Some("success"))
                     {
                         let details = msg.details.unwrap_or_default();
+                        // Only now, for a confirmed yield item, is the
+                        // borrowed payload parsed, and only under the
+                        // size cap (issue #312).
+                        let data = details.data.and_then(|raw| {
+                            (raw.get().len() <= MAX_YIELD_DATA_BYTES)
+                                .then(|| serde_json::from_str(raw.get()).ok())
+                                .flatten()
+                        });
                         items.push(YieldItem {
                             type_: details.type_,
-                            data: details.data,
+                            data,
                         });
                     }
                 }
@@ -273,11 +301,12 @@ impl<'de> Deserialize<'de> for YieldItemsOnly {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct StreamingEnvelope {
+#[serde(bound(deserialize = "'de: 'a"))]
+struct StreamingEnvelope<'a> {
     #[serde(default, rename = "type")]
     type_: Option<String>,
     #[serde(default)]
-    message: Option<StreamingMessage>,
+    message: Option<StreamingMessage<'a>>,
     #[serde(default)]
     messages: YieldItemsOnly,
 }
@@ -288,7 +317,7 @@ struct StreamingEnvelope {
 /// DOM is exactly what this avoids); the `bool` reports whether the line
 /// was an `agent_end`, and `None` means the line did not parse.
 fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json::Value>, bool)> {
-    let env: StreamingEnvelope = serde_json::from_slice(bytes).ok()?;
+    let env: StreamingEnvelope<'_> = serde_json::from_slice(bytes).ok()?;
     let cost = env
         .message
         .and_then(|m| m.usage)
@@ -319,7 +348,10 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
         return (cost, structured);
     }
     // Try parsing the full stdout as a single JSON object first.
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+    if let Ok(val) = crate::bounded_json::parse_bounded_json(
+        stdout.trim().as_bytes(),
+        crate::bounded_json::MAX_JSON_NODES,
+    ) {
         let cost = extract_cost(&val);
         return (cost, normalize_structured_output(val));
     }
@@ -335,7 +367,10 @@ pub fn parse_omp_json_stdout(stdout: &str) -> (Option<CostUsd>, Option<serde_jso
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Ok(val) = crate::bounded_json::parse_bounded_json(
+            trimmed.as_bytes(),
+            crate::bounded_json::MAX_JSON_NODES,
+        ) {
             if let Some(line_cost) = extract_cost(&val) {
                 cost = Some(cost.unwrap_or_default().saturating_add(line_cost));
             }

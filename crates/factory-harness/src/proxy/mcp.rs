@@ -76,7 +76,7 @@ pub enum PolicyAction {
 /// policy never inspected cannot be reinterpreted by a looser upstream
 /// parser. `tools/call` params keep `name`, `arguments` and `_meta`.
 fn rebuild_client_frame(
-    obj: &serde_json::Map<String, serde_json::Value>,
+    mut obj: serde_json::Map<String, serde_json::Value>,
     method: &str,
 ) -> serde_json::Value {
     let mut frame = serde_json::Map::new();
@@ -84,24 +84,37 @@ fn rebuild_client_frame(
         "jsonrpc".to_owned(),
         serde_json::Value::String("2.0".to_owned()),
     );
-    if let Some(id) = obj.get("id") {
-        frame.insert("id".to_owned(), id.clone());
+    if let Some(id) = obj.remove("id") {
+        frame.insert("id".to_owned(), id);
     }
     frame.insert(
         "method".to_owned(),
         serde_json::Value::String(method.to_owned()),
     );
-    if let Some(params) = obj.get("params") {
+    if let Some(params) = obj.remove("params") {
         if method == "tools/call" {
-            let mut kept = serde_json::Map::new();
-            for key in ["name", "arguments", "_meta"] {
-                if let Some(value) = params.get(key) {
-                    kept.insert(key.to_owned(), value.clone());
+            // Move the kept fields out of the parsed params instead of
+            // cloning them: the payload is untrusted sandbox input and
+            // the borrow-based version cloned the tree twice (issue #312).
+            let kept = match params {
+                serde_json::Value::Object(mut params) => {
+                    let mut kept = serde_json::Map::new();
+                    for key in ["name", "arguments", "_meta"] {
+                        if let Some(value) = params.remove(key) {
+                            kept.insert(key.to_owned(), value);
+                        }
+                    }
+                    kept
                 }
-            }
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_)
+                | serde_json::Value::Array(_) => serde_json::Map::new(),
+            };
             frame.insert("params".to_owned(), serde_json::Value::Object(kept));
         } else {
-            frame.insert("params".to_owned(), params.clone());
+            frame.insert("params".to_owned(), params);
         }
     }
     serde_json::Value::Object(frame)
@@ -110,19 +123,22 @@ fn rebuild_client_frame(
 /// Closed client->server method allowlist (B4). Pure and unit-tested.
 #[must_use]
 #[allow(clippy::too_many_lines)]
+/// Takes the parsed payload by value (issue #312): the items are moved
+/// into the rebuilt frames instead of being cloned into a second copy
+/// of the whole tree before policy evaluation.
 pub fn evaluate_client_payload(
-    value: &serde_json::Value,
+    value: serde_json::Value,
     allowed_tools: Option<&HashSet<String>>,
     task: &str,
     server: &str,
 ) -> PolicyAction {
     let (items, batch) = match value {
-        serde_json::Value::Array(items) => (items.clone(), true),
-        serde_json::Value::Null
+        serde_json::Value::Array(items) => (items, true),
+        other @ (serde_json::Value::Null
         | serde_json::Value::Bool(_)
         | serde_json::Value::Number(_)
         | serde_json::Value::String(_)
-        | serde_json::Value::Object(_) => (vec![value.clone()], false),
+        | serde_json::Value::Object(_)) => (vec![other], false),
     };
     if items.len() > MAX_BATCH_ITEMS {
         return PolicyAction::Local(vec![jsonrpc_error(
@@ -133,8 +149,8 @@ pub fn evaluate_client_payload(
     }
     let mut forward = Vec::new();
     let mut local = Vec::new();
-    for item in &items {
-        let Some(obj) = item.as_object() else {
+    for item in items {
+        let serde_json::Value::Object(obj) = item else {
             local.push(jsonrpc_error(
                 &serde_json::Value::Null,
                 -32600,
@@ -144,7 +160,11 @@ pub fn evaluate_client_payload(
         };
         let id = obj.get("id").cloned();
         let has_id = id.as_ref().is_some_and(|i| !i.is_null());
-        let method = obj.get("method").and_then(serde_json::Value::as_str);
+        // Owned, so the frame below can move `obj` out (issue #312).
+        let method = obj
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         let Some(method) = method else {
             // Fail closed: a client frame without a method is not a request
             // or notification this proxy may forward. Content a looser
@@ -159,7 +179,7 @@ pub fn evaluate_client_payload(
             }
             continue;
         };
-        if !ALLOWED_METHODS.contains(&method) {
+        if !ALLOWED_METHODS.contains(&method.as_str()) {
             if has_id {
                 local.push(jsonrpc_error(
                     &id.unwrap_or_default(),
@@ -207,7 +227,7 @@ pub fn evaluate_client_payload(
                 }
             }
         }
-        forward.push(rebuild_client_frame(obj, method));
+        forward.push(rebuild_client_frame(obj, &method));
     }
     match (forward.is_empty(), local.is_empty()) {
         (true, true) => PolicyAction::Local(Vec::new()),
@@ -357,21 +377,26 @@ pub(crate) async fn handle_mcp_request(
         if bytes.is_empty() {
             forward_body = None;
         } else {
-            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            // Bounded parse (issue #312): over-budget or malformed
+            // bodies are refused before any DOM is materialized.
+            let Ok(parsed) = crate::bounded_json::parse_bounded_json(
+                &bytes,
+                crate::bounded_json::MAX_JSON_NODES,
+            ) else {
                 return error_response(StatusCode::BAD_REQUEST, "invalid JSON");
             };
             if let Some(id) = parsed.get("id") {
                 request_id = id.clone();
             }
+            let was_batch = parsed.is_array();
             match evaluate_client_payload(
-                &parsed,
+                parsed,
                 config.allowed_tools.as_ref(),
                 &grant.task_label,
                 &name,
             ) {
                 PolicyAction::Local(local) => {
-                    let batch = parsed.is_array();
-                    return local_response(local, batch);
+                    return local_response(local, was_batch);
                 }
                 PolicyAction::Forward { items, batch } => {
                     forward_body = Some(if batch {
@@ -396,8 +421,11 @@ pub(crate) async fn handle_mcp_request(
         return error_response(StatusCode::BAD_GATEWAY, "MCP upstream request failed");
     };
     let mut rb = rb.headers(headers);
-    if let Some(v) = &forward_body {
-        rb = rb.body(serde_json::to_vec(v).unwrap_or_default());
+    // Serialize before the upstream wait (issue #312): the parsed DOM
+    // is dropped here instead of being held for the whole response.
+    let forward_bytes = forward_body.map(|v| serde_json::to_vec(&v).unwrap_or_default());
+    if let Some(bytes) = forward_bytes {
+        rb = rb.body(bytes);
     } else if !is_post {
         rb = rb.header(axum::http::header::ACCEPT, "text/event-stream");
     }
@@ -435,7 +463,7 @@ mod tests {
         let allowed_tools = allowed();
         let req = serde_json::json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}});
         assert_eq!(
-            evaluate_client_payload(&req, Some(&allowed_tools), "t", "s"),
+            evaluate_client_payload(req, Some(&allowed_tools), "t", "s"),
             PolicyAction::Local(vec![jsonrpc_error(
                 &serde_json::json!(7),
                 -32601,
@@ -445,25 +473,25 @@ mod tests {
         let notif =
             serde_json::json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
         assert_eq!(
-            evaluate_client_payload(&notif, Some(&allowed_tools), "t", "s"),
+            evaluate_client_payload(notif, Some(&allowed_tools), "t", "s"),
             PolicyAction::Local(Vec::new())
         );
         let denied = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write"}});
         assert!(
-            matches!(evaluate_client_payload(&denied, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32003)
+            matches!(evaluate_client_payload(denied, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32003)
         );
         let bad = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}});
         assert!(
-            matches!(evaluate_client_payload(&bad, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32602)
+            matches!(evaluate_client_payload(bad, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32602)
         );
         let ok = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}});
         assert!(matches!(
-            evaluate_client_payload(&ok, Some(&allowed_tools), "t", "s"),
+            evaluate_client_payload(ok, Some(&allowed_tools), "t", "s"),
             PolicyAction::Forward { .. }
         ));
         let batch = serde_json::json!([{"jsonrpc":"2.0","method":"notifications/progress"},{"jsonrpc":"2.0","id":2,"method":"prompts/get"}]);
         assert!(
-            matches!(evaluate_client_payload(&batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1)
+            matches!(evaluate_client_payload(batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1)
         );
     }
 
@@ -472,11 +500,11 @@ mod tests {
         let allowed_tools = allowed();
         let response = serde_json::json!({"jsonrpc":"2.0","id":5,"result":{"ok":true}});
         assert!(
-            matches!(evaluate_client_payload(&response, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32600)
+            matches!(evaluate_client_payload(response, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v[0]["error"]["code"] == -32600)
         );
         let sneaky = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{},"extra":"x"},"injected":"y"});
         assert!(matches!(
-            evaluate_client_payload(&sneaky, Some(&allowed_tools), "t", "s"),
+            evaluate_client_payload(sneaky, Some(&allowed_tools), "t", "s"),
             PolicyAction::Forward { items, .. } if items.len() == 1 && items[0].get("injected").is_none() && items[0]["params"].get("extra").is_none() && items[0]["params"]["name"] == "read"
         ));
     }
