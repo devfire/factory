@@ -87,6 +87,27 @@
       {% endif %}
       </div>
 
+      {% if !failures.is_empty() %}
+      <section class="table-card" aria-label="Failed registrations">
+        <div class="form-section-head">
+          <div>
+            <h2 class="form-title">Could not register</h2>
+            <p class="form-sub">These repositories were not registered. Fix the reason and try again.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Repository</th><th>Reason</th></tr></thead>
+            <tbody>
+              {% for failure in failures %}
+              <tr><td>{{ failure.name }}</td><td class="error-message" role="alert">{{ failure.error }}</td></tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      {% endif %}
+
       {% if can_discover %}
       <section class="table-card" aria-label="Available repositories">
         <form method="post" action="/ui/repositories">

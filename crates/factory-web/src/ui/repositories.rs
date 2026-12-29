@@ -8,6 +8,7 @@ use axum::extract::{Extension, Form, Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use factory_api::dto::BulkCreateRepositoriesRequest;
 use factory_api::error::ApiError;
+use factory_api::services::repositories::{BulkCreateOutcome, BulkCreateOutcomeKind};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId};
 use serde::Deserialize;
@@ -37,6 +38,12 @@ struct AvailableView {
     label: String,
 }
 
+/// One repository that bulk registration could not register, with why.
+struct FailureView {
+    name: String,
+    error: String,
+}
+
 #[derive(Template)]
 #[template(path = "repositories.html")]
 struct RepositoriesTemplate {
@@ -49,6 +56,7 @@ struct RepositoriesTemplate {
     selected_connection: Option<Uuid>,
     can_discover: bool,
     app_configured: bool,
+    failures: Vec<FailureView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,20 +81,45 @@ pub async fn list_repositories(
     Extension(csrf): Extension<CsrfToken>,
     Query(query): Query<ListQuery>,
 ) -> Result<Response, ApiError> {
+    render_repositories(
+        &state,
+        &auth,
+        &csrf,
+        query.connection,
+        query.live,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Renders the repositories page, optionally listing repositories that a
+/// bulk registration just failed to register.
+///
+/// # Errors
+///
+/// Returns `ApiError` on store or forge failure.
+async fn render_repositories(
+    state: &WebState,
+    auth: &AuthContext,
+    csrf: &CsrfToken,
+    selected_connection: Option<Uuid>,
+    live: bool,
+    failures: Vec<FailureView>,
+) -> Result<Response, ApiError> {
     let is_admin = auth.role.is_admin();
     let connections = state
         .api
         .repositories()
-        .list_connections(&auth)
+        .list_connections(auth)
         .await?
         .into_iter()
         .map(|connection| ConnectionView {
             id: connection.id.as_uuid(),
             label: connection.account_login,
-            selected: query.connection == Some(connection.id.as_uuid()),
+            selected: Some(connection.id.as_uuid()) == selected_connection,
         })
         .collect::<Vec<_>>();
-    let registered = all_repositories(state.api.repositories(), &auth)
+    let registered = all_repositories(state.api.repositories(), auth)
         .await?
         .into_iter()
         .map(|repo| RegisteredView {
@@ -95,12 +128,12 @@ pub async fn list_repositories(
             created: fmt_ts(repo.created_at),
         })
         .collect::<Vec<_>>();
-    let (available, can_discover) = match (is_admin, query.connection) {
-        (true, Some(connection)) if !query.live => {
+    let (available, can_discover) = match (is_admin, selected_connection) {
+        (true, Some(connection)) if !live => {
             let available = state
                 .api
                 .repositories()
-                .available_repositories(&auth, ForgeConnectionId::from_uuid(connection))
+                .available_repositories(auth, ForgeConnectionId::from_uuid(connection))
                 .await?
                 .into_iter()
                 .map(|repo| AvailableView {
@@ -113,15 +146,16 @@ pub async fn list_repositories(
         _ => (Vec::new(), false),
     };
     render_html(&RepositoriesTemplate {
-        csrf_token: csrf.0,
-        tenant_switcher: tenant_switcher(&state, &auth).await,
+        csrf_token: csrf.0.clone(),
+        tenant_switcher: tenant_switcher(state, auth).await,
         is_admin,
         connections,
         registered,
         available,
-        selected_connection: query.connection,
+        selected_connection,
         can_discover,
         app_configured: state.api.github_app_configured(),
+        failures,
     })
 }
 
@@ -200,6 +234,21 @@ impl RegisterForm {
     }
 }
 
+/// The outcomes of a bulk registration that failed, in request order.
+fn failure_views(outcomes: &[BulkCreateOutcome]) -> Vec<FailureView> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.kind == BulkCreateOutcomeKind::Failed)
+        .map(|outcome| FailureView {
+            name: outcome.name.clone(),
+            error: outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| "registration failed".to_owned()),
+        })
+        .collect()
+}
+
 /// `POST /ui/repositories` — bulk-register checked names (admin only).
 ///
 /// # Errors
@@ -222,11 +271,23 @@ pub async fn register_repositories(
             names: form.names,
         }
         .into_parts()?;
-        state
+        let outcomes = state
             .api
             .repositories()
             .create_many(&auth, connection_id, names)
             .await?;
+        let failures = failure_views(&outcomes);
+        if !failures.is_empty() {
+            return render_repositories(
+                &state,
+                &auth,
+                &csrf,
+                Some(form.connection_id),
+                false,
+                failures,
+            )
+            .await;
+        }
     }
     Ok(Redirect::to(&format!(
         "/ui/repositories?connection={}",
@@ -260,6 +321,23 @@ mod tests {
             assert_eq!(form.names, names);
             assert_eq!(form.connection_id, id);
         }
+    }
+
+    #[test]
+    fn only_failed_outcomes_become_failure_views() {
+        let outcome = |name: &str, kind| BulkCreateOutcome {
+            name: name.to_owned(),
+            kind,
+            repository: None,
+            error: (kind == BulkCreateOutcomeKind::Failed).then(|| "access revoked".to_owned()),
+        };
+        let failures = failure_views(&[
+            outcome("ok", BulkCreateOutcomeKind::Registered),
+            outcome("typo-name", BulkCreateOutcomeKind::Failed),
+        ]);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].name, "typo-name");
+        assert_eq!(failures[0].error, "access revoked");
     }
 
     #[test]

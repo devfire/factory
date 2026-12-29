@@ -4,8 +4,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use factory_api::dto::{
-    BulkCreateRepositoriesRequest, CreateRepositoryRequest, RunAccessDto, RunLimitsApiDto,
-    RunLimitsPatchDto, UpdateRepositoryRequest, WorkflowPolicyDto,
+    BulkCreateOutcomeDto, BulkCreateRepositoriesRequest, BulkCreateRepositoriesResponse,
+    CreateRepositoryRequest, RunAccessDto, RunLimitsApiDto, RunLimitsPatchDto,
+    UpdateRepositoryRequest, WorkflowPolicyDto,
 };
 use factory_core::model::CostUsd;
 use std::collections::{BTreeMap, BTreeSet};
@@ -217,14 +218,17 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
                 };
                 print_json(&client.create_repository(&request).await?)
             } else {
-                print_json(
-                    &client
-                        .create_repositories_bulk(&BulkCreateRepositoriesRequest {
-                            connection_id: connection,
-                            names,
-                        })
-                        .await?,
-                )
+                let response = client
+                    .create_repositories_bulk(&BulkCreateRepositoriesRequest {
+                        connection_id: connection,
+                        names,
+                    })
+                    .await?;
+                print_json(&response)?;
+                if let Some(summary) = bulk_failure_summary(&response) {
+                    bail!("{summary}");
+                }
+                Ok(())
             }
         }
         RepoCommand::Available { connection } => {
@@ -268,5 +272,62 @@ pub(crate) async fn cmd_repo(api: &ApiClientArgs, command: RepoCommand) -> Resul
             client.delete_repository(repository_id).await?;
             Ok(())
         }
+    }
+}
+
+/// Failed names in a bulk registration, with why, or `None` when every
+/// name was registered (or already registered). The caller prints the
+/// JSON first, so stdout stays parseable and this summary reaches stderr
+/// via the returned error, making the command exit non-zero.
+fn bulk_failure_summary(response: &BulkCreateRepositoriesResponse) -> Option<String> {
+    let failed: Vec<String> = response
+        .results
+        .iter()
+        .filter(|result| result.outcome == BulkCreateOutcomeDto::Failed)
+        .map(|result| {
+            format!(
+                "{}: {}",
+                result.name,
+                result.error.as_deref().unwrap_or("registration failed")
+            )
+        })
+        .collect();
+    if failed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} failed to register: {}",
+        failed.len(),
+        failed.join("; ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_api::dto::BulkCreateRepositoryResult;
+
+    #[test]
+    fn bulk_failure_summary_names_failed_repositories() {
+        let result = |name: &str, outcome| BulkCreateRepositoryResult {
+            name: name.to_owned(),
+            outcome,
+            repository: None,
+            error: (outcome == BulkCreateOutcomeDto::Failed).then(|| "access revoked".to_owned()),
+        };
+        let response = BulkCreateRepositoriesResponse {
+            results: vec![
+                result("ok", BulkCreateOutcomeDto::Registered),
+                result("typo-name", BulkCreateOutcomeDto::Failed),
+            ],
+        };
+        assert_eq!(
+            bulk_failure_summary(&response).as_deref(),
+            Some("1 failed to register: typo-name: access revoked")
+        );
+        let clean = BulkCreateRepositoriesResponse {
+            results: vec![result("ok", BulkCreateOutcomeDto::Registered)],
+        };
+        assert!(bulk_failure_summary(&clean).is_none());
     }
 }
