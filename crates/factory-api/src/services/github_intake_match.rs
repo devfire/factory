@@ -113,7 +113,9 @@ pub(crate) fn comment_mentions_handle(body: &str, handle: &str) -> bool {
         "@{}",
         handle.trim().trim_start_matches('@').to_ascii_lowercase()
     );
-    let lower = body.to_ascii_lowercase();
+    // GitHub does not notify on mentions inside quoted replies, fenced
+    // code blocks, or inline code, so blank those regions before matching.
+    let lower = strip_non_mention_regions(body).to_ascii_lowercase();
     let mut start = 0;
     while let Some(pos) = lower.get(start..).and_then(|s| s.find(&needle)) {
         let abs = start + pos;
@@ -134,6 +136,81 @@ pub(crate) fn comment_mentions_handle(body: &str, handle: &str) -> bool {
         start = abs + needle.len();
     }
     false
+}
+
+/// Blanks the regions of a Markdown comment body that GitHub does not treat
+/// as mentions: fenced code blocks, blockquoted lines, and inline code
+/// spans. Blanking (rather than deleting) keeps byte offsets stable.
+fn strip_non_mention_regions(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut fence: Option<char> = None;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_backtick_fence = trimmed.starts_with("```");
+        let is_tilde_fence = trimmed.starts_with("~~~");
+        if fence.is_some() {
+            if (fence == Some('`') && is_backtick_fence)
+                || (fence == Some('~') && is_tilde_fence)
+            {
+                fence = None;
+            }
+            blank_line(line, &mut out);
+        } else if is_backtick_fence {
+            fence = Some('`');
+            blank_line(line, &mut out);
+        } else if is_tilde_fence {
+            fence = Some('~');
+            blank_line(line, &mut out);
+        } else if trimmed.starts_with('>') {
+            blank_line(line, &mut out);
+        } else {
+            strip_inline_code(line, &mut out);
+        }
+    }
+    out
+}
+
+fn blank_line(line: &str, out: &mut String) {
+    for c in line.chars() {
+        out.push(if c == '\n' { '\n' } else { ' ' });
+    }
+}
+
+/// Blanks inline code spans (a backtick run and its matching closer) in
+/// `line`, appending the rest verbatim. An unmatched backtick run is
+/// literal text, so it is kept.
+fn strip_inline_code(line: &str, out: &mut String) {
+    let mut rest = line;
+    while let Some(open_at) = rest.find('`') {
+        let after = &rest[open_at..];
+        let run_len = after.len() - after.trim_start_matches('`').len();
+        let content = &after[run_len..];
+        let Some(close_at) = find_backtick_run(content, run_len) else {
+            out.push_str(&rest[..open_at + run_len]);
+            rest = content;
+            continue;
+        };
+        out.push_str(&rest[..open_at]);
+        blank_line(&rest[open_at..open_at + run_len + close_at + run_len], out);
+        rest = &rest[open_at + run_len + close_at + run_len..];
+    }
+    out.push_str(rest);
+}
+
+/// Returns the start index of the first backtick run of exactly `len`
+/// backticks in `text`, or `None` if there is no such run.
+fn find_backtick_run(text: &str, len: usize) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(pos) = text.get(offset..)?.find('`') {
+        let run_start = offset + pos;
+        let after = text.get(run_start..)?;
+        let run_len = after.len() - after.trim_start_matches('`').len();
+        if run_len == len {
+            return Some(run_start);
+        }
+        offset = run_start + run_len;
+    }
+    None
 }
 
 pub(crate) fn build_github_issue_work_item(
@@ -203,5 +280,36 @@ pub(crate) fn build_github_issue_work_item(
             user_id: auth.user_id,
             login: auth.login,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::comment_mentions_handle;
+
+    #[test]
+    fn mentions_in_quotes_and_code_do_not_trigger() {
+        assert!(comment_mentions_handle(
+            "please @factory take a look",
+            "factory"
+        ));
+        assert!(!comment_mentions_handle(
+            "> @factory take a look",
+            "factory"
+        ));
+        assert!(!comment_mentions_handle(
+            "```\n@factory take a look\n```",
+            "factory"
+        ));
+        assert!(!comment_mentions_handle("run `@factory` now", "factory"));
+        assert!(!comment_mentions_handle(
+            "run ``code @factory`` now",
+            "factory"
+        ));
+        // A real mention after quoted/code regions still triggers.
+        assert!(comment_mentions_handle(
+            "> quoted `@factory`\n\n@factory please",
+            "factory"
+        ));
     }
 }
