@@ -249,6 +249,7 @@ pub(super) async fn run_bwrap_and_capture(
         // always finishes in bounded time; it is aborted on every exit path.
         let mut quota_task: Option<tokio::task::JoinHandle<Result<bool, std::io::Error>>> = None;
         let mut quota_started: Option<Instant> = None;
+        let mut consecutive_measure_errors: u32 = 0;
         let status = loop {
             tokio::select! {
                 () = cancel.cancelled() => {
@@ -303,7 +304,7 @@ pub(super) async fn run_bwrap_and_capture(
                         None => Ok(false),
                     };
                     match check {
-                        Ok(false) => {}
+                        Ok(false) => consecutive_measure_errors = 0,
                         Ok(true) => {
                             kill_and_reap(&mut child).await;
                             stop_readers(stdout_task, stderr_task).await;
@@ -319,15 +320,29 @@ pub(super) async fn run_bwrap_and_capture(
                             // Unmeasurable is not over quota: an unreadable
                             // directory (a normal permission-error test) must
                             // not be reported, or retried, as a quota breach.
-                            kill_and_reap(&mut child).await;
-                            stop_readers(stdout_task, stderr_task).await;
-                            let measure_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
-                                message: format!(
-                                    "sandbox disk usage could not be measured: {error}"
-                                ),
-                                retryable: false,
-                            });
-                            return Err(revoked_spend_error(session, measure_error).await);
+                            // A single failure is transient (the walk races
+                            // with builds replacing directories); only
+                            // several in a row kill the run.
+                            consecutive_measure_errors =
+                                consecutive_measure_errors.saturating_add(1);
+                            if consecutive_measure_errors < MAX_CONSECUTIVE_QUOTA_MEASURE_ERRORS {
+                                tracing::warn!(
+                                    error = %error,
+                                    consecutive_measure_errors,
+                                    "sandbox disk usage could not be measured; continuing"
+                                );
+                            } else {
+                                kill_and_reap(&mut child).await;
+                                stop_readers(stdout_task, stderr_task).await;
+                                let measure_error =
+                                    HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+                                        message: format!(
+                                            "sandbox disk usage could not be measured: {error}"
+                                        ),
+                                        retryable: false,
+                                    });
+                                return Err(revoked_spend_error(session, measure_error).await);
+                            }
                         }
                     }
                     next_quota_check = Instant::now() + next_check_delay(check_started.elapsed());
@@ -446,6 +461,15 @@ type TailReaderTask = tokio::task::JoinHandle<Result<StreamCapture, HarnessError
 /// How long the readers of a killed child get to reach end of stream.
 const READER_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Consecutive quota checks that fail to measure the trees before the
+/// run is killed for it (issue #532). One transient failure (a
+/// directory replaced mid-walk) must not kill a healthy step; a tree
+/// that stays unmeasurable for several checks in a row is a harness
+/// error. The quota walk itself repairs owned mode-0000 directories
+/// (see `dir_size_capped`), so this only fires for directories this
+/// process cannot repair.
+const MAX_CONSECUTIVE_QUOTA_MEASURE_ERRORS: u32 = 3;
+
 /// Lets the readers of a killed child finish, so the last events are seen,
 /// then aborts them. Returns once both are gone: a dropped stdout reader
 /// records its open tool calls.
@@ -537,6 +561,45 @@ mod tests {
         ));
         assert!(!err.side_effect_started);
         assert!(!launched.exists());
+    }
+
+    /// Issue #532: a mode-0000 directory created inside the workspace
+    /// must not kill a healthy step. The quota walk repairs the owned
+    /// directory (owner read+execute) and keeps measuring.
+    #[tokio::test]
+    async fn mode_zero_directory_in_workspace_does_not_kill_healthy_step() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = super::ProxySession {
+            token_guard: None,
+            redaction_secrets: Vec::new(),
+            models_yml_path: None,
+            mcp_json_path: None,
+            mcp_config_yml_path: None,
+            proxy_socket_host_path: None,
+            scoped_providers: Vec::new(),
+            scoped_connections: Vec::new(),
+        };
+
+        let result = super::run_bwrap_and_capture(
+            tokio::process::Command::new("sh")
+                .args(["-c", "mkdir -m 0 d; sleep 2"])
+                .current_dir(root.path()),
+            factory_core::model::OutputByteLimit::try_new(1024).unwrap(),
+            super::StdoutMode::Raw,
+            &mut session,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            tokio_util::sync::CancellationToken::new(),
+            super::DiskQuotaDirs {
+                workspace_dir: root.path(),
+                out_dir: root.path(),
+            },
+            &factory_core::model::OutputSink::discard(),
+            &factory_core::trace::TraceSink::discard(),
+        )
+        .await;
+
+        let captured = result.unwrap();
+        assert_eq!(captured.exit_code, 0);
     }
 
     #[tokio::test]

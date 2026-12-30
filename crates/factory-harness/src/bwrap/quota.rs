@@ -6,11 +6,13 @@ use super::{
 };
 use std::collections::HashSet;
 use std::io;
+#[cfg(unix)]
+use std::io::BufRead as _;
 use std::path::Path;
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
 /// Host directories whose growth the writable-disk quota watchdog bounds
 /// (`/workspace` above its checkout baseline, `/out` from empty).
@@ -36,7 +38,10 @@ fn vanished(error: &io::Error) -> bool {
 /// (device, inode), so a linked file is not charged per path. Symlinks are
 /// never followed (their own size counts, not the target's), so a
 /// sandbox-planted symlink cannot inflate or escape the measurement.
-/// Entries that vanish mid-walk are skipped.
+/// Entries that vanish mid-walk are skipped. An unreadable directory
+/// owned by this process is repaired (owner read+execute added, issue
+/// #532) and retried once, so one mode-0000 fixture directory cannot
+/// make a healthy tree unmeasurable.
 ///
 /// Exceeding either cap returns a total above `cap_bytes`, so callers
 /// checking `total > cap_bytes` trip on a byte overflow and on an
@@ -56,6 +61,12 @@ pub(crate) fn dir_size_capped(root: &Path, cap_bytes: u64, max_entries: u64) -> 
         let dir_entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if vanished(&error) => continue,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                match read_dir_with_owner_access(&dir) {
+                    Ok(entries) => entries,
+                    Err(_) => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         };
         for entry in dir_entries {
@@ -94,6 +105,57 @@ pub(crate) fn dir_size_capped(root: &Path, cap_bytes: u64, max_entries: u64) -> 
         }
     }
     Ok(total)
+}
+
+/// Retries `read_dir` after adding owner read+execute to an unreadable
+/// directory. The sandbox runs as this process's uid, so it owns every
+/// directory it creates and a mode-0000 fixture directory can be
+/// repaired in place instead of killing a healthy step (issue #532).
+/// Adding `r+x` changes the fixture's permission bits; the alternative
+/// (skipping the directory) would let the sandbox hide disk use there.
+///
+/// # Errors
+///
+/// The directory could not be repaired, or is still unreadable after
+/// the repair: the tree stays unmeasurable.
+#[cfg(unix)]
+fn read_dir_with_owner_access(dir: &Path) -> io::Result<std::fs::ReadDir> {
+    ensure_owner_read_execute(dir)?;
+    std::fs::read_dir(dir)
+}
+
+#[cfg(not(unix))]
+fn read_dir_with_owner_access(dir: &Path) -> io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(dir)
+}
+
+#[cfg(unix)]
+fn ensure_owner_read_execute(dir: &Path) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() {
+        // `symlink_metadata` does not follow links, so a symlink here is
+        // not a directory and must not be chmodded through.
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let mode = nix::sys::stat::Mode::from_bits_truncate((metadata.mode() | 0o500) & 0o7777);
+    // Chmod relative to the parent fd (the parent was listed to discover
+    // this directory) with `AT_SYMLINK_NOFOLLOW`, so a symlink swapped
+    // in mid-walk is not followed to a target outside the tree.
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name())
+        && let Ok(parent_file) = std::fs::File::open(parent)
+    {
+        return nix::sys::stat::fchmodat(
+            parent_file,
+            name,
+            mode,
+            nix::sys::stat::FchmodatFlags::NoFollowSymlink,
+        )
+        .map_err(io::Error::from);
+    }
+    // The parent is not openable (e.g. the measured root itself is the
+    // unreadable directory): fall back to a path chmod, already gated
+    // on the `is_dir` check above.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode.bits()))
 }
 
 /// Total size of the workspace tree before the run (full walk, no
@@ -145,22 +207,39 @@ fn process_tree(pid: u32) -> Vec<u32> {
     tree
 }
 
-/// Allocated bytes held by files that were deleted while still open by
-/// `pid` or its descendants. The path walk cannot see these: the space is
-/// held until the last descriptor closes, so without this the sandbox
-/// could hide unbounded usage by unlinking files it keeps open. Returns
-/// early once the quota itself is exceeded. Races with processes exiting
+/// Allocated bytes held by files that were deleted while still in use by
+/// `pid` or its descendants. The path walk cannot see these: the space
+/// is held until the last reference closes, so without this the sandbox
+/// could hide unbounded usage by unlinking files it keeps open. Two
+/// kernel-visible references are counted (issue #531):
+///
+/// - open descriptors: `/proc/<pid>/fd` symlinks ending in ` (deleted)`,
+///   charged by allocated blocks, each inode once;
+/// - memory mappings: `/proc/<pid>/maps` ranges whose path ends in
+///   ` (deleted)`. A file that is mapped, unlinked and closed has no
+///   descriptor left, but its blocks stay on disk until the mapping
+///   goes. A mapping's length is an upper bound on the blocks it can
+///   hold (untouched sparse pages hold none), so this over-counts,
+///   never under-counts.
+///
+/// A process that makes itself uninspectable (`PR_SET_DUMPABLE` 0)
+/// leaves both `/proc` views unreadable to a non-root worker; its
+/// hidden usage cannot be bounded, so it is counted as over quota
+/// (fail closed, the #531 stopgap) instead of as zero. Returns early
+/// once the quota itself is exceeded. Races with processes exiting
 /// are ignored; on non-Unix targets there is no `/proc`, so this is 0.
 #[cfg(unix)]
 pub(crate) fn deleted_open_bytes(pid: u32) -> u64 {
+    /// Sentinel above the quota: hidden usage could not be bounded.
+    const UNINSPECTABLE: u64 = SANDBOX_WRITABLE_QUOTA_BYTES.saturating_add(1);
     let mut total: u64 = 0;
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     for pid in process_tree(pid) {
-        let fd_dir = std::path::Path::new("/proc")
-            .join(pid.to_string())
-            .join("fd");
-        let Ok(fds) = std::fs::read_dir(&fd_dir) else {
-            continue;
+        let proc_dir = std::path::Path::new("/proc").join(pid.to_string());
+        let fds = match std::fs::read_dir(proc_dir.join("fd")) {
+            Ok(fds) => fds,
+            Err(error) if vanished(&error) => continue,
+            Err(_) => return UNINSPECTABLE,
         };
         for fd in fds.flatten() {
             let Ok(link) = std::fs::read_link(fd.path()) else {
@@ -174,6 +253,34 @@ pub(crate) fn deleted_open_bytes(pid: u32) -> u64 {
                 if total > SANDBOX_WRITABLE_QUOTA_BYTES {
                     return total;
                 }
+            }
+        }
+        let maps = match std::fs::File::open(proc_dir.join("maps")) {
+            Ok(maps) => maps,
+            Err(error) if vanished(&error) => continue,
+            Err(_) => return UNINSPECTABLE,
+        };
+        let reader = std::io::BufReader::new(maps);
+        for line in reader.lines().map_while(Result::ok) {
+            if !line.ends_with(" (deleted)") {
+                continue;
+            }
+            let Some((start, end)) = line
+                .split_whitespace()
+                .next()
+                .and_then(|range| range.split_once('-'))
+                .and_then(|(start, end)| {
+                    Some((
+                        u64::from_str_radix(start, 16).ok()?,
+                        u64::from_str_radix(end, 16).ok()?,
+                    ))
+                })
+            else {
+                continue;
+            };
+            total = total.saturating_add(end.saturating_sub(start));
+            if total > SANDBOX_WRITABLE_QUOTA_BYTES {
+                return total;
             }
         }
     }
@@ -235,7 +342,7 @@ pub(super) async fn over_disk_quota(
 
 #[cfg(test)]
 mod tests {
-    use super::dir_size_capped;
+    use super::{SANDBOX_WRITABLE_QUOTA_BYTES, deleted_open_bytes, dir_size_capped};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -284,7 +391,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_dir_is_a_measure_error_not_over_quota() {
+    async fn owned_unreadable_dir_is_repaired_and_measured_not_over_quota() {
         let root = tempfile::tempdir().unwrap();
         let locked = root.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
@@ -304,11 +411,26 @@ mod tests {
             return;
         }
         let result = super::over_disk_quota(root.path(), root.path(), 0, None).await;
+        let repaired = std::fs::read_dir(&locked).is_ok();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        assert!(
+            matches!(result, Ok(false)),
+            "repaired tree must read as under quota, not as a measure error"
+        );
+        assert!(repaired, "mode-0000 dir must gain owner access");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_loop_tree_is_a_measure_error_not_over_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::os::unix::fs::symlink(&workspace, &workspace).unwrap();
+        let result = super::over_disk_quota(&workspace, root.path(), 0, None).await;
         assert!(
             result.is_err(),
             "unmeasurable tree must not read as over quota"
@@ -337,5 +459,93 @@ mod tests {
         assert!(super::deleted_open_bytes(std::process::id()) >= 32 * 1024);
         drop(held);
         Ok(())
+    }
+
+    /// Spawns a `python3` child running `script` with `arg` as argv[1],
+    /// once it prints its ready line. Returns `None` when `python3` is
+    /// unavailable or the script fails, so the caller can skip instead
+    /// of failing on an environment without the interpreter. The child
+    /// keeps sleeping after the ready line; callers must stop it.
+    #[cfg(unix)]
+    fn spawn_ready_python_child(
+        script: &str,
+        arg: &std::path::Path,
+    ) -> Option<(
+        std::process::Child,
+        std::io::BufReader<std::process::ChildStdout>,
+    )> {
+        use std::io::BufRead as _;
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(arg)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = std::io::BufReader::new(child.stdout.take()?);
+        let mut line = String::new();
+        if stdout.read_line(&mut line).ok().is_none_or(|n| n == 0) {
+            drop(child.kill());
+            drop(child.wait());
+            return None;
+        }
+        Some((child, stdout))
+    }
+
+    #[cfg(unix)]
+    fn stop_child(child: &mut std::process::Child) {
+        drop(child.kill());
+        drop(child.wait());
+    }
+
+    /// Issue #531: a file that is mapped, unlinked and closed has no
+    /// descriptor, so the fd scan sees nothing; the maps scan must
+    /// still charge its blocks.
+    #[cfg(unix)]
+    #[test]
+    fn mapped_deleted_file_bytes_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mapped");
+        let script = "import mmap,os,sys,time; f=open(sys.argv[1],'w+b'); \
+            f.write(b'\\0'*131072); m=mmap.mmap(f.fileno(),0); \
+            os.unlink(sys.argv[1]); f.close(); \
+            print('ready',flush=True); time.sleep(30)";
+        let Some((mut child, _stdout)) = spawn_ready_python_child(script, &path) else {
+            return;
+        };
+        let bytes = deleted_open_bytes(child.id());
+        stop_child(&mut child);
+        assert!(
+            bytes >= 64 * 1024,
+            "mapped deleted file must be charged, got {bytes}"
+        );
+    }
+
+    /// Issue #531: a process that sets itself non-dumpable hides both
+    /// `/proc` views; its hidden usage cannot be bounded and must
+    /// count as over quota, not as zero.
+    #[cfg(unix)]
+    #[test]
+    fn non_dumpable_child_counts_over_quota() {
+        let root = tempfile::tempdir().unwrap();
+        // PR_SET_DUMPABLE is 4.
+        let script = "import ctypes,time; \
+            ctypes.CDLL(None).prctl(4,0,0,0,0); \
+            print('ready',flush=True); time.sleep(30)";
+        let Some((mut child, _stdout)) = spawn_ready_python_child(script, root.path()) else {
+            return;
+        };
+        if std::fs::read_dir(format!("/proc/{}/fd", child.id())).is_ok() {
+            // Privileged test runner can inspect non-dumpable processes.
+            stop_child(&mut child);
+            return;
+        }
+        let bytes = deleted_open_bytes(child.id());
+        stop_child(&mut child);
+        assert!(
+            bytes > SANDBOX_WRITABLE_QUOTA_BYTES,
+            "uninspectable child must count over quota, got {bytes}"
+        );
     }
 }
