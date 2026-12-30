@@ -1143,6 +1143,58 @@ async fn workflow_pages_fail_when_mcp_data_cannot_be_loaded() {
 }
 
 #[tokio::test]
+async fn rebound_mcp_server_prefills_its_tool_ceiling() {
+    // #391: re-binding must not silently drop an existing tool ceiling.
+    let s = setup().await;
+    let ws = web_state(&s);
+    let wf_id = s.fake.bindings.lock().unwrap()[0].workflow_id;
+    // Drop the seed binding; the POST below is the only bind.
+    s.fake.bindings.lock().unwrap().clear();
+    let router = axum::Router::new()
+        .ui_route("/ui/workflows/{id}", get(ui::workflow_detail))
+        .ui_route(
+            "/ui/workflows/{workflow_id}/mcp-servers/{server_id}/bind",
+            post(ui::bind_workflow_mcp),
+        )
+        .layer(Extension(s.ctx.clone()))
+        .layer(Extension(CsrfToken(csrf())))
+        .with_state(ws);
+    let bind = format!(
+        "/ui/workflows/{wf_id}/mcp-servers/{}/bind",
+        s.server_id.as_uuid()
+    );
+    let (st, _, body) = req(
+        &router,
+        "POST",
+        &bind,
+        None,
+        Some(format!(
+            "csrf_token={}&allowed_tools=read_issues,read_prs",
+            csrf()
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER, "{body}");
+    let (st, _, body) = req(
+        &router,
+        "GET",
+        &format!("/ui/workflows/{wf_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("value=\"read_issues, read_prs\""),
+        "bind form must prefill the current ceiling: {body}"
+    );
+    assert!(
+        body.contains(">Update<"),
+        "bound row must say Update: {body}"
+    );
+}
+
+#[tokio::test]
 async fn injected_clients_and_private_allowlist_reach_the_oauth_engine() {
     // A real private address of this host: loopback is always refused, and
     // only an allowlisted private target may receive a connection.

@@ -174,6 +174,11 @@ pub struct McpBindingRow {
 pub struct McpServerOption {
     pub id: String,
     pub name: String,
+    pub bound: bool,
+    /// Comma-joined current ceiling, prefilled into the bind form so
+    /// re-submitting a bound server cannot silently widen it to all tools.
+    /// Empty when unbound or when the binding already allows all tools.
+    pub allowed_tools: String,
 }
 
 #[derive(Template)]
@@ -369,6 +374,17 @@ async fn load_mcp_bindings(
     workflow_id: Uuid,
 ) -> Result<(Vec<McpBindingRow>, Vec<McpServerOption>), ApiError> {
     let (bindings, servers) = load_mcp(state, auth, Some(workflow_id)).await?;
+    let by_server: std::collections::HashMap<_, String> = bindings
+        .iter()
+        .map(|b| {
+            (
+                b.mcp_server_id,
+                b.allowed_tools
+                    .as_deref()
+                    .map_or_else(String::new, |tools| tools.join(", ")),
+            )
+        })
+        .collect();
     let bindings = bindings
         .into_iter()
         .map(|b| McpBindingRow {
@@ -379,9 +395,14 @@ async fn load_mcp_bindings(
         .collect();
     let servers = servers
         .iter()
-        .map(|s| McpServerOption {
-            id: s.id.to_string(),
-            name: s.name.as_str().to_owned(),
+        .map(|s| {
+            let bound = by_server.contains_key(&s.id);
+            McpServerOption {
+                id: s.id.to_string(),
+                name: s.name.as_str().to_owned(),
+                bound,
+                allowed_tools: by_server.get(&s.id).cloned().unwrap_or_default(),
+            }
         })
         .collect();
     Ok((bindings, servers))

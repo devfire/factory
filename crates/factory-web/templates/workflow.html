@@ -181,8 +181,8 @@
         <form method="post" action="/ui/workflows/{{ id }}/mcp-servers/{{ s.id }}/bind" class="form-foot form-inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <span>{{ s.name }}</span>
-          <input class="form-input" type="text" name="allowed_tools" placeholder="All tools (includes any current and future tools exposed by this server)" aria-label="allowed_tools ceiling (comma-separated, empty for all tools)" />
-          <button class="btn btn-ghost" type="submit">Bind</button>
+          <input class="form-input" type="text" name="allowed_tools" value="{{ s.allowed_tools }}" placeholder="All tools (includes any current and future tools exposed by this server)" aria-label="allowed_tools ceiling (comma-separated, empty for all tools)" />
+          <button class="btn btn-ghost" type="submit">{% if s.bound %}Update{% else %}Bind{% endif %}</button>
         </form>
         {% endfor %}
         {% endif %}
