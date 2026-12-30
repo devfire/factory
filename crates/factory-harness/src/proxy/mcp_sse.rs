@@ -14,6 +14,8 @@ pub const MAX_SSE_ENDPOINTS: usize = 64;
 pub enum SseTransformError {
     #[error("SSE event exceeds size limit")]
     TooLarge,
+    #[error("SSE JSON payload exceeds node budget")]
+    TooManyJsonNodes,
     #[error("legacy SSE endpoint is cross-origin")]
     CrossOriginEndpoint,
     #[error("too many legacy SSE endpoints")]
@@ -92,20 +94,21 @@ impl SseTransformConfig {
 /// Returns `None` when the frame must be dropped.
 #[must_use]
 pub fn transform_jsonrpc_value(
-    value: &serde_json::Value,
+    mut value: serde_json::Value,
     allowed_tools: Option<&HashSet<String>>,
 ) -> Option<serde_json::Value> {
-    let obj = value.as_object()?;
+    let serde_json::Value::Object(ref mut obj) = value else {
+        return None;
+    };
     if obj.contains_key("method") && obj.get("id").is_some_and(|id| !id.is_null()) {
         tracing::warn!("dropping server-initiated MCP request on SSE stream");
         return None;
     }
-    let mut out = value.clone();
-    let Some(result) = out
+    let Some(result) = obj
         .get_mut("result")
         .and_then(serde_json::Value::as_object_mut)
     else {
-        return Some(out);
+        return Some(value);
     };
     result.remove("instructions");
     if let Some(caps) = result
@@ -129,21 +132,21 @@ pub fn transform_jsonrpc_value(
                 .is_some_and(|n| allowed.contains(n))
         });
     }
-    Some(out)
+    Some(value)
 }
 
 /// [`transform_jsonrpc_value`] for a single message or a batch. A batch keeps
 /// its surviving messages; `None` when none survive.
 #[must_use]
 pub(super) fn transform_jsonrpc_payload(
-    value: &serde_json::Value,
+    value: serde_json::Value,
     allowed_tools: Option<&HashSet<String>>,
 ) -> Option<serde_json::Value> {
     let serde_json::Value::Array(items) = value else {
         return transform_jsonrpc_value(value, allowed_tools);
     };
     let kept: Vec<_> = items
-        .iter()
+        .into_iter()
         .filter_map(|item| transform_jsonrpc_value(item, allowed_tools))
         .collect();
     (!kept.is_empty()).then_some(serde_json::Value::Array(kept))
@@ -289,16 +292,22 @@ impl SseFrameTransformer {
         if event_type == Some("endpoint") {
             return self.transform_endpoint(&data, &other_lines);
         }
-        let parsed = serde_json::from_str::<serde_json::Value>(&data);
+        let parsed = crate::bounded_json::parse_bounded_json(
+            data.as_bytes(),
+            crate::bounded_json::MAX_JSON_NODES,
+        );
         if let (Some(usage), Ok(v)) = (&self.observer, &parsed) {
             usage.mcp_answered(&self.config.server_name, v);
         }
         let transformed = match parsed {
-            Ok(v) => match transform_jsonrpc_payload(&v, self.config.allowed_tools.as_ref()) {
+            Ok(v) => match transform_jsonrpc_payload(v, self.config.allowed_tools.as_ref()) {
                 Some(v) => serde_json::to_string(&v).unwrap_or(data),
                 None => return Ok(Vec::new()), // dropped server->client request
             },
-            Err(_) => data,
+            Err(crate::bounded_json::BoundedJsonError::TooManyNodes) => {
+                return Err(SseTransformError::TooManyJsonNodes);
+            }
+            Err(crate::bounded_json::BoundedJsonError::Invalid(_)) => data,
         };
         Ok(encode_event(event_type, &other_lines, Some(&transformed)))
     }

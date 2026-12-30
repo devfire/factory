@@ -41,6 +41,7 @@ fn classify_transform(error: &SseTransformError) -> PreflightError {
     match error {
         SseTransformError::Entropy(_) => PreflightError::Retryable(error.to_string()),
         SseTransformError::TooLarge
+        | SseTransformError::TooManyJsonNodes
         | SseTransformError::CrossOriginEndpoint
         | SseTransformError::TooManyEndpoints
         | SseTransformError::InvalidEndpoint => PreflightError::NonRetryable(error.to_string()),

@@ -130,13 +130,16 @@ pub(super) async fn build_mcp_response(
         return local_response(local_errors, true);
     }
     if content_type.contains("json") && !buf.is_empty() {
-        // Fail closed: a JSON-typed body that does not parse is never
-        // relayed raw (the client would interpret it unchecked).
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        // Fail closed: a JSON-typed body that does not parse or exceeds
+        // the node budget is never relayed raw (the client would
+        // interpret it unchecked, or an unbounded tree would OOM the worker).
+        let Ok(v) =
+            crate::bounded_json::parse_bounded_json(&buf, crate::bounded_json::MAX_JSON_NODES)
+        else {
             return dropped_response(status, &request_id);
         };
         grant.usage.mcp_answered(&config.name, &v);
-        let Some(v) = merge_json(&v, config, local_errors) else {
+        let Some(v) = merge_json(v, config, local_errors) else {
             return dropped_response(status, &request_id);
         };
         return builder
@@ -177,7 +180,7 @@ fn dropped_response(status: StatusCode, request_id: &serde_json::Value) -> Respo
 /// Sanitizes the upstream payload and appends the locally produced errors.
 /// Returns `None` when nothing is left to relay.
 fn merge_json(
-    value: &serde_json::Value,
+    value: serde_json::Value,
     config: &McpGrantConfig,
     local_errors: Vec<serde_json::Value>,
 ) -> Option<serde_json::Value> {

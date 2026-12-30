@@ -213,6 +213,63 @@ async fn non_identity_content_encoding_and_unparseable_json_are_refused() {
 }
 
 #[tokio::test]
+async fn over_budget_mcp_json_and_sse_payloads_are_refused() {
+    // 200,000 small objects (~400,001 DOM nodes) fit well under the 8 MiB
+    // byte cap but exceed MAX_JSON_NODES.
+    let mut dense = String::with_capacity(200_000 * 7 + 2);
+    dense.push('[');
+    for i in 0..200_000 {
+        if i > 0 {
+            dense.push(',');
+        }
+        dense.push_str(r#"{"":0}"#);
+    }
+    dense.push(']');
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(dense.clone(), "application/json"))
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("-32603"), "{body}");
+    assert!(!body.contains(r#"{"":0}"#), "over-budget JSON was relayed");
+
+    // Same over-budget payload delivered inside a single SSE event: must
+    // not be relayed raw.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {dense}\n\n"), "text/event-stream"),
+        )
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (_status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
+    assert!(
+        !body.contains(r#"{"":0}"#),
+        "over-budget SSE event was relayed: {body}"
+    );
+}
+
+#[tokio::test]
 async fn hanging_session_delete_does_not_fail_preflight() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
