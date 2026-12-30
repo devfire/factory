@@ -1,6 +1,6 @@
 use super::live::LiveTap;
 use super::nul::{strip_nul, strip_nul_json};
-use super::omp_trace::ToolTracer;
+use super::omp_trace::{MAX_TRACE_LINE_BYTES, ToolTracer};
 use super::outcome::with_grant_spend;
 use super::quota::{DiskQuotaDirs, next_check_delay, over_disk_quota, workspace_size};
 use super::session::{ProxySession, revoke_and_snapshot};
@@ -159,13 +159,8 @@ fn spawn_output_readers(
         StdoutMode::OmpJsonStream => tap.decoding_omp(),
         StdoutMode::Raw => tap,
     };
-    let tools = (stdout_mode == StdoutMode::OmpJsonStream).then(|| {
-        ToolTracer::new(
-            trace.clone(),
-            secrets,
-            MAX_OMP_LINE_PARSE_BYTES.max(max_bytes),
-        )
-    });
+    let tools = (stdout_mode == StdoutMode::OmpJsonStream)
+        .then(|| ToolTracer::new(trace.clone(), secrets, MAX_TRACE_LINE_BYTES));
     let stdout = spawn_tail_reader(
         child.stdout.take(),
         max_bytes,

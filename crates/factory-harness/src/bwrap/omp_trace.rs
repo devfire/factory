@@ -14,8 +14,13 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
+use crate::bounded_json::{MAX_JSON_NODES, parse_bounded_json};
 use crate::proxy::redact_secrets;
 
+/// Longest stdout line buffered for tool tracing (256 KiB, matching
+/// `live_omp`). Tool start/end events are small; larger lines are
+/// transcripts and are skipped rather than parsed into a DOM.
+pub(super) const MAX_TRACE_LINE_BYTES: usize = 256 * 1024;
 const MAX_OPEN_CALLS: usize = 256;
 const MAX_CALL_ID_BYTES: usize = 128;
 
@@ -45,7 +50,7 @@ impl ToolTracer {
             sink,
             secrets: secrets.to_vec(),
             line: Vec::new(),
-            max_line,
+            max_line: max_line.min(MAX_TRACE_LINE_BYTES),
             overlong: false,
             open: HashMap::new(),
             started_calls: 0,
@@ -75,7 +80,7 @@ impl ToolTracer {
         if !line.windows(MARKER.len()).any(|window| window == MARKER) {
             return;
         }
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+        let Ok(event) = parse_bounded_json(line, MAX_JSON_NODES) else {
             return;
         };
         let text = |key: &str| event.get(key).and_then(Value::as_str);
@@ -139,7 +144,9 @@ impl Drop for ToolTracer {
     fn drop(&mut self) {
         // A final line without a newline may be the end event.
         let line = std::mem::take(&mut self.line);
-        self.event(&line);
+        if !std::mem::take(&mut self.overlong) {
+            self.event(&line);
+        }
         for (call_id, call) in std::mem::take(&mut self.open) {
             self.emit(call_id, call, SpanStatus::Aborted);
         }
@@ -203,5 +210,31 @@ mod tests {
             "{\"type\":\"tool_execution_start\",\"toolCallId\":\"a\",\"toolName\":\"bash\"}\n",
         ]);
         assert_eq!(spans.len(), 1);
+    }
+
+    #[test]
+    fn over_budget_args_line_records_no_span() {
+        // More than MAX_JSON_NODES elements inside `args`, while still
+        // fitting under MAX_TRACE_LINE_BYTES so the node budget (not the
+        // line length cap) is what rejects it.
+        let mut line = String::with_capacity(MAX_TRACE_LINE_BYTES);
+        line.push_str(
+            r#"{"type":"tool_execution_start","toolCallId":"a","toolName":"bash","args":["#,
+        );
+        for i in 0..=MAX_JSON_NODES {
+            if i > 0 {
+                line.push(',');
+            }
+            line.push('0');
+        }
+        line.push_str("]}\n");
+        assert!(line.len() <= MAX_TRACE_LINE_BYTES);
+
+        let (sink, mut rx) = TraceSink::channel(16);
+        let mut tracer = ToolTracer::new(sink, &[], MAX_TRACE_LINE_BYTES);
+        tracer.push(line.as_bytes());
+        drop(tracer);
+        let spans: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(spans.is_empty(), "expected no span, got {spans:?}");
     }
 }
