@@ -196,6 +196,63 @@ async fn merged_environment_over_the_cap_is_refused_before_launch() {
     );
 }
 
+fn with_origin_title(claimed: &mut ClaimedTask, title: &str) {
+    claimed.run.origin = Some(crate::intake::RunWorkOrigin {
+        work_item_id: crate::ids::WorkItemId::new(),
+        source_kind: crate::intake::WorkSourceKind::GithubIssue,
+        external_url: Some("https://example.invalid/issues/1".to_owned()),
+        external_issue_number: Some(1),
+        title: title.to_owned(),
+        same_repository_issue: true,
+    });
+}
+
+#[test]
+fn change_request_title_and_prompt_keep_ampersand_and_angle_brackets_literal() {
+    // #411: PR titles and agent prompts are plain text, so `&` / `<` must
+    // stay literal there while the Markdown body keeps HTML escaping.
+    let (mut claimed, _, _) = fixture();
+    with_origin_title(&mut claimed, "Fix Vec<T> parsing & docs");
+    let action = GitPublishAction {
+        network: NetworkPolicy::Enabled,
+        change_request_base: Some("main".to_owned()),
+        change_request_title: Some("{{work_item.title}}".to_owned()),
+        change_request_body: Some("{{work_item.title}}".to_owned()),
+    };
+    let prepared = prepare_git_publish_action(&claimed, &action).unwrap();
+    let change_request = prepared.change_request.unwrap();
+    assert_eq!(change_request.title(), "Fix Vec<T> parsing & docs");
+    assert!(!change_request.title().contains("&amp;"));
+    assert!(!change_request.title().contains("&lt;"));
+    assert_eq!(change_request.body(), "Fix Vec&lt;T> parsing &amp; docs");
+    assert_eq!(
+        render_prompt_template("{{work_item.title}}", &claimed),
+        "Fix Vec<T> parsing & docs"
+    );
+}
+
+#[test]
+fn work_item_title_is_truncated_before_escaping() {
+    // #411: a 140-char raw title ending in `&` must keep the complete
+    // `&amp;` entity, not a truncated `&am...` fragment.
+    let (mut claimed, _, _) = fixture();
+    let title = format!("{}&", "x".repeat(139));
+    with_origin_title(&mut claimed, &title);
+    let origin = claimed.run.origin.as_ref();
+    assert_eq!(
+        render_work_item_placeholders("{{work_item.title}}", origin),
+        format!("{}&amp;", "x".repeat(139))
+    );
+    assert_eq!(
+        render_work_item_title_placeholders("{{work_item.title}}", origin),
+        title
+    );
+    assert_eq!(
+        render_prompt_template("{{work_item.title}}", &claimed),
+        title
+    );
+}
+
 #[test]
 fn change_request_body_is_not_truncated_below_the_validated_cap() {
     let (claimed, _, _) = fixture();

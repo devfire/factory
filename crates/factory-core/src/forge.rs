@@ -122,8 +122,38 @@ pub fn attribution_trailer(requested_by: &str, run_id: RunId) -> String {
 /// auto-close/cross-reference links (`#N`, `owner/repo#N`, `GH-N`, or issue
 /// URLs), or raw HTML / character entities (e.g. `<!--`, `<img ...>`,
 /// `&#64;user`) that GitHub would render as markup or a mention.
+///
+/// This is the **Markdown** variant: `&` and `<` are HTML-escaped because
+/// GitHub renders the result as Markdown/HTML. For plain-text destinations
+/// (pull-request titles, agent prompts) use
+/// [`neutralize_forge_text_plain`] or [`strip_forge_control_characters`]
+/// instead — GitHub and models show those literally, so literal `&amp;`
+/// would be shown verbatim (#411).
 #[must_use]
 pub fn neutralize_forge_text(text: &str) -> String {
+    neutralize_forge_text_inner(text, true)
+}
+
+/// Plain-text variant of [`neutralize_forge_text`]: strips control
+/// characters and defangs `@mentions`, GitHub references, image embeds and
+/// issue/PR URLs, but does **not** HTML-escape `&` and `<`, which plain-text
+/// surfaces (e.g. pull-request titles) display literally.
+#[must_use]
+pub fn neutralize_forge_text_plain(text: &str) -> String {
+    neutralize_forge_text_inner(text, false)
+}
+
+/// Strips every control character from `text`, keeping all other
+/// characters (including `&` and `<`) verbatim. For agent prompts, where
+/// the model must be able to search for the literal issue title (#411);
+/// callers that delimit the untrusted segment with `<...>` tags must
+/// escape `<` themselves (see `intake::prompt`).
+#[must_use]
+pub fn strip_forge_control_characters(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn neutralize_forge_text_inner(text: &str, escape_html: bool) -> String {
     // 1. Strip control characters except newline and tab.
     let cleaned: String = text
         .chars()
@@ -132,8 +162,15 @@ pub fn neutralize_forge_text(text: &str) -> String {
     // 2. Escape `&` and `<` first (`&` before `<`, so the `&` of the `&lt;`
     //    produced here is not itself escaped): GitHub then renders them as
     //    text, so no HTML comment/tag can hide the attribution trailer and
-    //    no entity can smuggle in `@`, `<`, or an image beacon.
-    let escaped = cleaned.replace('&', "&amp;").replace('<', "&lt;");
+    //    no entity can smuggle in `@`, `<`, or an image beacon. Markdown
+    //    destinations only: plain-text surfaces would show the entities
+    //    literally (#411), so callers truncate before calling and the
+    //    escaping here can never be cut in half by a later truncation.
+    let escaped = if escape_html {
+        cleaned.replace('&', "&amp;").replace('<', "&lt;")
+    } else {
+        cleaned
+    };
     // 3. Defang markdown image embeds `![...](...)` -> `[image: ...](...)`.
     let no_images = escaped.replace("![", "[image: ");
     // 4. Defang GitHub issue/PR URLs so they cannot auto-close or cross-link.
@@ -457,6 +494,22 @@ mod tests {
         assert_eq!(neutralize_forge_text("_@user"), "_@\u{200B}user");
         assert_eq!(neutralize_forge_text("@user"), "@\u{200B}user");
         assert_eq!(neutralize_forge_text("a@b"), "a@b");
+    }
+
+    #[test]
+    fn neutralize_plain_variant_keeps_ampersand_and_angle_brackets() {
+        // #411: plain-text surfaces show entities literally, so only
+        // mentions/references/control characters are defanged.
+        assert_eq!(
+            neutralize_forge_text_plain("Fix Vec<T> parsing & docs"),
+            "Fix Vec<T> parsing & docs"
+        );
+        assert_eq!(neutralize_forge_text_plain("&lt;"), "&lt;");
+        assert_eq!(
+            neutralize_forge_text_plain("@user #12"),
+            "@\u{200B}user #\u{200B}12"
+        );
+        assert_eq!(strip_forge_control_characters("a\u{0}b\nc"), "abc");
     }
 
     #[test]

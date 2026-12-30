@@ -378,7 +378,8 @@ pub fn render_status_comment(ctx: &OutboxRenderContext, public_base_url: Option<
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        let safe = truncate_chars(&neutralize_forge_text(reason), 500);
+        // Truncate before escaping so the cut cannot split an entity (#411).
+        let safe = neutralize_forge_text(&truncate_chars(reason, 500));
         lines.push(format!("- **Reason**: {safe}"));
     } else if let Some(failure) = match item.status {
         WorkItemStatus::Failed => Some("The run failed. Details are available in Factory."),

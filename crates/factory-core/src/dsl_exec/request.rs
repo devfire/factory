@@ -306,8 +306,10 @@ fn prepare_git_publish_action(
         change_request_body,
     ) {
         (Some(base), Some(title), Some(body)) => {
+            // Titles are plain text on GitHub: render the plain variant so
+            // `&` / `<` stay literal instead of showing as entities (#411).
             let rendered_title = crate::text::truncate_chars(
-                &render_work_item_placeholders(title, claimed.run.origin.as_ref())
+                &render_work_item_title_placeholders(title, claimed.run.origin.as_ref())
                     .chars()
                     .filter(|c| !c.is_control())
                     .collect::<String>(),
@@ -480,19 +482,50 @@ fn parse_artifact_paths(paths: &[String]) -> Result<Vec<RelativeArtifactPath>, R
         .collect()
 }
 
+/// The same work-item title rendered for each destination's text mode
+/// (#411): Markdown bodies keep HTML escaping, plain-text pull-request
+/// titles keep only mention/reference defanging, and agent prompts keep
+/// the raw title (control characters stripped) so the model can search
+/// for it verbatim. Each variant is truncated **before** escaping, so a
+/// length cut can never split an entity such as `&amp;` in half.
+struct WorkItemTemplateValues {
+    title_markdown: String,
+    title_plain: String,
+    title_prompt: String,
+    url: String,
+    issue_number: String,
+    close_keyword: String,
+}
+
+impl WorkItemTemplateValues {
+    fn empty() -> Self {
+        Self {
+            title_markdown: String::new(),
+            title_plain: String::new(),
+            title_prompt: String::new(),
+            url: String::new(),
+            issue_number: String::new(),
+            close_keyword: String::new(),
+        }
+    }
+}
+
 fn work_item_template_values(
     origin: Option<&crate::intake::RunWorkOrigin>,
-) -> (String, String, String, String) {
+) -> WorkItemTemplateValues {
     match origin {
         Some(orig) => {
-            let title =
-                crate::text::truncate_chars(&crate::forge::neutralize_forge_text(&orig.title), 140);
-            let url = orig.external_url.clone().unwrap_or_default();
-            let issue_num = orig.external_issue_number.map_or_default(|n| n.to_string());
-            let close_kw = crate::forge::change_request_link_trailer(orig).unwrap_or_default();
-            (title, url, issue_num, close_kw)
+            let raw_title = crate::text::truncate_chars(&orig.title, 140);
+            WorkItemTemplateValues {
+                title_markdown: crate::forge::neutralize_forge_text(&raw_title),
+                title_plain: crate::forge::neutralize_forge_text_plain(&raw_title),
+                title_prompt: crate::forge::strip_forge_control_characters(&raw_title),
+                url: orig.external_url.clone().unwrap_or_default(),
+                issue_number: orig.external_issue_number.map_or_default(|n| n.to_string()),
+                close_keyword: crate::forge::change_request_link_trailer(orig).unwrap_or_default(),
+            }
         }
-        None => (String::new(), String::new(), String::new(), String::new()),
+        None => WorkItemTemplateValues::empty(),
     }
 }
 
@@ -516,16 +549,35 @@ fn single_pass_replace(template: &str, placeholders: &[(&str, &str)]) -> String 
     out
 }
 
+/// Renders placeholders for a **Markdown** destination (change-request
+/// body): the title keeps HTML escaping.
 fn render_work_item_placeholders(
     template: &str,
     origin: Option<&crate::intake::RunWorkOrigin>,
 ) -> String {
-    let (wi_title, wi_url, wi_num, wi_close) = work_item_template_values(origin);
+    let values = work_item_template_values(origin);
     let placeholders: [(&str, &str); 4] = [
-        ("{{work_item.title}}", &wi_title),
-        ("{{work_item.url}}", &wi_url),
-        ("{{work_item.issue_number}}", &wi_num),
-        ("{{work_item.close_keyword}}", &wi_close),
+        ("{{work_item.title}}", &values.title_markdown),
+        ("{{work_item.url}}", &values.url),
+        ("{{work_item.issue_number}}", &values.issue_number),
+        ("{{work_item.close_keyword}}", &values.close_keyword),
+    ];
+    single_pass_replace(template, &placeholders)
+}
+
+/// Renders placeholders for a **plain-text** destination (change-request
+/// title): the title keeps no HTML entities, which GitHub would display
+/// literally in a title (#411).
+fn render_work_item_title_placeholders(
+    template: &str,
+    origin: Option<&crate::intake::RunWorkOrigin>,
+) -> String {
+    let values = work_item_template_values(origin);
+    let placeholders: [(&str, &str); 4] = [
+        ("{{work_item.title}}", &values.title_plain),
+        ("{{work_item.url}}", &values.url),
+        ("{{work_item.issue_number}}", &values.issue_number),
+        ("{{work_item.close_keyword}}", &values.close_keyword),
     ];
     single_pass_replace(template, &placeholders)
 }
@@ -542,8 +594,7 @@ fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
     } else {
         format!("\n\nReviewer feedback on previous plan:\n{feedback_raw}")
     };
-    let (wi_title, wi_url, wi_num, wi_close) =
-        work_item_template_values(claimed.run.origin.as_ref());
+    let values = work_item_template_values(claimed.run.origin.as_ref());
     // Single pass over the template: substituted values are never
     // re-scanned, so a literal placeholder inside run.prompt, feedback, or
     // work item title cannot be expanded a second time.
@@ -553,10 +604,10 @@ fn render_prompt_template(template: &str, claimed: &ClaimedTask) -> String {
         ("{{run.prompt}}", &claimed.run.prompt),
         ("{{input.approval_feedback_section}}", &feedback_section),
         ("{{input.approval_feedback}}", feedback_raw),
-        ("{{work_item.title}}", &wi_title),
-        ("{{work_item.url}}", &wi_url),
-        ("{{work_item.issue_number}}", &wi_num),
-        ("{{work_item.close_keyword}}", &wi_close),
+        ("{{work_item.title}}", &values.title_prompt),
+        ("{{work_item.url}}", &values.url),
+        ("{{work_item.issue_number}}", &values.issue_number),
+        ("{{work_item.close_keyword}}", &values.close_keyword),
     ];
     single_pass_replace(template, &placeholders)
 }
