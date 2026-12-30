@@ -94,6 +94,25 @@ impl PgStore {
         Ok(())
     }
 
+    /// Locks the destination row first, so a settle and a delete of the
+    /// destination take the same two locks in the same order (#509);
+    /// `DELETE` locks the destination and then cascades over its exports.
+    /// Returns `false` when the destination is gone: its exports were
+    /// cascaded away, so the claim is settled by definition.
+    async fn lock_destination(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        claim: &ClaimedExport,
+    ) -> Result<bool, RunStoreError> {
+        let held: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM trace_destinations WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(claim.target.id.as_uuid())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        Ok(held.is_some())
+    }
+
     /// Records a failed send on the row and its destination. `dead` gives the
     /// row up, unless data arrived during the send.
     async fn fail_export(
@@ -105,6 +124,10 @@ impl PgStore {
     ) -> Result<(), RunStoreError> {
         let delay_micros = i64::try_from(delay.as_micros()).unwrap_or(i64::MAX);
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        if !self.lock_destination(&mut tx, claim).await? {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(());
+        }
         let settled = sqlx::query(
             "UPDATE trace_exports SET \
                  status = CASE WHEN $5 AND generation = $4 THEN 'dead_letter' ELSE 'pending' END, \
@@ -254,8 +277,16 @@ impl TraceExportStore for PgStore {
         Ok(())
     }
 
-    async fn mark_export_delivered(&self, claim: &ClaimedExport) -> Result<(), RunStoreError> {
+    async fn mark_export_delivered(
+        &self,
+        claim: &ClaimedExport,
+        error: Option<&str>,
+    ) -> Result<(), RunStoreError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        if !self.lock_destination(&mut tx, claim).await? {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(());
+        }
         let settled = sqlx::query(
             "UPDATE trace_exports SET \
                  status = CASE WHEN generation = $4 THEN 'delivered' ELSE 'pending' END, \
@@ -272,11 +303,17 @@ impl TraceExportStore for PgStore {
         .await
         .map_err(map_sqlx_err)?;
         if settled.rows_affected() == 1 {
-            sqlx::query("UPDATE trace_destinations SET last_success_at = NOW() WHERE id = $1")
-                .bind(claim.target.id.as_uuid())
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?;
+            sqlx::query(
+                "UPDATE trace_destinations SET last_success_at = NOW(), \
+                 last_error = COALESCE($2, last_error), \
+                 last_error_at = CASE WHEN $2 IS NULL THEN last_error_at ELSE NOW() END \
+                 WHERE id = $1",
+            )
+            .bind(claim.target.id.as_uuid())
+            .bind(error)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
         }
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())

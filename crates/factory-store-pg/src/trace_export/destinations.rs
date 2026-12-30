@@ -197,8 +197,21 @@ impl TraceDestinationStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<u64, TraceDestinationError> {
         require_admin(auth)?;
-        self.get_trace_destination(auth, id).await?;
         let mut tx = self.pool.begin().await.map_err(store_error)?;
+        // Lock the destination first (#509): a concurrent delete locks it
+        // and then cascades over the exports, so updating the exports
+        // first here would invert the lock order and deadlock with it.
+        let held: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM trace_destinations WHERE id = $1 AND tenant_id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(id.as_uuid())
+        .bind(auth.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(store_error)?;
+        if held.is_none() {
+            return Err(TraceDestinationError::NotFound);
+        }
         let requeued = sqlx::query(
             "UPDATE trace_exports SET status = 'pending', attempts = 0, \
                  next_attempt_at = NOW(), updated_at = NOW() \

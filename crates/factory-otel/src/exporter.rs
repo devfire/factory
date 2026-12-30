@@ -63,6 +63,20 @@ fn client(
     Ok(builder.build()?)
 }
 
+/// The typed egress refusal behind a reqwest send error, if any. The pinned
+/// resolver returns [`EgressResolveError`] as its boxed error; reqwest and
+/// hyper wrap it in several layers, so walk the whole source chain.
+fn egress_error(error: &reqwest::Error) -> Option<&EgressResolveError> {
+    let mut source = std::error::Error::source(error);
+    while let Some(inner) = source {
+        if let Some(found) = inner.downcast_ref::<EgressResolveError>() {
+            return Some(found);
+        }
+        source = inner.source();
+    }
+    None
+}
+
 /// The traces path under an OTLP base URL.
 fn traces_url(endpoint: &str) -> Result<Url, ExportError> {
     let mut url = Url::parse(endpoint).map_err(|_| ExportError::Blocked)?;
@@ -117,11 +131,12 @@ impl OtlpExporter {
             .await
             .map_err(|error| {
                 // The stored category never carries the address.
-                tracing::debug!(%error, "trace export request failed");
-                if error.is_timeout() {
-                    ExportError::Timeout
-                } else {
-                    ExportError::Connect
+                tracing::warn!(%error, "trace export request failed");
+                match egress_error(&error) {
+                    Some(&EgressResolveError::Blocked) => ExportError::Blocked,
+                    Some(&EgressResolveError::Timeout) => ExportError::Timeout,
+                    _ if error.is_timeout() => ExportError::Timeout,
+                    _ => ExportError::Connect,
                 }
             })?;
         let status = response.status();
@@ -146,9 +161,19 @@ impl OtlpExporter {
 impl TraceExporter for OtlpExporter {
     async fn export(&self, target: &ExportTarget, batch: &ExportBatch) -> Result<(), ExportError> {
         let url = traces_url(&target.endpoint)?;
+        let mut rejected = false;
         for body in encode_batch(batch) {
             let token = self.signer.token(target, Utc::now()).await?;
-            self.post(&url, &token, body).await?;
+            match self.post(&url, &token, body).await {
+                Err(ExportError::Rejected) => rejected = true,
+                result => result?,
+            }
+        }
+        // The OTLP spec forbids retrying a partial success: report it once
+        // after every body has been sent exactly once, and let the loop
+        // settle the row instead of resending the accepted spans.
+        if rejected {
+            return Err(ExportError::Rejected);
         }
         Ok(())
     }
@@ -204,6 +229,19 @@ mod tests {
         let plaintext = Url::parse("http://93.184.216.34/v1/traces")?;
         let sent = exporter.post(&plaintext, "token", Vec::new()).await;
         assert_eq!(sent, Err(ExportError::Connect));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hostname_resolving_to_a_refused_address_is_blocked_not_connect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let exporter = OtlpExporter::new(OtlpConfig::default(), Arc::new(NoKeys))?;
+        // `localhost` resolves to a loopback address: the pinned resolver
+        // refuses it, and the refusal must survive as `Blocked` (pointing
+        // at the private allowlist), not flatten to `Connect`.
+        let url = Url::parse("https://localhost:4318/v1/traces")?;
+        let sent = exporter.post(&url, "token", Vec::new()).await;
+        assert_eq!(sent, Err(ExportError::Blocked));
         Ok(())
     }
 

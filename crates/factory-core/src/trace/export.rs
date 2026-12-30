@@ -84,7 +84,13 @@ pub trait TraceExportStore: Send + Sync + 'static {
     async fn mark_export_sending(&self, claim: &ClaimedExport) -> Result<(), RunStoreError>;
 
     /// Settles the row. It stays queued if data arrived during the send.
-    async fn mark_export_delivered(&self, claim: &ClaimedExport) -> Result<(), RunStoreError>;
+    /// `error` records a partial success (the receiver rejected some spans)
+    /// on the destination: the row settles but the tenant sees the refusal.
+    async fn mark_export_delivered(
+        &self,
+        claim: &ClaimedExport,
+        error: Option<&str>,
+    ) -> Result<(), RunStoreError>;
 
     async fn retry_export(
         &self,

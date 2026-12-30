@@ -163,7 +163,19 @@ impl TraceExportLoop {
 
     async fn deliver(&self, claim: ClaimedExport) {
         let (outcome, settled) = match self.send(&claim).await {
-            Ok(()) => ("delivered", self.store.mark_export_delivered(&claim).await),
+            Ok(()) => (
+                "delivered",
+                self.store.mark_export_delivered(&claim, None).await,
+            ),
+            // A partial success must not be retried (the OTLP spec forbids
+            // it): settle the row and record the refusal on the destination.
+            Err(ExportError::Rejected) => {
+                let error = ExportError::Rejected.to_string();
+                (
+                    "partial_success",
+                    self.store.mark_export_delivered(&claim, Some(&error)).await,
+                )
+            }
             Err(err) if claim.attempts >= self.retry.max_attempts => (
                 "dead_letter",
                 self.store

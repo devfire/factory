@@ -74,9 +74,19 @@ impl HarnessRunner for PlanningHarness {
 #[derive(Default)]
 struct FakeReceiver {
     received: Mutex<Vec<(TraceDestinationId, ExportBatch)>>,
+    calls: Mutex<Vec<TraceDestinationId>>,
 }
 
 impl FakeReceiver {
+    fn calls_to(&self, id: TraceDestinationId) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|destination| **destination == id)
+            .count()
+    }
+
     fn received_by(&self, id: TraceDestinationId) -> Vec<ExportBatch> {
         self.received
             .lock()
@@ -91,8 +101,12 @@ impl FakeReceiver {
 #[async_trait]
 impl TraceExporter for FakeReceiver {
     async fn export(&self, target: &ExportTarget, batch: &ExportBatch) -> Result<(), ExportError> {
+        self.calls.lock().unwrap().push(target.id);
         if target.endpoint.contains("failing") {
             return Err(ExportError::Status(500));
+        }
+        if target.endpoint.contains("rejected") {
+            return Err(ExportError::Rejected);
         }
         if target.endpoint.contains("hanging") {
             std::future::pending::<()>().await;
@@ -268,7 +282,7 @@ async fn data_arriving_during_a_send_keeps_the_row_queued(pool: PgPool) {
         .execute(store.pool())
         .await
         .unwrap();
-    store.mark_export_delivered(&claims[0]).await.unwrap();
+    store.mark_export_delivered(&claims[0], None).await.unwrap();
 
     assert_eq!(rows(&store, id).await[0].1, "pending");
     let again = store.claim_exports(LEASE, &[], 10).await.unwrap();
@@ -345,4 +359,108 @@ async fn only_the_runs_own_tenant_receives_it(pool: PgPool) {
             .await
             .is_err()
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_partial_success_settles_without_retry(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "rejected").await;
+    run_one_step(&store, &auth).await;
+    let receiver = Arc::new(FakeReceiver::default());
+
+    export_until(&store, &receiver, &[(id, "delivered")]).await;
+    // Retrying a partial success would resend the accepted spans up to
+    // the attempt limit and dead-letter the row (#507).
+    assert_eq!(receiver.calls_to(id), 1);
+    let held = store.get_trace_destination(&auth, id).await.unwrap();
+    assert_eq!(held.last_error.as_deref(), Some("receiver rejected spans"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn cancelling_a_run_while_its_destination_is_being_deleted_succeeds(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    let run_id = run_one_step(&store, &auth).await;
+
+    // An uncommitted delete still shows the destination to a plain SELECT,
+    // but a queued export would then fail its FK check on commit (#508).
+    let mut delete_tx = store.pool().begin().await.unwrap();
+    sqlx::query("DELETE FROM trace_destinations WHERE id = $1")
+        .bind(id.as_uuid())
+        .execute(&mut *delete_tx)
+        .await
+        .unwrap();
+
+    let (other_store, other_auth) = (store.clone(), auth.clone());
+    let cancel = tokio::spawn(async move {
+        other_store
+            .cancel_run_idempotent(
+                &other_auth,
+                &IdempotencyKey::parse("cancel-while-deleting").unwrap(),
+                run_id,
+                now(),
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), cancel)
+        .await
+        .expect("cancel blocked on the uncommitted delete")
+        .unwrap()
+        .unwrap();
+    delete_tx.commit().await.unwrap();
+
+    let status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = $1")
+        .bind(run_id.as_uuid())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "cancelled");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn settling_an_export_while_its_destination_is_being_deleted_does_not_deadlock(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    run_one_step(&store, &auth).await;
+    let claims = store.claim_exports(LEASE, &[], 10).await.unwrap();
+    assert_eq!(claims.len(), 1);
+
+    // The open transaction holds the outbox row; the delete locks the
+    // destination and then waits on the cascade, and the settle must take
+    // the destination lock first, not the outbox row (#509: the opposite
+    // order deadlocked with 40P01).
+    let mut held = store.pool().begin().await.unwrap();
+    sqlx::query("UPDATE trace_exports SET updated_at = NOW() WHERE destination_id = $1")
+        .bind(id.as_uuid())
+        .execute(&mut *held)
+        .await
+        .unwrap();
+
+    let (delete_store, delete_auth) = (store.clone(), auth.clone());
+    let delete = tokio::spawn(async move {
+        delete_store
+            .delete_trace_destination(&delete_auth, id)
+            .await
+    });
+    let (settle_store, claim) = (store.clone(), claims.into_iter().next().unwrap());
+    let settle =
+        tokio::spawn(async move { settle_store.mark_export_delivered(&claim, None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    held.commit().await.unwrap();
+
+    let ten_seconds = std::time::Duration::from_secs(10);
+    tokio::time::timeout(ten_seconds, delete)
+        .await
+        .expect("delete deadlocked")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(ten_seconds, settle)
+        .await
+        .expect("settle deadlocked")
+        .unwrap()
+        .unwrap();
+    assert!(store.get_trace_destination(&auth, id).await.is_err());
 }

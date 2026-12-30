@@ -172,9 +172,11 @@ impl reqwest::dns::Resolve for PinnedEgressResolver {
                 }
             }
             // Port 0: reqwest fills in the port from the URL.
+            // Keep the typed error: callers walk the reqwest source chain
+            // to tell a policy refusal (`Blocked`) from a dial failure.
             let addrs = factory_core::egress::resolve_validated_addrs(scope, &host, 0)
                 .await
-                .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e.to_string()))?;
+                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
