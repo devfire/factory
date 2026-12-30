@@ -56,4 +56,5 @@ Do **not** expand this list without explicit user approval:
 
 - `cargo clippy --workspace --all-targets -- -W clippy::pedantic -D warnings` (matches `.githooks/pre-commit`; `unsafe_code` is forbidden workspace-wide).
 - `cargo test --no-fail-fast -p factory-api --test contract` (verifies `api/openapi.yaml` has zero drift from `utoipa` routes).
+- `cargo fmt --check`
 - Run targeted unit, doc, and integration tests for all touched crates.
