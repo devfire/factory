@@ -238,6 +238,45 @@ async fn validate_enqueue_refs_tx(
     .await
 }
 
+/// Why the rule or schedule that created an item no longer permits it to
+/// run, if it does not. Checked both at dispatch (so a queued item never
+/// runs for a dead automation) and at retry (so a human retry is refused
+/// with the reason instead of being accepted and failing at dispatch).
+pub(crate) async fn inactive_automation_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    item: &WorkItem,
+) -> Result<Option<&'static str>, SharedStoreError> {
+    let checks = [
+        (
+            item.rule_id.map(|id| id.as_uuid()),
+            "SELECT EXISTS(SELECT 1 FROM intake_rules \
+             WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
+            "intake rule was disabled or archived before dispatch",
+        ),
+        (
+            item.schedule_id.map(|id| id.as_uuid()),
+            "SELECT EXISTS(SELECT 1 FROM schedules \
+             WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
+            "schedule was disabled or deleted before dispatch",
+        ),
+    ];
+    for (id, query, reason) in checks {
+        let Some(id) = id else {
+            continue;
+        };
+        let active: bool = sqlx::query_scalar(query)
+            .bind(item.tenant_id)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        if !active {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
+}
+
 /// Inserts a work item inside `tx` using `ON CONFLICT DO NOTHING` on the active
 /// dedup partial unique index so a duplicate never aborts the caller's tx.
 pub(crate) async fn enqueue_work_item_tx(

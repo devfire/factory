@@ -14,10 +14,11 @@ use factory_core::intake::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{map_sqlx_err, work_item_status_values};
+use crate::db::{is_unique_violation, map_sqlx_err, work_item_status_values};
 use crate::intake::outbox::sync_outbox_tx;
 use crate::intake::work_item_rows::{
     WORK_ITEM_COLUMNS, WorkItemRow, check_active_enqueue_preconditions_tx, enqueue_work_item_tx,
+    inactive_automation_tx,
 };
 
 #[async_trait]
@@ -187,6 +188,7 @@ impl WorkItemStore for PgStore {
         Ok(updated)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn retry_work_item(
         &self,
         auth: &AuthContext,
@@ -255,6 +257,14 @@ impl WorkItemStore for PgStore {
                 ),
             });
         }
+        // Refuse with the reason when the automation that created the item
+        // is disabled or archived: dispatch would fail it unconditionally,
+        // so accepting the retry would only strand it in `queued`.
+        if let Some(reason) = inactive_automation_tx(&mut tx, &current).await? {
+            return Err(IntakeStoreError::WorkItemConflict {
+                reason: reason.to_owned(),
+            });
+        }
         let target_status = if current.triage_required && !current.triage_passed {
             WorkItemStatus::PendingTriage
         } else {
@@ -264,7 +274,7 @@ impl WorkItemStore for PgStore {
         let updated = sqlx::query_as::<_, WorkItemRow>(&format!(
             "UPDATE work_items w \
              SET status = $1, status_detail = NULL, dispatch_error_count = 0, \
-                 next_dispatch_at = $2, updated_at = $2 \
+                 run_id = NULL, next_dispatch_at = $2, updated_at = $2 \
              WHERE w.tenant_id = $3 AND w.id = $4 \
                AND (w.external_dedup_key IS NULL OR NOT EXISTS ( \
                    SELECT 1 FROM work_items o \
@@ -281,7 +291,20 @@ impl WorkItemStore for PgStore {
         .bind(work_item_status_values(&WorkItemStatus::ACTIVE))
         .fetch_optional(&mut *tx)
         .await
-        .map_err(map_sqlx_err)?;
+        .map_err(|err| {
+            // An enqueue that inserted but has not committed is invisible
+            // to the NOT EXISTS above; the UPDATE then waits on the
+            // partial unique index and fails with 23505. That is the same
+            // conflict, not a backend error.
+            if is_unique_violation(&err, Some("idx_work_items_active_dedup")) {
+                IntakeStoreError::WorkItemConflict {
+                    reason: "an active work item already exists for the same deduplication key"
+                        .to_owned(),
+                }
+            } else {
+                IntakeStoreError::from(map_sqlx_err(err))
+            }
+        })?;
 
         let Some(row) = updated else {
             return Err(IntakeStoreError::WorkItemConflict {

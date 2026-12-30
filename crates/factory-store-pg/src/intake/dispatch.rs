@@ -6,7 +6,7 @@ use factory_core::error::{IntakeStoreError, SharedStoreError};
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::{CommitSha, IdempotencyKey, RepositoryId, WorkItemId};
 use factory_core::intake::{
-    DispatchCandidate, DispatchOutcome, WorkItem, WorkItemCreator, WorkSourceKind,
+    DispatchCandidate, DispatchOutcome, WorkItemCreator, WorkSourceKind,
     validate_work_item_run_inputs,
 };
 use factory_core::model::{CreateRunRequest, RunCreator, RunTarget, RunWorkflowSource};
@@ -17,7 +17,7 @@ use crate::PgStore;
 use crate::db::{map_sqlx_err, run_status_values};
 use crate::intake::map_dispatch_run_error;
 use crate::intake::outbox::sync_outbox_tx;
-use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow};
+use crate::intake::work_item_rows::{WORK_ITEM_COLUMNS, WorkItemRow, inactive_automation_tx};
 use crate::repositories::lock_repository_for_no_key_update_tx;
 
 #[derive(FromRow)]
@@ -355,43 +355,6 @@ impl PgStore {
             .await
             .map_err(|e| IntakeStoreError::from(map_sqlx_err(e)))
     }
-}
-
-/// Why the rule or schedule that created a system item no longer permits it
-/// to run, if it does not.
-async fn inactive_automation_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    item: &WorkItem,
-) -> Result<Option<&'static str>, SharedStoreError> {
-    let checks = [
-        (
-            item.rule_id.map(|id| id.as_uuid()),
-            "SELECT EXISTS(SELECT 1 FROM intake_rules \
-             WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
-            "intake rule was disabled or archived before dispatch",
-        ),
-        (
-            item.schedule_id.map(|id| id.as_uuid()),
-            "SELECT EXISTS(SELECT 1 FROM schedules \
-             WHERE tenant_id = $1 AND id = $2 AND enabled = true AND archived_at IS NULL)",
-            "schedule was disabled or deleted before dispatch",
-        ),
-    ];
-    for (id, query, reason) in checks {
-        let Some(id) = id else {
-            continue;
-        };
-        let active: bool = sqlx::query_scalar(query)
-            .bind(item.tenant_id)
-            .bind(id)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        if !active {
-            return Ok(Some(reason));
-        }
-    }
-    Ok(None)
 }
 
 async fn fail_locked_item_tx(
