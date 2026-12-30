@@ -4,6 +4,10 @@
 #    rest, once, and persists it on the /data volume so enrolled providers
 #    keep working across restarts. Operator-supplied keys win, with a
 #    warning if they would orphan the generated one.
+#  - Places task scratch directories (TMPDIR=/data/tmp) on the same /data
+#    volume as FACTORY_GIT_MIRROR_DIR so local clones hard-link objects from
+#    the mirror instead of copying them, and prunes leftovers older than one
+#    day (e.g. from a killed container).
 #  - The local admin account itself is provisioned by `factory` on startup
 #    (see FACTORY_LOCAL_LOGIN): it prints a generated password to stderr
 #    exactly once; watch `docker compose logs factory`.
@@ -51,5 +55,20 @@ if [ -z "${FACTORY_SECRET_DECRYPTION_KEYS:-}" ] && [ -z "${FACTORY_SECRET_ENCRYP
 else
     warn_on_key_mismatch
 fi
+
+# Keep task scratch dirs on the same filesystem as FACTORY_GIT_MIRROR_DIR so
+# git clones hard-link objects instead of copying them. Prune entries left
+# behind by a killed container that are older than one day.
+tmp_dir=/data/tmp
+mkdir -p "$tmp_dir"
+find "$tmp_dir" -mindepth 1 -maxdepth 1 -mmin +1440 -exec sh -c '
+    for entry do
+        if [ ! -L "$entry" ] && [ -d "$entry" ]; then
+            chmod -R u+rwX -- "$entry" 2>/dev/null || true
+        fi
+        rm -rf -- "$entry"
+    done
+' sh {} + || echo "WARNING: could not prune stale entries in $tmp_dir." >&2
+export TMPDIR="${TMPDIR:-$tmp_dir}"
 
 exec /usr/local/bin/factory "$@"

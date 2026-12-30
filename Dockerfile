@@ -64,7 +64,8 @@ ENV HOME=/home/factory \
     FACTORY_BIND=0.0.0.0:${FACTORY_PORT} \
     FACTORY_API_URL=http://127.0.0.1:${FACTORY_PORT} \
     FACTORY_PUBLIC_BASE_URL=http://127.0.0.1:${FACTORY_PORT} \
-    FACTORY_TOOLCHAIN_DIR=/usr/local
+    FACTORY_TOOLCHAIN_DIR=/usr/local \
+    FACTORY_GIT_MIRROR_DIR=/data/git-mirrors
 EXPOSE ${FACTORY_PORT}
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["dev"]

@@ -232,6 +232,12 @@ Set only one of the two; setting both is refused at startup. (A `.env`
 file is read by Docker Compose only — the binary itself does not load
 one, so in this flow export the variable in your shell.)
 
+For workers outside Docker, keep `TMPDIR` on the same filesystem as
+`FACTORY_GIT_MIRROR_DIR` (default `$HOME/.cache/factory/git-mirrors`) so task
+checkouts hard-link objects from the mirror instead of copying them. Many Linux
+distributions mount `/tmp` as `tmpfs`, which both prevents hard links across
+filesystems and keeps checkouts in RAM.
+
 ## GitHub App
 
 Factory pushes and opens pull requests only through a GitHub App. It mints a
