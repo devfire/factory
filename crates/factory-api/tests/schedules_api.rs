@@ -371,8 +371,11 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         .send(&w.router)
         .await;
     assert_eq!(st, 200, "{fetched}");
-    let api_retry_at: chrono::DateTime<chrono::Utc> =
-        fetched["retry_at"].as_str().expect("retry_at present in /v1").parse().unwrap();
+    let api_retry_at: chrono::DateTime<chrono::Utc> = fetched["retry_at"]
+        .as_str()
+        .expect("retry_at present in /v1")
+        .parse()
+        .unwrap();
     assert_eq!(api_retry_at, retry_at.unwrap());
 
     let firings: i64 =
@@ -407,13 +410,12 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
     else {
         panic!("expected the retried occurrence to enqueue");
     };
-    let (outcome, recorded_item_id): (String, Option<Uuid>) = sqlx::query_as(
-        "SELECT outcome, work_item_id FROM schedule_firings WHERE schedule_id = $1",
-    )
-    .bind(schedule_id.as_uuid())
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
+    let (outcome, recorded_item_id): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT outcome, work_item_id FROM schedule_firings WHERE schedule_id = $1")
+            .bind(schedule_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
     assert_eq!(outcome, "enqueued");
     assert_eq!(recorded_item_id, Some(enqueued_id.as_uuid()));
 
@@ -653,12 +655,11 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
         advanced > conflict_for,
         "conflict must advance next_fire_at"
     );
-    let queued: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE schedule_id = $1")
-            .bind(conflict_id.as_uuid())
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE schedule_id = $1")
+        .bind(conflict_id.as_uuid())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
     assert_eq!(
         queued, 0,
         "conflict on an already-fired occurrence must not enqueue a work item"
@@ -679,7 +680,8 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
         scheduled_for: late_for,
         retry_at: None,
     };
-    let FireOutcome::Failed { disabled, .. } = store.fire_schedule(&late_due, late_for).await.unwrap()
+    let FireOutcome::Failed { disabled, .. } =
+        store.fire_schedule(&late_due, late_for).await.unwrap()
     else {
         panic!("expected initial failure on archived workflow");
     };
@@ -859,17 +861,29 @@ async fn patching_one_schedule_limit_preserves_the_others_and_null_clears_one(po
     assert_eq!(st, 201, "{created}");
     let schedule_id = created["id"].as_str().unwrap();
 
-    let mut patch_one = Call::new(Method::PATCH, format!("/v1/schedules/{schedule_id}"), &w.admin);
+    let mut patch_one = Call::new(
+        Method::PATCH,
+        format!("/v1/schedules/{schedule_id}"),
+        &w.admin,
+    );
     patch_one.body = Some(json!({ "limits": { "max_transitions": 40 } }).to_string());
     let (st, updated) = patch_one.send(&w.router).await;
     assert_eq!(st, 200, "{updated}");
     assert_eq!(updated["limits"]["max_transitions"], 40);
     assert_eq!(updated["limits"]["max_cost_micros_usd"], 5_000_000);
 
-    let mut clear_one = Call::new(Method::PATCH, format!("/v1/schedules/{schedule_id}"), &w.admin);
+    let mut clear_one = Call::new(
+        Method::PATCH,
+        format!("/v1/schedules/{schedule_id}"),
+        &w.admin,
+    );
     clear_one.body = Some(json!({ "limits": { "max_transitions": null } }).to_string());
     let (st, cleared) = clear_one.send(&w.router).await;
     assert_eq!(st, 200, "{cleared}");
-    assert!(cleared["limits"].get("max_transitions").is_none_or(Value::is_null));
+    assert!(
+        cleared["limits"]
+            .get("max_transitions")
+            .is_none_or(Value::is_null)
+    );
     assert_eq!(cleared["limits"]["max_cost_micros_usd"], 5_000_000);
 }

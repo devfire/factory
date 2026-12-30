@@ -184,6 +184,9 @@ pub(crate) struct WorkerArgs {
     /// this long to finish before their execution is cancelled (and
     /// requeued, not failed). Named `--worker-drain-timeout-secs` so the
     /// `dev` subcommand can flatten both `ServeArgs` and `WorkerArgs`.
+    /// Docker deployments must set `stop_grace_period` above this plus
+    /// cleanup (see `stop_grace_period: 60s` in `docker-compose.yml`),
+    /// or Docker SIGKILLs the worker mid-drain.
     #[arg(long = "worker-drain-timeout-secs", default_value = "30")]
     pub worker_drain_timeout_secs: NonZeroU64,
     /// Comma-separated private-network OpenTelemetry receivers (host[:port],

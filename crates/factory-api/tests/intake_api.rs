@@ -883,6 +883,10 @@ async fn patching_one_intake_rule_limit_preserves_the_others_and_null_clears_one
     )
     .await;
     assert_eq!(st, 200, "{cleared}");
-    assert!(cleared["limits"].get("max_transitions").is_none_or(Value::is_null));
+    assert!(
+        cleared["limits"]
+            .get("max_transitions")
+            .is_none_or(Value::is_null)
+    );
     assert_eq!(cleared["limits"]["max_cost_micros_usd"], 5_000_000);
 }

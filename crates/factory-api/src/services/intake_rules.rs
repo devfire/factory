@@ -72,10 +72,10 @@ impl IntakeRuleService {
     ) -> Result<IntakeRule, ApiError> {
         auth.require_admin("updating intake rules")?;
         if patch.verify_command.is_some() || patch.limits.is_some() {
-            let limits = patch.limits.clone().map_or_else(
-                LimitCeiling::default,
-                |p| p.apply(&LimitCeiling::default()),
-            );
+            let limits = patch
+                .limits
+                .clone()
+                .map_or_else(LimitCeiling::default, |p| p.apply(&LimitCeiling::default()));
             let verify = patch.verify_command.as_deref().unwrap_or(&[]);
             validate_work_item_run_inputs("placeholder", verify, &limits)?;
         }

@@ -342,9 +342,6 @@ pub(super) async fn execute_dsl_task_state(
             .harness
             .execute(req, deadline, exec_cancel, live.sink(), trace.sink())
             .await;
-        // Flushed while the attempt still holds the lease.
-        live.finish().await;
-        trace.finish().await;
         // A failure before any side effect (e.g. a transient forge error
         // minting the publish token, #296, or a cancel/timeout during
         // checkout, #430) is pre-flight: a `RequiresReconciliation` step
@@ -365,16 +362,25 @@ pub(super) async fn execute_dsl_task_state(
             }
             _ => FailureStage::Execution,
         };
+        // Debit before flushing live output and trace: each flush has its
+        // own 5s limit and can hang on a slow store, and the post-cancel
+        // drain window is only 5s, so debiting after them can lose the
+        // spend of a cancelled step entirely (#454). Flushes still run
+        // while the attempt holds the lease, even if debiting failed.
+        let spend_res = record_spend(deps, &attempt, &executed).await;
+        live.finish().await;
+        trace.finish().await;
+        if let Err(err) = spend_res {
+            let _ = heartbeater.stop_and_check_lost().await;
+            return Err(err);
+        }
         (stage, executed)
     };
-    // Debit before the lease check: spend counts even if this worker lost
-    // the right to commit the outcome. The heartbeater keeps running
-    // until the commit below has succeeded, so a transient store error
-    // cannot expire the lease and discard the finished work.
-    if let Err(err) = record_spend(deps, &attempt, &outcome_res).await {
-        let _ = heartbeater.stop_and_check_lost().await;
-        return Err(err);
-    }
+    // Spend was already debited above, before the lease check: it counts
+    // even if this worker lost the right to commit the outcome. The
+    // heartbeater keeps running until the commit below has succeeded, so
+    // a transient store error cannot expire the lease and discard the
+    // finished work.
     if heartbeater.is_lost() {
         warn!(
             run_id = %run_id,

@@ -38,6 +38,9 @@ services:
       - factory_pgdata:/var/lib/postgresql/data
 
   factory:
+    # Worker drain is 30s (--worker-drain-timeout-secs) plus post-cancel
+    # cleanup; Docker's 10s default SIGKILL would kill it mid-drain.
+    stop_grace_period: 60s
     build:
       context: .
       args:

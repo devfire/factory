@@ -396,9 +396,9 @@ mod tests {
             _run_id: RunId,
         ) -> Result<Vec<ArtifactSummary>, RunStoreError> {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
-            let prev = self
-                .failures_remaining
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            let prev =
+                self.failures_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
             if prev.is_ok() {
                 return Err(RunStoreError::Backend {
                     message: "transient artifact query error".to_owned(),
@@ -615,6 +615,9 @@ states:
         let failed = store.failed.lock().unwrap();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].task_status, TaskStatus::Failed);
-        assert_eq!(failed[0].error_code, TaskErrorCode::InvalidTransition.name());
+        assert_eq!(
+            failed[0].error_code,
+            TaskErrorCode::InvalidTransition.name()
+        );
     }
 }

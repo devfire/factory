@@ -526,9 +526,7 @@ states:
 #[sqlx::test(migrations = "./migrations")]
 async fn record_attempt_finished_succeeds_after_llm_connection_deleted(pool: PgPool) {
     use factory_core::ids::ExternalExecutionId;
-    use factory_core::llm_provider::{
-        LlmProviderKind, LlmProviderStore, NewLlmProviderConnection,
-    };
+    use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProviderConnection};
     use factory_core::model::{AttemptKind, AttemptStatus};
     use factory_core::ports::{FinishAttemptRequest, LeaseFence, RunWorkerStore};
     use std::time::Duration;
@@ -611,13 +609,12 @@ async fn record_attempt_finished_succeeds_after_llm_connection_deleted(pool: PgP
         .await
         .unwrap();
 
-    let (status, recorded_provider): (String, Option<Uuid>) = sqlx::query_as(
-        "SELECT status, llm_provider_id FROM task_attempts WHERE id = $1",
-    )
-    .bind(attempt.id.as_uuid())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let (status, recorded_provider): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, llm_provider_id FROM task_attempts WHERE id = $1")
+            .bind(attempt.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(status, "completed");
     assert_eq!(recorded_provider, Some(conn.id));
 }

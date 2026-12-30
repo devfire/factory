@@ -198,7 +198,12 @@ async fn enqueue_and_record_firing_tx(
         match enqueue_work_item_tx(tx, &work_item_for(schedule), now).await? {
             EnqueueOutcome::Enqueued(item) => {
                 let id = item.id;
-                (FireOutcome::Enqueued(id), "enqueued", None, Some(id.as_uuid()))
+                (
+                    FireOutcome::Enqueued(id),
+                    "enqueued",
+                    None,
+                    Some(id.as_uuid()),
+                )
             }
             EnqueueOutcome::Deduplicated(_) => (
                 FireOutcome::SkippedOverlap,

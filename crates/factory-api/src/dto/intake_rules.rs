@@ -336,7 +336,11 @@ impl UpdateIntakeRuleRequest {
                 .map(validate_prompt_template)
                 .transpose()?,
             verify_command: self.verify_command,
-            limits: self.limits.as_ref().map(validate_ceiling_patch).transpose()?,
+            limits: self
+                .limits
+                .as_ref()
+                .map(validate_ceiling_patch)
+                .transpose()?,
             triage_config_json: None,
         })
     }

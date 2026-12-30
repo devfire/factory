@@ -789,13 +789,7 @@ async fn patch_rejects_explicit_null_on_non_clearable_fields(pool: PgPool) {
                     op.id
                 ));
             }
-            let mut req = call(
-                &op,
-                &w.admin,
-                w.admin_tenant,
-                w.admin_user,
-                Uuid::new_v4(),
-            );
+            let mut req = call(&op, &w.admin, w.admin_tenant, w.admin_user, Uuid::new_v4());
             req.body = Some(json!({ field: Value::Null }).to_string());
             let (status, body) = req.send(&w.router).await;
             if status != 422 {
@@ -808,6 +802,9 @@ async fn patch_rejects_explicit_null_on_non_clearable_fields(pool: PgPool) {
         }
     }
 
-    assert!(checked > 0, "expected at least one non-clearable PATCH field");
+    assert!(
+        checked > 0,
+        "expected at least one non-clearable PATCH field"
+    );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

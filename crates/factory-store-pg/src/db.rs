@@ -517,7 +517,9 @@ mod tests {
 
     #[test]
     fn map_sqlx_err_classifies_data_and_constraint_violations_as_non_transient() {
-        for code in ["22P02", "22021", "23000", "23502", "23503", "23505", "23514"] {
+        for code in [
+            "22P02", "22021", "23000", "23502", "23503", "23505", "23514",
+        ] {
             let err = map_sqlx_err(sqlx::Error::Database(Box::new(FakeDbError { code })));
             assert!(
                 matches!(err, SharedStoreError::InvalidData { .. }),
