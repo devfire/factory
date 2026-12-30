@@ -211,3 +211,45 @@ async fn repeated_verify_failures_exhaust_budget_and_fail_cleanly() {
     assert_eq!(s.visits.get("Verify"), Some(&3));
     assert_eq!(s.visits.get("ImplementFix"), Some(&2));
 }
+
+#[tokio::test]
+async fn pass_choice_choice_preserves_fields_through_worker_loop() {
+    let yaml = "version: \"1\"\nname: fwd\nstart_at: Seed\nstates:\n  Seed:\n    type: pass\n    result:\n      mode: a\n      target: b\n    next: ChooseMode\n  ChooseMode:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.mode\n            value: a\n        next: ChooseTarget\n    default: Done\n  ChooseTarget:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.target\n            value: b\n        next: Done\n    default: Failed\n  Done:\n    type: succeed\n  Failed:\n    type: fail\n    error_code: NoTarget\n    cause: target missing\n";
+    let now = Utc::now();
+    let store = Arc::new(InMemoryLoopStore::with_workflow(yaml, "Seed", now));
+    let harness = Arc::new(VerifyFixHarness {
+        fail_verify_times: Mutex::new(0),
+        fix_inputs_seen: Mutex::new(Vec::new()),
+    });
+    let worker = Worker::new(
+        WorkerConfig::default_for(WorkerId::parse("w-choice").unwrap()),
+        store.clone(),
+        store.clone(),
+        harness,
+        Arc::new(FixedClock(now)),
+        Arc::new(crate::events::BroadcastEventBus::default()),
+    );
+
+    // Seed -> ChooseMode -> ChooseTarget -> Done (4 steps)
+    for _ in 0..4 {
+        assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    }
+    assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
+
+    let s = store.state.lock().unwrap();
+    assert_eq!(s.run.status, RunStatus::Succeeded);
+    assert_eq!(s.failed_error, None);
+    assert_eq!(s.visits.get("Seed"), Some(&1));
+    assert_eq!(s.visits.get("ChooseMode"), Some(&1));
+    assert_eq!(s.visits.get("ChooseTarget"), Some(&1));
+    assert_eq!(s.visits.get("Done"), Some(&1));
+    assert_eq!(s.visits.get("Failed"), None);
+    assert_eq!(
+        s.completed_outputs[1],
+        serde_json::json!({ "chosen": "ChooseTarget" })
+    );
+    assert_eq!(
+        s.completed_outputs[2],
+        serde_json::json!({ "chosen": "Done" })
+    );
+}

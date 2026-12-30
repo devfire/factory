@@ -9,6 +9,7 @@ pub(super) struct LoopState {
     pub(super) revisions: BTreeMap<RevisionId, WorkspaceRevision>,
     pub(super) artifacts: Vec<Artifact>,
     pub(super) failed_error: Option<(String, String)>,
+    pub(super) completed_outputs: Vec<serde_json::Value>,
 }
 
 pub(super) struct InMemoryLoopStore {
@@ -17,6 +18,14 @@ pub(super) struct InMemoryLoopStore {
 
 impl InMemoryLoopStore {
     pub(super) fn new(start_state: &str, now: DateTime<Utc>) -> Self {
+        Self::with_workflow(PLAN_REVIEW_LOOP_YAML, start_state, now)
+    }
+
+    pub(super) fn with_workflow(
+        workflow_yaml: &str,
+        start_state: &str,
+        now: DateTime<Utc>,
+    ) -> Self {
         let run_id = RunId::new();
         let tenant_id = uuid::Uuid::new_v4();
         let plan_body = b"# Approved plan\nImplement feature X.\n".to_vec();
@@ -46,8 +55,8 @@ impl InMemoryLoopStore {
             workflow_id: None,
             workflow_revision: None,
             workflow_name: "python-plan-review-loop".to_owned(),
-            workflow_yaml: PLAN_REVIEW_LOOP_YAML.to_owned(),
-            workflow_sha256: Sha256Hex::digest_bytes(PLAN_REVIEW_LOOP_YAML.as_bytes()),
+            workflow_yaml: workflow_yaml.to_owned(),
+            workflow_sha256: Sha256Hex::digest_bytes(workflow_yaml.as_bytes()),
             repo_url: impl_rev.repo_url.clone(),
             repository_id: None,
             environment: std::collections::BTreeMap::new(),
@@ -97,6 +106,7 @@ impl InMemoryLoopStore {
                 revisions,
                 artifacts: vec![plan_artifact],
                 failed_error: None,
+                completed_outputs: Vec::new(),
             }),
         }
     }
@@ -184,6 +194,7 @@ impl StubRunWorkerStore for InMemoryLoopStore {
         now: DateTime<Utc>,
     ) -> Result<(), RunStoreError> {
         let mut s = self.state.lock().unwrap();
+        s.completed_outputs.push(transition.output_json);
         let run_id = s.run.id;
         for a in transition.artifacts {
             s.artifacts

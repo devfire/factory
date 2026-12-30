@@ -11,15 +11,17 @@ use std::collections::BTreeSet;
 /// block the Choice. A referenced field present in `source` that still
 /// cannot be carried within the limit is an error rather than a silent miss.
 pub(super) fn restore_choice_fields(
-    choice: &ChoiceState,
+    choices: &[&ChoiceState],
     src: &serde_json::Map<String, serde_json::Value>,
     pending_artifacts: &[NewArtifact],
     out: &mut serde_json::Map<String, serde_json::Value>,
     max_bytes: usize,
 ) -> Result<(), RunStoreError> {
     let mut leaf_paths: Vec<Vec<&str>> = Vec::new();
-    for rule in &choice.choices {
-        collect_condition_leaf_paths(&rule.condition, &mut leaf_paths);
+    for choice in choices {
+        for rule in &choice.choices {
+            collect_condition_leaf_paths(&rule.condition, &mut leaf_paths);
+        }
     }
     let mut roots = BTreeSet::new();
     for path in &leaf_paths {
@@ -113,13 +115,10 @@ fn structured_output_artifact_value(
     let ref_id = src
         .get("structured_output_artifact")
         .and_then(|v| v.get("id"))
-        .and_then(serde_json::Value::as_str);
-    let artifact = pending_artifacts.iter().find(|a| {
-        ref_id.is_some_and(|id| a.id().to_string() == id)
-            || a.logical_path()
-                .as_str()
-                .ends_with("-structured-output.json")
-    })?;
+        .and_then(serde_json::Value::as_str)?;
+    let artifact = pending_artifacts
+        .iter()
+        .find(|a| a.id().to_string() == ref_id)?;
     serde_json::from_slice(artifact.body()).ok()
 }
 
@@ -155,5 +154,82 @@ fn insert_nested_value(
     }
     if let serde_json::Value::Object(inner) = entry {
         insert_nested_value(inner, tail, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::RelativeArtifactPath;
+    use factory_dsl::ChoiceRule;
+
+    fn verdict_choice() -> ChoiceState {
+        ChoiceState {
+            choices: vec![ChoiceRule {
+                condition: ChoiceCondition::StringEquals {
+                    variable: "$.structured_output.verdict".to_owned(),
+                    value: "approved".to_owned(),
+                },
+                next: "Approve".to_owned(),
+            }],
+            default: Some("Reject".to_owned()),
+        }
+    }
+
+    #[test]
+    fn structured_output_artifact_matches_by_id_not_filename_suffix() {
+        let user_file = NewArtifact::new(
+            RelativeArtifactPath::parse("review-structured-output.json").unwrap(),
+            "application/json",
+            br#"{"verdict":"wrong-user-file"}"#.to_vec(),
+        )
+        .unwrap();
+        let offloaded = NewArtifact::new(
+            RelativeArtifactPath::parse("logs/Review-task-structured-output.json").unwrap(),
+            "application/json",
+            br#"{"verdict":"approved","padding":"x"}"#.to_vec(),
+        )
+        .unwrap();
+
+        let src: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "structured_output": null,
+                "structured_output_artifact": {
+                    "id": offloaded.id().to_string(),
+                    "logical_path": "logs/Review-task-structured-output.json",
+                },
+            }))
+            .unwrap();
+        let mut out = serde_json::Map::new();
+        let choice = verdict_choice();
+
+        restore_choice_fields(
+            &[&choice],
+            &src,
+            &[user_file, offloaded],
+            &mut out,
+            16 * 1024,
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.get("structured_output")
+                .and_then(|v| v.get("verdict"))
+                .and_then(serde_json::Value::as_str),
+            Some("approved")
+        );
+    }
+
+    #[test]
+    fn structured_output_artifact_ignores_suffix_without_ref_id() {
+        let user_file = NewArtifact::new(
+            RelativeArtifactPath::parse("review-structured-output.json").unwrap(),
+            "application/json",
+            br#"{"verdict":"approved"}"#.to_vec(),
+        )
+        .unwrap();
+        let src = serde_json::Map::new();
+
+        assert!(structured_output_artifact_value(&src, &[user_file]).is_none());
     }
 }

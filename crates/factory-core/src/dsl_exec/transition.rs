@@ -6,9 +6,10 @@ use crate::model::{ApprovalBinding, ClaimedTask, IdempotencyPolicy, RetryPolicy,
 use crate::ports::{ArtifactStore, NewArtifact, NextRunAction};
 use chrono::{DateTime, Utc};
 use factory_dsl::{
-    CatchRule, ERROR_CODE_WILDCARD, RetryRule, StateDef, TaskErrorCode, TaskState,
+    CatchRule, ChoiceState, ERROR_CODE_WILDCARD, RetryRule, StateDef, TaskErrorCode, TaskState,
     WaitForApprovalState, WorkflowDef,
 };
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -93,6 +94,8 @@ pub async fn resolve_next_action(
             state_name: StateName::parse(target_name)?,
             idempotency_policy: IdempotencyPolicy::from_dsl(target_state.effective_idempotency()),
             input_json: build_transition_input(
+                workflow,
+                target_name,
                 target_state,
                 &input.output_json,
                 input.pending_artifacts,
@@ -201,6 +204,8 @@ pub fn matching_catch_target(task_state: &TaskState, error_code: TaskErrorCode) 
 /// Returns `RunStoreError::InvalidTransition` when a Choice-referenced field
 /// present in `source` exceeds [`MAX_TRANSITION_FIELD_BYTES`].
 fn build_transition_input(
+    workflow: &WorkflowDef,
+    target_name: &str,
     target_state: &StateDef,
     source: &serde_json::Value,
     pending_artifacts: &[NewArtifact],
@@ -221,6 +226,8 @@ fn build_transition_input(
 
     if let Some(refs) = artifact_refs_value(pending_artifacts) {
         out.insert("artifacts".to_owned(), refs);
+    } else if let Some(src) = source.as_object() {
+        copy_bounded_field(src, "artifacts", &mut out);
     }
 
     if let Some(src) = source.as_object() {
@@ -237,9 +244,10 @@ fn build_transition_input(
                         copy_bounded_field(src, key, &mut out);
                     }
                 }
-                if let StateDef::Choice(choice) = target_state {
+                let downstream_choices = collect_downstream_choices(workflow, target_name);
+                if !downstream_choices.is_empty() {
                     restore_choice_fields(
-                        choice,
+                        &downstream_choices,
                         src,
                         pending_artifacts,
                         &mut out,
@@ -256,6 +264,48 @@ fn build_transition_input(
     }
 
     Ok(serde_json::Value::Object(out))
+}
+
+/// Collects every `ChoiceState` reachable from `start_name` through
+/// pass-through states (`Pass` without a replacement `result`, and `Choice`
+/// branches) without traversing into states that produce a new output.
+fn collect_downstream_choices<'a>(
+    workflow: &'a WorkflowDef,
+    start_name: &'a str,
+) -> Vec<&'a ChoiceState> {
+    let mut choices = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![start_name];
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        let Some(state) = workflow.states.get(name) else {
+            continue;
+        };
+        match state {
+            StateDef::Choice(choice) => {
+                choices.push(choice);
+                if let Some(default) = choice.default.as_deref() {
+                    stack.push(default);
+                }
+                for rule in choice.choices.iter().rev() {
+                    stack.push(rule.next.as_str());
+                }
+            }
+            StateDef::Pass(pass) if pass.result.is_none() => {
+                if let Some(next) = pass.next.as_deref() {
+                    stack.push(next);
+                }
+            }
+            StateDef::Pass(_)
+            | StateDef::Task(_)
+            | StateDef::WaitForApproval(_)
+            | StateDef::Succeed(_)
+            | StateDef::Fail(_) => {}
+        }
+    }
+    choices
 }
 
 fn copy_bounded_field(
@@ -682,6 +732,99 @@ mod tests {
         assert_eq!(
             factory_dsl::eval_choice("Decide", choice, &input_json).unwrap(),
             "ApprovePlan"
+        );
+    }
+
+    #[tokio::test]
+    async fn offloaded_structured_output_survives_pass_before_choice() {
+        let yaml = "version: \"1\"\nname: pass-before-choice\nstart_at: Forward\nstates:\n  Forward:\n    type: pass\n    next: Decide\n  Decide:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.structured_output.verdict\n            value: approved\n        next: Done\n    default: Failed\n  Done:\n    type: succeed\n  Failed:\n    type: fail\n    error_code: Unexpected\n    cause: verdict missing\n";
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        let full = serde_json::json!({
+            "verdict": "approved",
+            "findings": "x".repeat(17 * 1024),
+        });
+        let artifact = NewArtifact::new(
+            RelativeArtifactPath::parse("logs/Review-task-structured-output.json").unwrap(),
+            "application/json",
+            serde_json::to_vec(&full).unwrap(),
+        )
+        .unwrap();
+        let review_output = serde_json::json!({
+            "exit_code": 0,
+            "structured_output": null,
+            "structured_output_artifact": {
+                "id": artifact.id().to_string(),
+                "logical_path": "logs/Review-task-structured-output.json",
+            },
+        });
+
+        // First hop: Review -> Pass (with pending artifact).
+        let pass_action = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                now: Utc::now(),
+                next_target: Some("Forward"),
+                end: false,
+                output_json: review_output,
+                use_output_revision: false,
+                pending_artifacts: &[artifact],
+            },
+        )
+        .await
+        .unwrap();
+        let NextRunAction::ScheduleTask {
+            input_json: pass_input,
+            ..
+        } = pass_action
+        else {
+            panic!("expected ScheduleTask for Forward");
+        };
+
+        // Second hop: Pass -> Decide (no pending artifacts).
+        let choice_action = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                now: Utc::now(),
+                next_target: Some("Decide"),
+                end: false,
+                output_json: pass_input,
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let NextRunAction::ScheduleTask {
+            input_json: choice_input,
+            ..
+        } = choice_action
+        else {
+            panic!("expected ScheduleTask for Decide");
+        };
+        assert_eq!(
+            choice_input
+                .pointer("/structured_output/verdict")
+                .and_then(serde_json::Value::as_str),
+            Some("approved")
+        );
+        assert!(
+            choice_input
+                .pointer("/structured_output/findings")
+                .is_none()
+        );
+        let StateDef::Choice(choice) = workflow.states.get("Decide").unwrap() else {
+            panic!("Decide must be a Choice state");
+        };
+        assert_eq!(
+            factory_dsl::eval_choice("Decide", choice, &choice_input).unwrap(),
+            "Done"
         );
     }
 }

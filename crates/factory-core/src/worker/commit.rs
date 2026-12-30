@@ -113,6 +113,11 @@ pub(super) struct AdvanceSpec<'a> {
     pub(super) end: bool,
     pub(super) use_output_revision: bool,
     pub(super) active_seconds_delta: u64,
+    /// Value forwarded to `resolve_next_action` to build the next state's
+    /// `input_json`. When `None`, the task's stored `output_json` is used.
+    /// `Choice` states store `{"chosen": target}` as their display output
+    /// while forwarding `claimed.task.input_json` to the chosen target.
+    pub(super) transition_source: Option<&'a serde_json::Value>,
 }
 
 /// Resolves the next DSL action for a transition, fails the claimed task
@@ -133,6 +138,7 @@ pub(super) async fn advance_claimed(
         Vec<crate::ports::NewArtifact>,
     ) -> TaskCompletion,
 ) -> Result<(), StoreError> {
+    let transition_source = spec.transition_source.unwrap_or(&output_json).clone();
     let next = match crate::dsl_exec::resolve_next_action(
         workflow,
         deps.artifacts.as_ref(),
@@ -141,7 +147,7 @@ pub(super) async fn advance_claimed(
             now: spec.now,
             next_target: spec.next_target,
             end: spec.end,
-            output_json: output_json.clone(),
+            output_json: transition_source,
             use_output_revision: spec.use_output_revision,
             pending_artifacts: &pending_artifacts,
         },
