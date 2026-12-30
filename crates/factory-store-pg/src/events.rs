@@ -112,8 +112,6 @@ async fn run_listener_loop(
     liveness_timeout: Duration,
     cancel: CancellationToken,
 ) {
-    let mut backoff = RECONNECT_BACKOFF_INITIAL;
-
     loop {
         let recv = tokio::select! {
             () = cancel.cancelled() => {
@@ -132,7 +130,6 @@ async fn run_listener_loop(
 
         match recv {
             Ok(Some(notification)) => {
-                backoff = RECONNECT_BACKOFF_INITIAL;
                 if notification.channel() == PG_HEARTBEAT_CHANNEL {
                     continue;
                 }
@@ -153,7 +150,6 @@ async fn run_listener_loop(
             Ok(None) => {
                 // `PgListener::try_recv` returns `Ok(None)` when the underlying
                 // connection was lost and automatically re-established.
-                backoff = RECONNECT_BACKOFF_INITIAL;
                 metrics::counter!("factory_event_bus_resyncs_total").increment(1);
                 info!(
                     channel = PG_EVENTS_CHANNEL,
@@ -165,34 +161,57 @@ async fn run_listener_loop(
                 warn!(
                     channel = PG_EVENTS_CHANNEL,
                     error = %err,
-                    backoff_ms = backoff.as_millis(),
                     "pg event listener error; reconnecting"
                 );
-                tokio::select! {
-                    () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(backoff) => {}
-                }
-                backoff = backoff.saturating_mul(2).min(RECONNECT_BACKOFF_MAX);
+                // Drop the failed listener before reconnecting so `try_recv`
+                // can never be called again on a `PgListener` whose internal
+                // connection is `None` (which would silently reconnect without
+                // returning `Ok(None)` or broadcasting `Resync`).
+                drop(listener);
+                let Some(fresh) = reconnect_listener(&pool, &cancel).await else {
+                    info!(
+                        channel = PG_EVENTS_CHANNEL,
+                        "pg event listener shutting down"
+                    );
+                    return;
+                };
+                listener = fresh;
+                metrics::counter!("factory_event_bus_resyncs_total").increment(1);
+                info!(
+                    channel = PG_EVENTS_CHANNEL,
+                    "pg event listener restored; broadcasting resync"
+                );
+                fanout.publish(ChangeEvent::Resync);
+            }
+        }
+    }
+}
 
-                match connect_listener(&pool).await {
-                    Ok(fresh) => {
-                        listener = fresh;
-                        backoff = RECONNECT_BACKOFF_INITIAL;
-                        metrics::counter!("factory_event_bus_resyncs_total").increment(1);
-                        info!(
-                            channel = PG_EVENTS_CHANNEL,
-                            "pg event listener restored; broadcasting resync"
-                        );
-                        fanout.publish(ChangeEvent::Resync);
-                    }
-                    Err(reconnect_err) => {
-                        warn!(
-                            channel = PG_EVENTS_CHANNEL,
-                            error = %reconnect_err,
-                            "pg event listener reconnect attempt failed"
-                        );
-                    }
-                }
+/// Repeatedly opens a fresh [`PgListener`] with exponential backoff until it
+/// succeeds or `cancel` fires.
+async fn reconnect_listener(pool: &PgPool, cancel: &CancellationToken) -> Option<PgListener> {
+    let mut backoff = RECONNECT_BACKOFF_INITIAL;
+
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return None,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = backoff.saturating_mul(2).min(RECONNECT_BACKOFF_MAX);
+
+        let attempt = tokio::select! {
+            () = cancel.cancelled() => return None,
+            res = connect_listener(pool) => res,
+        };
+        match attempt {
+            Ok(fresh) => return Some(fresh),
+            Err(reconnect_err) => {
+                warn!(
+                    channel = PG_EVENTS_CHANNEL,
+                    error = %reconnect_err,
+                    next_backoff_ms = backoff.as_millis(),
+                    "pg event listener reconnect attempt failed"
+                );
             }
         }
     }
