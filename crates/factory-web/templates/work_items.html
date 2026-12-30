@@ -11,7 +11,8 @@
         </div>
       </header>
 
-      <section class="table-card" aria-label="Prioritised work backlog" data-live="/ui/work-items/events">
+      <div class="live-region" data-live="/ui/work-items/events">
+      <section class="table-card" aria-label="Prioritised work backlog">
         <div class="table-wrap">
           <table>
             <thead>
@@ -67,4 +68,57 @@
           </table>
         </div>
       </section>
+
+      <section class="table-card" aria-label="Recently finished work items">
+        <div class="table-toolbar"><div class="detail-sub">Recently Finished</div></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Title</th>
+                <th>Source</th>
+                <th>Priority</th>
+                <th>Status</th>
+                <th>Run</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for item in finished_items %}
+              <tr>
+                <td><a class="run-id-link" href="/ui/work-items/{{ item.id }}">{{ item.display_id }}</a></td>
+                <td>{{ item.title }}</td>
+                <td>{{ item.source_kind }}</td>
+                <td>{{ item.priority }}</td>
+                <td><span class="status-pill status-{{ item.status_class }}"><span class="status-dot"></span>{{ item.status }}</span></td>
+                <td>
+                  {% if let Some(run_id) = item.run_id %}
+                  <a class="run-id-link" href="/ui/runs/{{ run_id }}">View Run</a>
+                  {% else %}
+                  —
+                  {% endif %}
+                </td>
+                <td class="created-cell">{{ item.created }}</td>
+                <td>
+                  {% if item.retryable && item.may_modify %}
+                  <form method="post" action="/ui/work-items/{{ item.id }}/retry" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Retry</button>
+                  </form>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endfor %}
+              {% if finished_items.is_empty() %}
+              <tr>
+                <td colspan="8" class="empty-state">No finished work items yet.</td>
+              </tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      </div>
 {% endblock %}

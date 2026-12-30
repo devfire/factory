@@ -121,16 +121,16 @@ impl List {
                     .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT, None)
                     .await
                     .map_err(|err| failed("list_workflows")(err.detail))?;
-                // Snapshots are derived from the run list (any inline run adds
-                // one); count distinct shas over the same window the SSR
-                // page scans via the lightweight count query, without loading
-                // every run's YAML/prompt per tick per client.
+                // Snapshots come from the one distinct-inline query the SSR
+                // page renders from, so the live count and the page rows
+                // describe the same set, without loading every run's
+                // YAML/prompt per tick per client.
                 let total = sse
                     .runs()
-                    .count_inline_snapshots(sse.auth(), MAX_UI_WORKFLOW_RUNS)
+                    .list_inline_snapshots(sse.auth(), MAX_UI_WORKFLOW_RUNS)
                     .await
-                    .map_err(|err| failed("snapshot count")(err.detail))?;
-                let total = usize::try_from(total).unwrap_or(usize::MAX);
+                    .map_err(|err| failed("snapshot count")(err.detail))?
+                    .len();
                 let WorkflowsSnapshot { signature, json } =
                     workflows_snapshot(&saved, total).map_err(failed("snapshot serialization"))?;
                 Ok(ListSnapshot { signature, json })

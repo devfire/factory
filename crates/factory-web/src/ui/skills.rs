@@ -24,6 +24,9 @@ struct SkillFormTemplate {
     csrf_token: String,
     tenant_switcher: TenantSwitcher,
     error: String,
+    /// The submission to show again after a failed create, so a typo
+    /// does not cost the whole document.
+    markdown: String,
 }
 
 #[derive(Template)]
@@ -32,6 +35,9 @@ struct SkillsTemplate {
     csrf_token: String,
     tenant_switcher: TenantSwitcher,
     skills: Vec<Skill>,
+    /// Members can read the list but must not be offered the
+    /// admin-only create/delete controls they would be refused.
+    is_admin: bool,
 }
 
 /// `GET /ui/skills` — tenant skill list.
@@ -64,6 +70,7 @@ pub async fn list_skills(
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
         skills,
+        is_admin: auth.role.is_admin(),
     })
 }
 
@@ -81,6 +88,7 @@ pub async fn skill_new(
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
         error: String::new(),
+        markdown: String::new(),
     })
 }
 
@@ -106,8 +114,24 @@ pub async fn create_skill(
     Form(form): Form<SkillForm>,
 ) -> Result<Response, ApiError> {
     require_csrf(&csrf, Some(&form.csrf_token))?;
-    state.api.skills().create(&auth, form.markdown).await?;
-    Ok(Redirect::to("/ui/skills").into_response())
+    // A bad submission re-renders the form with the reason and the
+    // text still inside: replacing the page with a problem document
+    // would make the user re-paste up to 128 KiB to fix one typo.
+    let Err(err) = state
+        .api
+        .skills()
+        .create(&auth, form.markdown.clone())
+        .await
+    else {
+        return Ok(Redirect::to("/ui/skills").into_response());
+    };
+    tracing::warn!(error = %err.detail, "skill create from web form failed");
+    render_html(&SkillFormTemplate {
+        csrf_token: csrf.0,
+        tenant_switcher: tenant_switcher(&state, &auth).await,
+        error: err.detail,
+        markdown: form.markdown,
+    })
 }
 
 #[derive(Debug, Deserialize)]

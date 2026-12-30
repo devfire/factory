@@ -54,13 +54,11 @@
         <div class="table-toolbar"><div class="detail-sub">Unregistered Run Snapshots (inline runs without a saved workflow)</div></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Name</th><th>Schema</th><th>States</th><th>SHA-256</th><th>Runs</th><th>Latest Run</th><th></th></tr></thead>
+            <thead><tr><th>Name</th><th>SHA-256</th><th>Runs</th><th>Latest Run</th><th></th></tr></thead>
             <tbody>
               {% for s in snapshots %}
               <tr>
                 <td class="workflow-cell"><a href="/ui/workflows/snapshots/{{ s.sha256 }}">{{ s.name }}</a></td>
-                <td>{{ s.schema }}</td>
-                <td>{{ s.states_count }}</td>
                 <td class="font-mono" title="{{ s.sha256 }}">{{ s.sha_short }}…</td>
                 <td>{{ s.runs_count }}</td>
                 <td class="created-cell">{{ s.latest_run }}</td>

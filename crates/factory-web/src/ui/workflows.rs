@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use askama::Template;
 use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -141,11 +139,9 @@ pub(crate) fn workflows_snapshot(
 }
 struct SnapshotRow {
     name: String,
-    schema: String,
-    states_count: usize,
     sha256: String,
     sha_short: String,
-    runs_count: usize,
+    runs_count: u64,
     latest_run: String,
 }
 struct RevisionRow {
@@ -305,33 +301,24 @@ pub async fn workflows(
             updated: fmt_ts(w.updated_at),
         })
         .collect();
-    let runs = state
+    // One query for every distinct inline definition, shared with the
+    // live stream: the page no longer scans the newest runs and parses
+    // each YAML on the async thread, so a saved-workflow run can never
+    // push an inline snapshot out of the list (or the count) anymore.
+    let snapshots = state
         .api
         .runs()
-        .list(&auth, MAX_UI_WORKFLOW_RUNS, None)
-        .await?;
-    let (mut snapshots, mut by_sha): (Vec<SnapshotRow>, HashMap<String, usize>) =
-        (Vec::new(), HashMap::new());
-    for run in runs.into_iter().filter(|r| r.workflow_id.is_none()) {
-        let sha = run.workflow_sha256.as_str().to_owned();
-        if let Some(row) = by_sha.get(&sha).and_then(|&i| snapshots.get_mut(i)) {
-            row.runs_count += 1;
-            continue;
-        }
-        let def = factory_dsl::parse_and_validate_existing(&run.workflow_yaml).ok();
-        by_sha.insert(sha.clone(), snapshots.len());
-        snapshots.push(SnapshotRow {
-            name: def.as_ref().map_or(run.workflow_name, |d| d.name.clone()),
-            schema: def
-                .as_ref()
-                .map_or_else(|| "—".to_owned(), |d| d.version.clone()),
-            states_count: def.map_or(0, |d| d.states.len()),
-            sha_short: sha.chars().take(12).collect(),
-            sha256: sha,
-            runs_count: 1,
-            latest_run: fmt_ts(run.created_at),
-        });
-    }
+        .list_inline_snapshots(&auth, MAX_UI_WORKFLOW_RUNS)
+        .await?
+        .into_iter()
+        .map(|snapshot| SnapshotRow {
+            sha_short: snapshot.workflow_sha256.as_str().chars().take(12).collect(),
+            sha256: snapshot.workflow_sha256.as_str().to_owned(),
+            name: snapshot.workflow_name,
+            runs_count: snapshot.runs_count,
+            latest_run: fmt_ts(snapshot.latest_run_at),
+        })
+        .collect();
     render_html(&WorkflowsTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
@@ -594,7 +581,7 @@ pub async fn workflow_snapshot(
     render_html(&WorkflowDetailTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
-        is_admin: false,
+        is_admin: auth.role.is_admin(),
         mcp_bindings: Vec::new(),
         mcp_servers: Vec::new(),
         llm_bindings: Vec::new(),

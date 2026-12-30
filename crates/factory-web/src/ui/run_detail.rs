@@ -53,6 +53,7 @@ struct ArtifactTemplate {
 
 #[derive(Template)]
 #[template(path = "run.html")]
+#[allow(clippy::struct_excessive_bools)]
 struct RunTemplate {
     csrf_token: String,
     tenant_switcher: TenantSwitcher,
@@ -70,6 +71,9 @@ struct RunTemplate {
     plan_html: Option<SanitizedHtml>,
     plan_truncated: bool,
     plan_artifact_id: Option<String>,
+    /// The plan exists-or-never is unknown (store failure): the panel
+    /// says so and Approve is hidden until it can be seen.
+    plan_unavailable: bool,
     approval_id: String,
     approval_status: Option<ApprovalStatus>,
     can_decide: bool,
@@ -99,15 +103,17 @@ pub struct UiDecisionForm {
 }
 
 /// The run page's plan panel; all empty when there is no plan to show.
+/// `unavailable` is distinct from "no plan": a store failure must not
+/// render as if the run never had one, least of all beside Approve.
 #[derive(Default)]
 struct PlanView {
     html: Option<SanitizedHtml>,
     truncated: bool,
     artifact_id: Option<String>,
+    unavailable: bool,
 }
 
-/// Loads and renders the run's plan artifact, if any. A load or render failure
-/// is logged and leaves the page without a plan.
+/// Loads and renders the run's plan artifact, if any.
 async fn load_plan_render(
     state: &WebState,
     auth: &AuthContext,
@@ -128,7 +134,10 @@ async fn load_plan_render(
                 error = %err.detail,
                 "failed to load plan artifact for run detail"
             );
-            return PlanView::default();
+            return PlanView {
+                unavailable: true,
+                ..PlanView::default()
+            };
         }
     };
     let artifact_id = artifact.id;
@@ -150,6 +159,7 @@ async fn load_plan_render(
         html,
         truncated,
         artifact_id: Some(artifact_id.to_string()),
+        unavailable: false,
     }
 }
 
@@ -351,6 +361,7 @@ pub async fn run_detail(
         plan_html: plan.html,
         plan_truncated: plan.truncated,
         plan_artifact_id: plan.artifact_id,
+        plan_unavailable: plan.unavailable,
         approval_id: approval.as_ref().map_or_default(|req| req.id.to_string()),
         approval_status: approval.as_ref().map(|req| req.status),
         can_decide,
@@ -550,6 +561,90 @@ mod tests {
         );
     }
 
+    /// A plan that could not be loaded must be named as such and must
+    /// keep the Approve form off the page: "no plan" is a state the
+    /// reviewer can judge; a load failure is not (#474).
+    #[test]
+    fn run_page_with_unavailable_plan_hides_the_approve_form() {
+        use factory_core::ids::{CommitSha, Sha256Hex};
+        use factory_core::model::{CostUsd, RunLimits};
+
+        let now = chrono::Utc::now();
+        let run = WorkflowRun {
+            id: RunId::new(),
+            tenant_id: uuid::Uuid::new_v4(),
+            workflow_id: None,
+            workflow_revision: None,
+            workflow_name: "two-step".to_owned(),
+            workflow_yaml: String::new(),
+            workflow_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            repository_id: None,
+            environment: std::collections::BTreeMap::new(),
+            requested_by: "alice".to_owned(),
+            work_item_id: None,
+            origin: None,
+            change_request_url: None,
+            base_commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            prompt: "test".to_owned(),
+            verify_command: vec![],
+            status: RunStatus::WaitingApproval {
+                approval_id: ApprovalId::new(),
+            },
+            limits: RunLimits::default(),
+            transitions_count: 1,
+            active_seconds: 0,
+            cost_usd: CostUsd::ZERO,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now + chrono::Duration::hours(1),
+        };
+        let html = RunTemplate {
+            csrf_token: String::new(),
+            tenant_switcher: TenantSwitcher {
+                current_slug: "t".to_owned(),
+                tenants: Vec::new(),
+            },
+            line: Pipeline::new(&run, &[], &[]),
+            failure_error_code: String::new(),
+            failure_message: String::new(),
+            cost_usd: run.cost_usd.to_string(),
+            created: String::new(),
+            transitions_count: run.transitions_count,
+            repo_url: run.repo_url.clone(),
+            change_request_url: None,
+            base_commit_sha: run.base_commit_sha.to_string(),
+            plan_html: None,
+            plan_truncated: false,
+            plan_artifact_id: None,
+            plan_unavailable: true,
+            approval_id: ApprovalId::new().to_string(),
+            approval_status: Some(ApprovalStatus::Pending),
+            can_decide: true,
+            decision_reason: String::new(),
+            can_cancel: false,
+            approval_plan_sha256: String::new(),
+            approval_workflow_sha256: String::new(),
+            approval_workflow_revision: None,
+            approval_effective_commands: Vec::new(),
+            approval_workflow_yaml: String::new(),
+            steps: Vec::new(),
+            events: Vec::new(),
+            trace: None,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains("Could not load the plan for this run")
+                && html.contains("approval is disabled"),
+            "unavailable plan must be named and must disable approval"
+        );
+        assert!(
+            !html.contains(r#"name="decision""#),
+            "no Approve/Reject form may render without a plan"
+        );
+    }
+
     #[test]
     fn run_page_shows_failure_reason_beside_status_pill() {
         use factory_core::ids::{CommitSha, Sha256Hex};
@@ -606,6 +701,7 @@ mod tests {
             plan_html: None,
             plan_truncated: false,
             plan_artifact_id: None,
+            plan_unavailable: false,
             approval_id: String::new(),
             approval_status: None,
             can_decide: false,

@@ -9,8 +9,8 @@ use factory_core::ids::{
 use factory_core::intake::RunWorkOrigin;
 use factory_core::model::{
     ApprovalBinding, ApprovalRequest, ApprovalStatus, Artifact, ArtifactSummary, CostUsd,
-    IdempotencyPolicy, RunEvent, RunEventKind, RunLimits, RunStatus, RunSummary, TaskStatus,
-    WorkflowRun, WorkflowTask, WorkspaceRevision,
+    IdempotencyPolicy, InlineWorkflowSnapshot, RunEvent, RunEventKind, RunLimits, RunStatus,
+    RunSummary, TaskStatus, WorkflowRun, WorkflowTask, WorkspaceRevision,
 };
 use factory_core::ports::ArtifactSlice;
 use sqlx::FromRow;
@@ -267,6 +267,26 @@ impl RunSummaryRow {
             cost_usd: CostUsd::try_from_micros(self.cost_usd)?,
             created_at: self.created_at,
             updated_at: self.updated_at,
+        })
+    }
+}
+
+/// One [`InlineWorkflowSnapshot`] aggregate row.
+#[derive(FromRow)]
+pub(crate) struct InlineSnapshotRow {
+    workflow_sha256: String,
+    workflow_name: String,
+    runs_count: i64,
+    latest_run_at: DateTime<Utc>,
+}
+
+impl InlineSnapshotRow {
+    pub(crate) fn into_domain(self) -> Result<InlineWorkflowSnapshot, SharedStoreError> {
+        Ok(InlineWorkflowSnapshot {
+            workflow_sha256: Sha256Hex::parse(&self.workflow_sha256)?,
+            workflow_name: self.workflow_name,
+            runs_count: u64::try_from(self.runs_count).unwrap_or(0),
+            latest_run_at: self.latest_run_at,
         })
     }
 }

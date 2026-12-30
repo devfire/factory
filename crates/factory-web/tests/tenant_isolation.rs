@@ -12,6 +12,7 @@ use factory_api::github::GithubProvider;
 use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
 use factory_core::events::{BroadcastEventBus, EventBus};
+use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
@@ -31,6 +32,7 @@ use secrecy::SecretString;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 struct FixedClock;
 impl Clock for FixedClock {
@@ -733,5 +735,195 @@ async fn run_creator_sees_no_decision_form_when_another_member_can_review(pool: 
     assert!(
         page.contains("Waiting for another reviewer"),
         "creator must see why: {page}"
+    );
+}
+
+/// #475: an invalid browser form submission re-renders an HTML page
+/// with the entered values and the error, not raw JSON.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn skill_form_error_is_html_not_json(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let _alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let event_bus = Arc::new(BroadcastEventBus::default());
+    let router = build_app(&store, event_bus, CancellationToken::new());
+
+    // Mint this session's CSRF token the same way the extension does.
+    let csrf_token = factory_web::auth::csrf_token_for(
+        factory_api::auth::hash_session_token(ALICE_BROWSER).as_str(),
+    );
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/ui/skills")
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .header(axum::http::header::ACCEPT, "text/html")
+                .header(
+                    axum::http::header::COOKIE,
+                    format!("factory_session={ALICE_BROWSER}"),
+                )
+                .body(axum::body::Body::from(format!(
+                    "name=%22bad%22&markdown=not%20frontmatter&csrf_token={csrf_token}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "form re-renders");
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap_or_default()),
+        Some("text/html"),
+        "browser form errors must be html"
+    );
+    let bytes = to_bytes(response.into_body(), 10 * 1024 * 1024)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        body.contains("markdown"),
+        "the error must name the failing field: {body}"
+    );
+    assert!(
+        body.contains("not frontmatter"),
+        "entered values must round-trip: {body}"
+    );
+    assert!(
+        !body.trim_start().starts_with('{'),
+        "no raw JSON document may escape to the browser: {body}"
+    );
+}
+
+/// #473: a failed work item must be findable from the backlog page
+/// without typing its UUID (it is not active, so the active backlog
+/// alone used to make it — and its Retry button — unreachable).
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn failed_work_item_is_listed_on_the_backlog_page(pool: PgPool) {
+    use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
+
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let event_bus = Arc::new(BroadcastEventBus::default());
+    let router = build_app(&store, event_bus, CancellationToken::new());
+    let now = FixedClock.now();
+
+    let conn = store
+        .insert_connection(
+            &alice,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 778,
+                account_id: 778,
+                account_login: "acme".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let repo = store
+        .create_repository(
+            &alice,
+            &NewRepository {
+                connection_id: conn.id,
+                forge_repository_id: 77800,
+                owner: conn.account_login.clone(),
+                name: "app".to_owned(),
+                clone_url: "https://github.com/acme/app.git".to_owned(),
+                settings: RepositorySettings {
+                    run_access: RunAccess::Members,
+                    ..RepositorySettings::default()
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let yaml = "version: \"1\"\nname: build\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let (_, sha) = factory_core::dsl_exec::parse_workflow(yaml).unwrap();
+    let workflow = store
+        .create_workflow_idempotent(
+            &alice,
+            &IdempotencyKey::parse("failed-item-wf").unwrap(),
+            &CreateWorkflowRequest {
+                name: "build".to_owned(),
+                description: String::new(),
+                workflow_yaml: yaml.to_owned(),
+                workflow_sha256: sha,
+                layout: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .workflow;
+
+    let item_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO work_items (id, tenant_id, repository_id, workflow_id, source_kind, title, \
+         body, prompt, status, creator_kind, requested_by_user_id, requested_by_login, \
+         next_dispatch_at, created_at, updated_at) VALUES ($1, $2, $3, $4, 'manual', 't', 'b', 'p', \
+         'failed', 'user', $5, 'alice', $6, $6, $6)",
+    )
+    .bind(item_id)
+    .bind(alice.tenant_id)
+    .bind(repo.id.as_uuid())
+    .bind(workflow.id.as_uuid())
+    .bind(alice.user_id)
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(browser_request("/ui/work-items", ALICE_BROWSER))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains(&item_id.to_string()),
+        "backlog page must list the failed item"
+    );
+}
+
+/// #477: a tenant member must not see admin-only skill actions.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn member_page_hides_admin_only_skill_actions(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let event_bus = Arc::new(BroadcastEventBus::default());
+    let router = build_app(&store, event_bus, CancellationToken::new());
+    sqlx::query("UPDATE tenant_memberships SET role = 'member' WHERE tenant_id = $1")
+        .bind(alice.tenant_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(browser_request("/ui/skills", ALICE_BROWSER))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let page = String::from_utf8_lossy(&body);
+    assert!(
+        !page.contains("/ui/skills/new"),
+        "member must not see the New Skill action: {page}"
+    );
+    assert!(
+        !page.contains(">Delete<"),
+        "member must not see Delete actions: {page}"
     );
 }

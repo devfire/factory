@@ -90,6 +90,19 @@ impl From<WorkflowRun> for RunSummary {
     }
 }
 
+/// One distinct inline (`workflow_id IS NULL`) workflow definition among
+/// the tenant's runs: its identity, its name, and how often it ran. The
+/// workflows page and its live stream share this one row shape, so the
+/// two count the same snapshots over the same set — unlike scanning the
+/// newest N runs, which drops an older inline run behind N saved runs.
+#[derive(Debug, Clone)]
+pub struct InlineWorkflowSnapshot {
+    pub workflow_sha256: Sha256Hex,
+    pub workflow_name: String,
+    pub runs_count: u64,
+    pub latest_run_at: DateTime<Utc>,
+}
+
 /// Outcome of an idempotent creation operation, distinguishing a fresh write from a replay.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IdempotentOutcome<T> {

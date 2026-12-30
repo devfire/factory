@@ -23,7 +23,7 @@
             {% if !error.is_empty() %}<p class="error-message" role="alert">{{ error }}</p>{% endif %}
             <div class="form-field">
               <label class="form-label" for="skill-markdown">SKILL.md</label>
-              <textarea class="form-input font-mono" id="skill-markdown" name="markdown" rows="24" required></textarea>
+              <textarea class="form-input font-mono" id="skill-markdown" name="markdown" rows="24" required>{{ markdown }}</textarea>
             </div>
             <div class="form-field">
               <label class="form-label" for="skill-file">Import SKILL.md file</label>

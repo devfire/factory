@@ -49,6 +49,8 @@
             <p class="detail-sub">Showing bounded preview (first 64 KiB).{% if let Some(plan_id) = plan_artifact_id %} <a class="btn btn-ghost" href="/ui/runs/{{ line.id }}/artifacts/{{ plan_id }}">View full plan artifact</a>{% endif %}</p>
           {% endif %}
           {{ plan.as_str()|safe }}
+        {% else if plan_unavailable %}
+          Could not load the plan for this run. Approval is disabled until the plan can be shown.
         {% else %}
           No plan available for this run.
         {% endif %}
@@ -80,7 +82,10 @@
           {% if *status == ApprovalStatus::Pending && !can_decide && !decision_reason.is_empty() %}
           <p class="detail-sub">Waiting for another reviewer: {{ decision_reason }}</p>
           {% endif %}
-          {% if *status == ApprovalStatus::Pending && can_decide %}
+          {% if *status == ApprovalStatus::Pending && plan_unavailable %}
+          <p class="detail-sub">The plan could not be loaded, so approval is disabled.</p>
+          {% endif %}
+          {% if *status == ApprovalStatus::Pending && can_decide && !plan_unavailable %}
           <form method="post" action="/ui/runs/{{ line.id }}/decision">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
             <input type="hidden" name="approval_id" value="{{ approval_id }}" />

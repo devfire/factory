@@ -61,6 +61,9 @@ pub async fn callback(
         Ok(context) => context,
         Err(res) => return res,
     };
+    if let Some(refusal) = query.refusal_reply("/ui/mcp-servers") {
+        return refusal;
+    }
     let (code, oauth_state, iss) = match query.into_code_state_and_iss() {
         Ok(pair) => pair,
         Err(res) => return res,

@@ -175,23 +175,41 @@ impl RunQueryStore for FakeStore {
         unimplemented!()
     }
 
-    async fn count_distinct_inline_snapshot_shas(
+    async fn list_inline_snapshots(
         &self,
         _auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, RunStoreError> {
+    ) -> Result<Vec<factory_core::model::InlineWorkflowSnapshot>, RunStoreError> {
         self.count_snapshot_shas_calls
             .fetch_add(1, Ordering::SeqCst);
         let state = self.state.lock().unwrap();
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let distinct = state
-            .runs
-            .iter()
-            .take(limit)
-            .filter(|r| r.workflow_id.is_none())
-            .map(|r| r.workflow_sha256.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
+        let mut by_sha: std::collections::HashMap<
+            String,
+            factory_core::model::InlineWorkflowSnapshot,
+        > = std::collections::HashMap::new();
+        for run in state.runs.iter().filter(|r| r.workflow_id.is_none()) {
+            if let Some(snapshot) = by_sha.get_mut(run.workflow_sha256.as_str()) {
+                snapshot.runs_count += 1;
+                if run.created_at > snapshot.latest_run_at {
+                    snapshot.latest_run_at = run.created_at;
+                    snapshot.workflow_name = run.workflow_name.clone();
+                }
+                continue;
+            }
+            by_sha.insert(
+                run.workflow_sha256.as_str().to_owned(),
+                factory_core::model::InlineWorkflowSnapshot {
+                    workflow_sha256: run.workflow_sha256.clone(),
+                    workflow_name: run.workflow_name.clone(),
+                    runs_count: 1,
+                    latest_run_at: run.created_at,
+                },
+            );
+        }
+        let mut snapshots: Vec<_> = by_sha.into_values().collect();
+        snapshots.sort_by_key(|a| std::cmp::Reverse(a.latest_run_at));
+        snapshots.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(snapshots)
     }
 
     async fn list_tasks(

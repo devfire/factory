@@ -108,6 +108,18 @@
       </section>
       {% endif %}
 
+      {% if let Some(err) = discovery_error %}
+      <section class="table-card" aria-label="Repository discovery error">
+        <div class="form-section-head">
+          <div>
+            <h2 class="form-title">Could not list repositories</h2>
+            <p class="error-message" role="alert">{{ err }}</p>
+            <p class="form-sub">The registered list above is unaffected. Try again once the forge is reachable.</p>
+          </div>
+        </div>
+      </section>
+      {% endif %}
+
       {% if can_discover %}
       <section class="table-card" aria-label="Available repositories">
         <form method="post" action="/ui/repositories">
@@ -133,7 +145,7 @@
               <tbody>
                 {% for repo in available %}
                 <tr data-repo="{{ repo.label }}">
-                  <td><input type="checkbox" name="names" value="{{ repo.name }}" /></td>
+                  <td><input type="checkbox" name="names" value="{{ repo.name }}" aria-label="{{ repo.label }}" /></td>
                   <td>{{ repo.label }}</td>
                 </tr>
                 {% endfor %}

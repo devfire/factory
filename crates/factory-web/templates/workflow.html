@@ -12,7 +12,7 @@
         <div class="topbar-actions">
           {% if workflow_id.is_some() %}<span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>{% endif %}
           {% if let Some(id) = workflow_id %}
-            {% if archived_at.is_none() %}
+            {% if archived_at.is_none() && is_admin %}
               {% if revision == latest_revision %}
               <a class="btn btn-primary" href="/ui/workflows/{{ id }}/edit">Edit in Designer</a>
               {% else if let Some(rev) = revision %}
@@ -23,7 +23,7 @@
                 <button class="btn btn-ghost" type="submit">Archive</button>
               </form>
             {% endif %}
-          {% else %}
+          {% else if is_admin %}
             <a class="btn btn-primary" href="/ui/workflows/new?from_snapshot={{ sha256 }}">Save in Designer</a>
           {% endif %}
           <a class="btn btn-ghost" href="/ui/workflows">← All Workflows</a>

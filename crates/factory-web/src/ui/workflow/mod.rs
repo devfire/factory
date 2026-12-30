@@ -180,10 +180,36 @@ fn by_name(stages: &[Stage], name: &str) -> Option<usize> {
     stages.iter().position(|stage| stage.name == name)
 }
 
+/// The stage the newest event with stage attribution names, if any.
+fn stage_of_last_event(
+    stages: &[Stage],
+    task_stage: &HashMap<TaskId, &str>,
+    events: &[RunEvent],
+) -> Option<usize> {
+    events.iter().rev().find_map(|event| {
+        event
+            .payload_json
+            .get("state_name")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|name| by_name(stages, name))
+            .or_else(|| {
+                event
+                    .task_id
+                    .as_ref()
+                    .and_then(|task_id| task_stage.get(task_id).copied())
+                    .and_then(|name| by_name(stages, name))
+            })
+    })
+}
+
 /// Maps each event to its stage: payload `state_name`, else the task's
 /// stage, else run-level fallbacks (`RunCreated` → first stage, terminal
 /// run events → last visited stage, approvals → the gate). Events that
 /// match no stage stay out of the strip (the run detail keeps the full log).
+///
+/// "Last visited" follows the event history, not layout order: a workflow
+/// that loops back must not re-attribute a timeout in `Implement` to a
+/// `Review` that happens to sit later in the layout.
 pub(super) fn attach_events(
     stages: &mut [Stage],
     task_stage: &HashMap<TaskId, &str>,
@@ -193,10 +219,12 @@ pub(super) fn attach_events(
         return;
     }
     let gate = stages.iter().position(|stage| stage.icon == "approval");
-    let last_active = stages
-        .iter()
-        .rposition(|stage| stage.visits > 0)
-        .unwrap_or(stages.len() - 1);
+    let last_active = stage_of_last_event(stages, task_stage, events).unwrap_or_else(|| {
+        stages
+            .iter()
+            .rposition(|stage| stage.visits > 0)
+            .unwrap_or(stages.len() - 1)
+    });
     let mut buckets: Vec<Vec<StageEvent>> = stages.iter().map(|_| Vec::new()).collect();
     for event in events {
         let index = event

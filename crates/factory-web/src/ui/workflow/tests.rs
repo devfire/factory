@@ -230,6 +230,58 @@ fn events_map_to_stages_by_task_payload_and_run_fallbacks() {
 }
 
 #[test]
+fn timed_out_event_attaches_to_last_visited_stage_not_last_in_layout() {
+    // The workflow loops Review → Implement; the run times out in Implement,
+    // so the timeout must land on Implement even though Review comes later
+    // in layout order.
+    let def = factory_dsl::parse_and_validate(include_str!(
+        "../../../../../examples/plan-review-loop.yaml"
+    ))
+    .unwrap();
+    let mut graph = build_graph(
+        &def,
+        &[
+            ("Review", TaskStatus::Succeeded),
+            ("Implement", TaskStatus::Running),
+        ],
+        RenderMode::Live,
+    );
+    let task_stage: HashMap<TaskId, &str> = HashMap::new();
+    let events = vec![
+        event(
+            1,
+            None,
+            "StepCompleted",
+            serde_json::json!({ "state_name": "Review" }),
+        ),
+        event(
+            2,
+            None,
+            "TaskClaimed",
+            serde_json::json!({ "state_name": "Implement", "worker_id": "w1" }),
+        ),
+        event(3, None, "RunTimedOut", serde_json::json!({})),
+    ];
+    attach_events(&mut graph.stages, &task_stage, &events);
+
+    let by_name = |name: &str| graph.stages.iter().find(|s| s.name == name).unwrap();
+    assert!(
+        by_name("Implement")
+            .events
+            .iter()
+            .any(|e| e.label == "Run timed out"),
+        "timeout must attach to Implement, the last visited stage"
+    );
+    assert!(
+        !by_name("Review")
+            .events
+            .iter()
+            .any(|e| e.label == "Run timed out"),
+        "timeout must not attach to Review"
+    );
+}
+
+#[test]
 fn failed_run_completed_event_is_not_shown_as_success() {
     let failed = StageEvent::new(&event(
         1,

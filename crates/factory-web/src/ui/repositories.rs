@@ -57,6 +57,9 @@ struct RepositoriesTemplate {
     can_discover: bool,
     app_configured: bool,
     failures: Vec<FailureView>,
+    /// Why discovery failed, kept on the page beside the registered
+    /// list: one failing forge must not hide every registered repository.
+    discovery_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,22 +131,35 @@ async fn render_repositories(
             created: fmt_ts(repo.created_at),
         })
         .collect::<Vec<_>>();
-    let (available, can_discover) = match (is_admin, selected_connection) {
+    let (available, can_discover, discovery_error) = match (is_admin, selected_connection) {
         (true, Some(connection)) if !live => {
-            let available = state
+            match state
                 .api
                 .repositories()
                 .available_repositories(auth, ForgeConnectionId::from_uuid(connection))
-                .await?
-                .into_iter()
-                .map(|repo| AvailableView {
-                    name: repo.name.clone(),
-                    label: format!("{}/{}", repo.owner, repo.name),
-                })
-                .collect::<Vec<_>>();
-            (available, true)
+                .await
+            {
+                Ok(available) => {
+                    let available = available
+                        .into_iter()
+                        .map(|repo| AvailableView {
+                            name: repo.name.clone(),
+                            label: format!("{}/{}", repo.owner, repo.name),
+                        })
+                        .collect::<Vec<_>>();
+                    (available, true, None)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        connection_id = %connection,
+                        error = %err.detail,
+                        "repository discovery failed"
+                    );
+                    (Vec::new(), false, Some(err.detail))
+                }
+            }
         }
-        _ => (Vec::new(), false),
+        _ => (Vec::new(), false, None),
     };
     render_html(&RepositoriesTemplate {
         csrf_token: csrf.0.clone(),
@@ -156,6 +172,7 @@ async fn render_repositories(
         can_discover,
         app_configured: state.api.github_app_configured(),
         failures,
+        discovery_error,
     })
 }
 
@@ -300,6 +317,34 @@ pub async fn register_repositories(
 mod tests {
     use super::*;
     use axum::extract::FromRequest as _;
+
+    #[test]
+    fn repository_checkboxes_carry_an_accessible_name() {
+        let template = RepositoriesTemplate {
+            csrf_token: String::new(),
+            tenant_switcher: TenantSwitcher {
+                current_slug: "acme".to_owned(),
+                tenants: Vec::new(),
+            },
+            is_admin: true,
+            connections: Vec::new(),
+            registered: Vec::new(),
+            available: vec![AvailableView {
+                name: "app".to_owned(),
+                label: "acme/app".to_owned(),
+            }],
+            selected_connection: Some(Uuid::new_v4()),
+            can_discover: true,
+            app_configured: false,
+            failures: Vec::new(),
+            discovery_error: None,
+        };
+        let html = template.render().unwrap();
+        assert!(
+            html.contains(r#"aria-label="acme/app""#),
+            "checkbox must name the repository it registers"
+        );
+    }
 
     #[tokio::test]
     async fn every_checked_repository_is_read_from_the_form_body() {

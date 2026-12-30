@@ -4,8 +4,8 @@ use crate::error::RunStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{ApprovalId, IdempotencyKey, RunId, Sha256Hex, TaskId, WorkflowId};
 use crate::model::{
-    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk,
-    RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
+    ApprovalDecision, ApprovalRequest, CreateRunRequest, IdempotentOutcome, InlineWorkflowSnapshot,
+    LiveOutputChunk, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -174,28 +174,47 @@ pub trait RunQueryStore: Send + Sync + 'static {
         limit: u32,
     ) -> Result<Vec<RunSummary>, RunStoreError>;
 
-    /// Counts distinct `workflow_sha256` values among the tenant's newest
-    /// `limit` runs whose `workflow_id IS NULL` (inline snapshots), without
-    /// loading full runs — in particular without `workflow_yaml`/`prompt`.
-    /// This is the lightweight counterpart to scanning [`Self::list_runs`]
-    /// for the workflows-page snapshot count, which SSE polling otherwise
-    /// repeats per tick per connected client.
+    /// Lists the tenant's distinct inline (`workflow_id IS NULL`) workflow
+    /// definitions, newest first, up to `limit` rows, without loading
+    /// `workflow_yaml`/`prompt`. Grouping happens over every inline run,
+    /// so an older inline definition is never pushed out by newer runs
+    /// of saved workflows.
     ///
-    /// The default implementation derives the count from `list_runs` for
-    /// stores without a dedicated query; the PostgreSQL store overrides it
-    /// with a `COUNT(DISTINCT ...)` over a bounded subquery.
-    async fn count_distinct_inline_snapshot_shas(
+    /// The default implementation groups [`Self::list_runs`] for stores
+    /// without a dedicated query; the PostgreSQL store overrides it with
+    /// a `GROUP BY` aggregation, so the workflows page, the live stream,
+    /// and the raw run list never disagree about which snapshots exist.
+    async fn list_inline_snapshots(
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, RunStoreError> {
+    ) -> Result<Vec<InlineWorkflowSnapshot>, RunStoreError> {
         let runs = self.list_runs(auth, limit, None).await?;
-        let distinct = runs
-            .iter()
-            .filter(|r| r.workflow_id.is_none())
-            .map(|r| r.workflow_sha256.as_str())
-            .collect::<std::collections::HashSet<_>>();
-        Ok(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
+        let mut by_sha: std::collections::HashMap<String, InlineWorkflowSnapshot> =
+            std::collections::HashMap::new();
+        for run in runs.into_iter().filter(|r| r.workflow_id.is_none()) {
+            if let Some(snapshot) = by_sha.get_mut(run.workflow_sha256.as_str()) {
+                snapshot.runs_count += 1;
+                if run.created_at > snapshot.latest_run_at {
+                    snapshot.latest_run_at = run.created_at;
+                    snapshot.workflow_name = run.workflow_name;
+                }
+                continue;
+            }
+            by_sha.insert(
+                run.workflow_sha256.as_str().to_owned(),
+                InlineWorkflowSnapshot {
+                    workflow_sha256: run.workflow_sha256,
+                    runs_count: 1,
+                    latest_run_at: run.created_at,
+                    workflow_name: run.workflow_name,
+                },
+            );
+        }
+        let mut snapshots: Vec<_> = by_sha.into_values().collect();
+        snapshots.sort_by_key(|a| std::cmp::Reverse(a.latest_run_at));
+        snapshots.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(snapshots)
     }
 
     async fn list_tasks(

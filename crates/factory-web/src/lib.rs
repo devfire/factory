@@ -470,7 +470,8 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     .route_layer(axum_mw::from_fn_with_state(
         origin_policy.clone(),
         security_headers_middleware,
-    ));
+    ))
+    .layer(axum_mw::from_fn(middleware::html_error_pages));
 
     // Skill routes get their own body limit (see
     // `MAX_SKILL_FORM_BODY_BYTES`): the Markdown form is percent-encoded
@@ -509,7 +510,8 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
     .route_layer(axum_mw::from_fn_with_state(
         origin_policy.clone(),
         security_headers_middleware,
-    ));
+    ))
+    .layer(axum_mw::from_fn(middleware::html_error_pages));
 
     let misc_routes = Router::new().ui_route("/", get(|| async { Redirect::to("/ui") }));
     let misc_routes = with_observability_and_security(misc_routes, origin_policy);

@@ -7,8 +7,8 @@ use factory_core::error::RunStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{AttemptId, ExternalExecutionId, RunId, Sha256Hex, TaskId, WorkflowId};
 use factory_core::model::{
-    ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, LiveOutputChunk, RunEvent,
-    RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
+    ApprovalRequest, AttemptErrorKind, AttemptStatus, CostUsd, InlineWorkflowSnapshot,
+    LiveOutputChunk, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
     ApprovalDecisionAccess, MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunListCursor,
@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
-use crate::mapping::{ApprovalRow, EventRow, RunRow, RunSummaryRow, TaskRow, run_summary_query};
+use crate::mapping::{
+    ApprovalRow, EventRow, InlineSnapshotRow, RunRow, RunSummaryRow, TaskRow, run_summary_query,
+};
 
 #[derive(FromRow)]
 struct AttemptRow {
@@ -168,26 +170,41 @@ impl RunQueryStore for PgStore {
             .collect()
     }
 
-    async fn count_distinct_inline_snapshot_shas(
+    async fn list_inline_snapshots(
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, RunStoreError> {
+    ) -> Result<Vec<InlineWorkflowSnapshot>, RunStoreError> {
         let limit_i64 = i64::from(limit.min(500));
-        // Bounded subquery + COUNT(DISTINCT): only the sha column leaves
-        // the DB, never workflow_yaml/prompt for up to 500 runs.
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT workflow_sha256) FROM (\
-                 SELECT workflow_sha256 FROM workflow_runs \
+        // One row per distinct inline definition, over every inline run:
+        // only the aggregated columns leave the DB, never
+        // workflow_yaml/prompt, however many runs there are.
+        let rows = sqlx::query_as::<_, InlineSnapshotRow>(
+            "WITH counts AS (\
+                 SELECT workflow_sha256, COUNT(*)::bigint AS runs_count \
+                 FROM workflow_runs \
                  WHERE tenant_id = $1 AND workflow_id IS NULL \
-                 ORDER BY created_at DESC LIMIT $2) AS recent",
+                 GROUP BY workflow_sha256), \
+             latest AS (\
+                 SELECT DISTINCT ON (workflow_sha256) workflow_sha256, workflow_name, created_at \
+                 FROM workflow_runs \
+                 WHERE tenant_id = $1 AND workflow_id IS NULL \
+                 ORDER BY workflow_sha256, created_at DESC) \
+             SELECT l.workflow_sha256, l.workflow_name, c.runs_count, \
+                    l.created_at AS latest_run_at \
+             FROM latest l \
+             JOIN counts c ON c.workflow_sha256 = l.workflow_sha256 \
+             ORDER BY l.created_at DESC, l.workflow_sha256 ASC \
+             LIMIT $2",
         )
         .bind(auth.tenant_id)
         .bind(limit_i64)
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(u64::try_from(count).unwrap_or(0))
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 
     async fn list_tasks(

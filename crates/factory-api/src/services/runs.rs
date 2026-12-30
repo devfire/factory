@@ -6,8 +6,8 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId, Sha256Hex, WorkflowId};
 use factory_core::mcp::MAX_MCP_SERVERS_PER_SET;
 use factory_core::model::{
-    ApprovalRequest, CreateRunRequest, IdempotentOutcome, LiveOutputChunk, RunEvent, RunSummary,
-    RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
+    ApprovalRequest, CreateRunRequest, IdempotentOutcome, InlineWorkflowSnapshot, LiveOutputChunk,
+    RunEvent, RunSummary, RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
     Clock, MAX_RECENT_EVENTS_QUERY, RunControlStore, RunListCursor, RunQueryStore,
@@ -182,16 +182,15 @@ impl RunService {
             .await?)
     }
 
-    /// Distinct inline definitions among the newest `window` runs.
-    pub async fn count_inline_snapshots(
+    /// Distinct inline definitions among the tenant's runs, newest first,
+    /// up to `limit` rows: the same rows the workflows page renders, so
+    /// the live stream's count cannot drift from the page.
+    pub async fn list_inline_snapshots(
         &self,
         auth: &AuthContext,
-        window: u32,
-    ) -> Result<u64, ApiError> {
-        Ok(self
-            .runs
-            .count_distinct_inline_snapshot_shas(auth, window)
-            .await?)
+        limit: u32,
+    ) -> Result<Vec<InlineWorkflowSnapshot>, ApiError> {
+        Ok(self.runs.list_inline_snapshots(auth, limit).await?)
     }
 
     pub async fn tasks(

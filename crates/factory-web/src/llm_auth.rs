@@ -90,6 +90,9 @@ pub async fn callback(
         Ok(context) => context,
         Err(res) => return res,
     };
+    if let Some(refusal) = query.refusal_reply("/ui/llm-providers") {
+        return refusal;
+    }
     let (code, oauth_state) = match query.into_code_and_state() {
         Ok(pair) => pair,
         Err(res) => return res,

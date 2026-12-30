@@ -22,8 +22,8 @@ pub use live_output::{
 };
 pub use retry::RetryPolicy;
 pub use run::{
-    ClaimedTask, CreateRunRequest, IdempotentOutcome, RunCreator, RunSummary, RunTarget,
-    RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
+    ClaimedTask, CreateRunRequest, IdempotentOutcome, InlineWorkflowSnapshot, RunCreator,
+    RunSummary, RunTarget, RunWorkflowSource, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 pub use status::{
     AttemptErrorKind, AttemptKind, AttemptStatus, IdempotencyPolicy, NetworkAccess, RunStatus,

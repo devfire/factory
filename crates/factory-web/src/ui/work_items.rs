@@ -90,6 +90,10 @@ struct WorkItemsTemplate {
     csrf_token: String,
     tenant_switcher: TenantSwitcher,
     items: Vec<WorkItemRowView>,
+    /// Finished items (succeeded/failed/timed out/cancelled/declined):
+    /// the active backlog alone would make a failed item unreachable
+    /// except by typing its UUID, and its Retry button with it.
+    finished_items: Vec<WorkItemRowView>,
 }
 
 #[derive(Template)]
@@ -117,6 +121,23 @@ pub(crate) fn backlog_filter() -> WorkItemFilter {
     }
 }
 
+/// Recent finished work: the page's second list, so failed, timed-out and
+/// cancelled items stay findable (and retryable) without pushing queued
+/// work off the live backlog above them.
+pub(crate) fn finished_filter() -> WorkItemFilter {
+    WorkItemFilter {
+        statuses: vec![
+            WorkItemStatus::Succeeded,
+            WorkItemStatus::Failed,
+            WorkItemStatus::TimedOut,
+            WorkItemStatus::Cancelled,
+            WorkItemStatus::Declined,
+        ],
+        limit: 50,
+        ..WorkItemFilter::default()
+    }
+}
+
 /// `GET /ui/work-items` — prioritised backlog list.
 ///
 /// # Errors
@@ -133,10 +154,16 @@ pub async fn list_work_items(
         let may_modify = service.may_modify(&auth, &item).await;
         items.push(WorkItemRowView::from_item(item, may_modify));
     }
+    let mut finished_items = Vec::new();
+    for item in service.list(&auth, &finished_filter()).await? {
+        let may_modify = service.may_modify(&auth, &item).await;
+        finished_items.push(WorkItemRowView::from_item(item, may_modify));
+    }
     render_html(&WorkItemsTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
         items,
+        finished_items,
     })
 }
 

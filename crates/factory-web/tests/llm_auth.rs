@@ -754,3 +754,28 @@ async fn cli_org_oauth_callback_succeeds_after_browser_tenant_switch(pool: PgPoo
     assert_eq!(store.list_connections(&alice).await.unwrap(), Vec::new());
     assert_eq!(store.list_connections(&org_ctx).await.unwrap().len(), 1);
 }
+
+/// #476: declining at the provider consent screen must show why and
+/// how to get back, not a bare "Missing code or state."
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn provider_refusal_shows_the_reason_and_a_way_back(pool: PgPool) {
+    let (_store, router, _alice, _pk) = setup(pool).await;
+    let request = Request::builder()
+        .uri(
+            "/auth/llm/openrouter/callback?error=access_denied\
+             &error_description=You%20clicked%20cancel&state=does-not-matter",
+        )
+        .header(header::COOKIE, format!("factory_session={ADMIN_BROWSER}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(&router, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("refused"),
+        "refusal must name the reason: {body}"
+    );
+    assert!(
+        body.contains(r#"href="/ui/llm-providers""#),
+        "refusal must link back to the providers list: {body}"
+    );
+}

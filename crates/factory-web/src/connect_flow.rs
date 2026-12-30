@@ -69,12 +69,59 @@ pub(crate) async fn callback_session(
     }
 }
 
+/// How much of a provider's refusal text one log line or page may carry:
+/// it is provider-controlled input shown to the user, never copied whole.
+const MAX_REFUSAL_TEXT_CHARS: usize = 200;
+
+fn bounded_refusal_text(value: &str) -> String {
+    value.chars().take(MAX_REFUSAL_TEXT_CHARS).collect()
+}
+
 /// The query of a provider callback.
 #[derive(Debug, Deserialize)]
 pub struct ProviderCallback {
     code: Option<String>,
     state: Option<String>,
     iss: Option<String>,
+    /// OAuth error params (RFC 6749 §4.1.2.1): present when the user
+    /// declined at the consent screen or the provider refused. The old
+    /// code read only `code`/`state`/`iss`, so a decline surfaced as
+    /// "Missing code or state." with no reason and no way back.
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+impl ProviderCallback {
+    /// A refusal reply when the provider sent an `error` param: logged
+    /// (bounded) and shown as a page that names the reason and links back
+    /// to the list the flow came from.
+    pub(crate) fn refusal_reply(&self, back_href: &str) -> Option<Response> {
+        let error = self.error.as_deref().filter(|error| !error.is_empty())?;
+        let description = self.error_description.as_deref().unwrap_or_default();
+        tracing::warn!(
+            provider_error = %bounded_refusal_text(error),
+            provider_error_description = %bounded_refusal_text(description),
+            "provider refused the connect flow"
+        );
+        let detail = if description.trim().is_empty() {
+            format!(
+                "The provider refused the connection ({error}) or you cancelled. \
+                 Nothing was connected."
+            )
+        } else {
+            format!(
+                "The provider refused the connection ({error}): {} \
+                 Nothing was connected.",
+                bounded_refusal_text(description)
+            )
+        };
+        Some(crate::middleware::render_error_page(
+            StatusCode::BAD_REQUEST,
+            "Connection not completed".to_owned(),
+            detail,
+            Some(back_href.to_owned()),
+        ))
+    }
 }
 
 impl ProviderCallback {

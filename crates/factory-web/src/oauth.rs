@@ -244,14 +244,12 @@ pub async fn device_page(
         ))
         .into_response();
     };
-    let tenants = auth
-        .identity_store
-        .list_user_tenants(context.user_id)
-        .await
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "tenant list failed for device approval page");
-            Vec::new()
-        });
+    // A store failure here is not "no memberships": rendering the empty
+    // list would tell the user they have nowhere to approve into.
+    let tenants = match auth.identity_store.list_user_tenants(context.user_id).await {
+        Ok(tenants) => tenants,
+        Err(err) => return session_store_unavailable(&err),
+    };
     let template = DeviceTemplate {
         csrf: csrf_token_for(&seed),
         user_code: query.user_code.as_deref().unwrap_or_default().to_owned(),

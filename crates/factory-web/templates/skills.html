@@ -10,7 +10,7 @@
           </span>
         </div>
         <div class="topbar-actions">
-          <a class="btn btn-primary" href="/ui/skills/new">+ New Skill</a>
+          {% if is_admin %}<a class="btn btn-primary" href="/ui/skills/new">+ New Skill</a>{% endif %}
           <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
         </div>
       </header>
@@ -34,14 +34,16 @@
                 <td><strong>{{ skill.name }}</strong></td>
                 <td>{% if skill.description.is_empty() %}—{% else %}{{ skill.description }}{% endif %}</td>
                 <td>
+                  {% if is_admin %}
                   <form method="post" action="/ui/skills/{{ skill.id }}/delete">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <button class="btn btn-ghost" type="submit">Delete</button>
                   </form>
+                  {% endif %}
                 </td>
               </tr>
               {% else %}
-              <tr><td colspan="3" class="empty-state">No skills yet. <a href="/ui/skills/new">New skill</a>.</td></tr>
+              <tr><td colspan="3" class="empty-state">No skills yet.{% if is_admin %} <a href="/ui/skills/new">New skill</a>{% endif %}</td></tr>
               {% endfor %}
             </tbody>
           </table>

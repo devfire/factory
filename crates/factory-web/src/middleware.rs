@@ -2,12 +2,13 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use askama::Template;
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self as axum_mw, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
 use factory_api::error::ApiError;
 use factory_api::middleware::{
@@ -114,6 +115,79 @@ async fn problem_payload_too_large(res: Response) -> Response {
         "request body exceeds maximum allowed size",
     )
     .into_response()
+}
+
+/// The `/v1` error body media type, renamed copy (the constant is
+/// `pub(crate)` in `factory-api`).
+const PROBLEM_JSON: &str = "application/problem+json";
+
+#[derive(Template)]
+#[template(path = "error.html")]
+struct ErrorTemplate {
+    heading: String,
+    detail: String,
+    back_href: Option<String>,
+}
+
+/// The shared page a browser sees when something went wrong: an
+/// `ApiError` rendered as HTML, or a connect flow refused by its
+/// provider. Askama escapes the fields, so a stored error string can
+/// never break out of the page.
+pub(crate) fn render_error_page(
+    status: StatusCode,
+    heading: String,
+    detail: String,
+    back_href: Option<String>,
+) -> Response {
+    let template = ErrorTemplate {
+        heading,
+        detail,
+        back_href,
+    };
+    match template.render() {
+        Ok(body) => (status, Html(body)).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to render error page");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.").into_response()
+        }
+    }
+}
+
+/// Renders `application/problem+json` errors as HTML for navigations
+/// that accept `text/html`: a form POST that fails must land back in
+/// the UI, not on a JSON document. Non-browser callers (CLI, API),
+/// whose `Accept` never promises HTML, still get the problem document.
+pub(crate) async fn html_error_pages(req: Request, next: Next) -> Response {
+    let accepts_html = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"));
+    let res = next.run(req).await;
+    if !accepts_html {
+        return res;
+    }
+    let is_problem = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with(PROBLEM_JSON));
+    if !is_problem {
+        return res;
+    }
+    let status = res.status();
+    let Ok(bytes) = axum::body::to_bytes(res.into_body(), MAX_JSON_BODY_BYTES).await else {
+        return (status, "Request failed.").into_response();
+    };
+    let Ok(problem) = serde_json::from_slice::<factory_api::error::ProblemDetails>(&bytes) else {
+        return (status, "Request failed.").into_response();
+    };
+    render_error_page(
+        status,
+        problem.title,
+        problem.detail,
+        Some("/ui".to_owned()),
+    )
 }
 
 /// Body limit for skill form/import POST routes. A valid skill is up to
@@ -314,4 +388,59 @@ pub(crate) async fn red_metrics_middleware(req: Request, next: Next) -> Response
     metrics::counter!("factory_http_requests_total", "method" => method, "route" => route.clone(), "status_class" => status_class).increment(1);
     metrics::histogram!("factory_http_request_duration_seconds", "method" => method, "route" => route).record(start.elapsed().as_secs_f64());
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UiRoute as _;
+    use tower::ServiceExt;
+
+    fn refused_router() -> Router {
+        Router::new()
+            .ui_route(
+                "/ui/fail",
+                axum::routing::get(|| async { ApiError::forbidden("Tenant admin role required.") }),
+            )
+            .layer(axum_mw::from_fn(html_error_pages))
+    }
+
+    #[tokio::test]
+    async fn problem_documents_become_html_only_for_html_navigations() {
+        for (accept, expected) in [
+            (Some("text/html,application/xhtml+xml"), "text/html"),
+            (None, "application/problem+json"),
+            (Some("application/json"), "application/problem+json"),
+        ] {
+            let mut builder = axum::http::Request::get("/ui/fail");
+            if let Some(accept) = accept {
+                builder = builder.header(header::ACCEPT, accept);
+            }
+            let res = refused_router()
+                .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let content_type = res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.split(';').next().unwrap_or_default().to_owned());
+            if expected == "text/html" {
+                let bytes = axum::body::to_bytes(res.into_body(), 256 * 1024)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&bytes);
+                assert!(
+                    body.contains("Tenant admin role required."),
+                    "html error page must carry the detail: {body}"
+                );
+            }
+            assert_eq!(
+                content_type.as_deref(),
+                Some(expected),
+                "accept: {accept:?}"
+            );
+        }
+    }
 }

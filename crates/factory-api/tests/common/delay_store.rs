@@ -81,14 +81,12 @@ impl RunQueryStore for DelayStore {
             .await
     }
 
-    async fn count_distinct_inline_snapshot_shas(
+    async fn list_inline_snapshots(
         &self,
         auth: &AuthContext,
         limit: u32,
-    ) -> Result<u64, RunStoreError> {
-        self.inner
-            .count_distinct_inline_snapshot_shas(auth, limit)
-            .await
+    ) -> Result<Vec<factory_core::model::InlineWorkflowSnapshot>, RunStoreError> {
+        self.inner.list_inline_snapshots(auth, limit).await
     }
 
     async fn list_tasks(
