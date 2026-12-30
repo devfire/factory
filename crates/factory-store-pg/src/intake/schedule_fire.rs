@@ -10,6 +10,8 @@ use factory_core::intake::{
     WorkItemStatus, WorkSourceKind,
 };
 use factory_core::text::truncate_bytes;
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::map_sqlx_err;
@@ -52,6 +54,41 @@ fn work_item_for(schedule: &Schedule) -> NewWorkItem {
             sod_blocked_user_id: schedule.sod_blocked_user_id(),
         },
     }
+}
+
+async fn enqueue_and_record_firing_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    schedule: &Schedule,
+    scheduled_for: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<(FireOutcome, Option<Uuid>), IntakeStoreError> {
+    let (outcome, label, work_item_id) =
+        match enqueue_work_item_tx(tx, &work_item_for(schedule), now).await? {
+            EnqueueOutcome::Enqueued(item) => {
+                let id = item.id;
+                (FireOutcome::Enqueued(id), "enqueued", Some(id.as_uuid()))
+            }
+            EnqueueOutcome::Deduplicated(_) => {
+                (FireOutcome::SkippedOverlap, "skipped_overlap", None)
+            }
+            EnqueueOutcome::BacklogFull => {
+                return Err(IntakeStoreError::WorkItemConflict {
+                    reason: "tenant reached max active work items".to_owned(),
+                });
+            }
+        };
+    sqlx::query(
+        "UPDATE schedule_firings SET work_item_id = $1, outcome = $2 \
+         WHERE schedule_id = $3 AND scheduled_for = $4",
+    )
+    .bind(work_item_id)
+    .bind(label)
+    .bind(schedule.id.as_uuid())
+    .bind(scheduled_for)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok((outcome, work_item_id))
 }
 
 impl PgStore {
@@ -106,45 +143,31 @@ impl PgStore {
             MisfirePolicy::FireOnce => false,
             MisfirePolicy::Skip => schedule.retry_at.is_none() && lateness > SCHEDULE_MISFIRE_GRACE,
         };
-        // try_fire can only produce these three outcomes; NotDue/Failed are
-        // decided by the caller, so the firing label is built here directly
-        // instead of mapping impossible outcomes onto skipped_overlap.
-        let (outcome, label, work_item_id) = if misfired {
-            (FireOutcome::SkippedMisfire, "skipped_misfire", None)
+        // Claim the database-level double-fire guard before enqueueing so an
+        // already-handled occurrence can never commit a duplicate work item
+        // (#377). If enqueueing fails, dropping `tx` rolls the claim back.
+        let initial_label = if misfired {
+            "skipped_misfire"
         } else {
-            match enqueue_work_item_tx(&mut tx, &work_item_for(&schedule), now).await? {
-                EnqueueOutcome::Enqueued(item) => {
-                    let id = item.id;
-                    (FireOutcome::Enqueued(id), "enqueued", Some(id.as_uuid()))
-                }
-                EnqueueOutcome::Deduplicated(_) => {
-                    (FireOutcome::SkippedOverlap, "skipped_overlap", None)
-                }
-                EnqueueOutcome::BacklogFull => {
-                    return Err(IntakeStoreError::WorkItemConflict {
-                        reason: "tenant reached max active work items".to_owned(),
-                    });
-                }
-            }
+            "enqueued"
         };
-        let recorded = sqlx::query(
+        let claimed = sqlx::query(
             "INSERT INTO schedule_firings \
                 (schedule_id, scheduled_for, tenant_id, work_item_id, outcome, fired_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, NULL, $4, $5) ON CONFLICT DO NOTHING",
         )
         .bind(schedule.id.as_uuid())
         .bind(due.scheduled_for)
         .bind(schedule.tenant_id)
-        .bind(work_item_id)
-        .bind(label)
+        .bind(initial_label)
         .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
-        if recorded.rows_affected() == 0 {
-            // Already handled by another firing row: drop this attempt's
-            // work item, but still advance past the handled occurrence so
-            // the schedule cannot stall on it forever (#318).
+        if claimed.rows_affected() == 0 {
+            // Already handled by another firing row: still advance past the
+            // handled occurrence so the schedule cannot stall on it forever
+            // (#318), without having enqueued a second work item (#377).
             sqlx::query(
                 "UPDATE schedules SET next_fire_at = $1, retry_at = NULL, updated_at = $2 \
                  WHERE tenant_id = $3 AND id = $4",
@@ -159,6 +182,15 @@ impl PgStore {
             tx.commit().await.map_err(map_sqlx_err)?;
             return Ok(FireOutcome::NotDue);
         }
+
+        // try_fire can only produce these three outcomes; NotDue/Failed are
+        // decided by the caller, so the firing label is built here directly
+        // instead of mapping impossible outcomes onto skipped_overlap.
+        let (outcome, work_item_id) = if misfired {
+            (FireOutcome::SkippedMisfire, None)
+        } else {
+            enqueue_and_record_firing_tx(&mut tx, &schedule, due.scheduled_for, now).await?
+        };
         sqlx::query(
             "UPDATE schedules SET next_fire_at = $1, retry_at = NULL, \
                 last_fired_at = CASE WHEN $2 THEN $3 ELSE last_fired_at END, \

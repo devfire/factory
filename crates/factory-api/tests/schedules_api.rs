@@ -385,16 +385,19 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         .execute(store.pool())
         .await
         .unwrap();
-    let FireOutcome::Enqueued(_) = store.fire_schedule(&due, retry_at).await.unwrap() else {
+    let FireOutcome::Enqueued(enqueued_id) = store.fire_schedule(&due, retry_at).await.unwrap()
+    else {
         panic!("expected the retried occurrence to enqueue");
     };
-    let outcome: String =
-        sqlx::query_scalar("SELECT outcome FROM schedule_firings WHERE schedule_id = $1")
-            .bind(schedule_id.as_uuid())
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+    let (outcome, recorded_item_id): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT outcome, work_item_id FROM schedule_firings WHERE schedule_id = $1",
+    )
+    .bind(schedule_id.as_uuid())
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
     assert_eq!(outcome, "enqueued");
+    assert_eq!(recorded_item_id, Some(enqueued_id.as_uuid()));
 
     // Given up at the failure limit, the next occurrence records why.
     let next: (chrono::DateTime<chrono::Utc>,) =
@@ -567,7 +570,8 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
             .unwrap();
     assert!(next_fire_at > now, "must not replay missed occurrences");
 
-    // Conflict: an existing firing row still advances next_fire_at.
+    // Conflict: an existing firing row still advances next_fire_at
+    // without enqueueing a duplicate work item (#318, #377).
     sqlx::query("UPDATE workflows SET archived_at = NULL WHERE id = $1")
         .bind(wf_id)
         .execute(store.pool())
@@ -607,6 +611,16 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
     assert!(
         advanced > conflict_for,
         "conflict must advance next_fire_at"
+    );
+    let queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE schedule_id = $1")
+            .bind(conflict_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        queued, 0,
+        "conflict on an already-fired occurrence must not enqueue a work item"
     );
 }
 
