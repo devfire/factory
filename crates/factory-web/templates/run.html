@@ -152,10 +152,23 @@
       </section>
       <section id="events" class="event-list">
         {% for event in events %}
-          <div class="event-row" data-seq="{{ event.seq }}">
-            <span class="event-time">#{{ event.seq }}</span>
-            <div>{{ event.event_type }}<div class="detail-sub">{{ event.created_at }}</div></div>
-          </div>
+          <details class="timeline-event tone-{{ event.tone }}" data-key="event-{{ event.seq }}">
+            <summary>
+              <span class="event-seq">#{{ event.seq }}</span>
+              <span class="event-dot" aria-hidden="true"></span>
+              <span class="event-main">
+                <span class="event-title"><strong>{{ event.label }}</strong>{% if let Some(step) = event.step %}<span class="event-step">{{ step.name }}{% if step.visit > 1 %} · visit {{ step.visit }}{% endif %}</span>{% endif %}</span>
+                {% if !event.summary.is_empty() %}<span class="event-summary">{{ event.summary }}</span>{% endif %}
+              </span>
+              <span class="event-when" title="{{ event.timestamp }}"><time datetime="{{ event.timestamp }}">{{ event.time }} UTC</time>{% if !event.gap.is_empty() %}<span>{{ event.gap }}</span>{% endif %}</span>
+            </summary>
+            <div class="event-body">
+              <dl class="event-facts">{% for fact in event.facts %}<dt>{{ fact.label }}</dt><dd>{{ fact.value }}</dd>{% endfor %}</dl>
+              <p class="event-links">{% if let Some(step) = event.step %}<a class="btn btn-ghost" data-step-link href="#stage-{{ step.name }}">Open step</a>{% endif %}{% if let Some(artifact) = event.artifact %}<a class="btn btn-ghost" data-artifact data-title="{{ artifact.path }}" href="/ui/runs/{{ line.id }}/artifacts/{{ artifact.id }}">View artifact</a>{% endif %}</p>
+              <pre class="json-block">{{ event.payload.preview }}</pre>
+              {% if event.payload.truncated %}<p class="detail-sub">Preview truncated ({{ event.payload.total_size_label }} total).</p>{% endif %}
+            </div>
+          </details>
         {% else %}
           <p class="empty-state">No events recorded yet.</p>
         {% endfor %}

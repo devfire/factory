@@ -15,10 +15,11 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{
-    MAX_UI_EVENTS, SanitizedHtml, TenantSwitcher, fmt_ts, internal_error, render_html,
-    require_csrf, tenant_switcher,
+    SanitizedHtml, TenantSwitcher, fmt_ts, internal_error, render_html, require_csrf,
+    tenant_switcher,
 };
-use super::rows::{EventRow, StepRow, TaskRow};
+use super::rows::{StepRow, TaskRow};
+use super::run_timeline::{TimelineRow, TimelineSources, timeline};
 use super::run_trace::{self, TraceView};
 use super::runs::load_run_events;
 use super::task_logs::{MAX_UI_ARTIFACT_PREVIEW_BYTES, build_artifact_preview};
@@ -71,7 +72,7 @@ struct RunTemplate {
     approval_effective_commands: Vec<String>,
     approval_workflow_yaml: String,
     steps: Vec<StepRow>,
-    events: Vec<EventRow>,
+    events: Vec<TimelineRow>,
     trace: Option<TraceView>,
 }
 
@@ -219,6 +220,15 @@ pub async fn run_detail(
             None
         }
     };
+    // The detail list is the recent window; the full log stays on the
+    // per-run SSE stream (`/ui/runs/{id}/events`).
+    let event_rows = timeline(&TimelineSources {
+        events: &events,
+        tasks: &tasks,
+        attempts: &attempts,
+        artifacts: &artifacts,
+        run_started_at: run.created_at,
+    });
     let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
     for task in tasks {
         let task_attempts: Vec<_> = attempts
@@ -253,9 +263,6 @@ pub async fn run_detail(
         })
     }));
 
-    let events_window_start = events
-        .len()
-        .saturating_sub(usize::try_from(MAX_UI_EVENTS).unwrap_or(usize::MAX));
     // The decision is enforced by the store; the form is only shown to
     // reviewers the run's repository does not exclude. A repository that
     // cannot be loaded (e.g. archived) keeps the form visible.
@@ -294,13 +301,7 @@ pub async fn run_detail(
         approval_effective_commands: workflow_view.effective_commands,
         approval_workflow_yaml: workflow_view.yaml,
         steps,
-        // The detail list is the recent window; the full log stays on the
-        // per-run SSE stream (`/ui/runs/{id}/events`).
-        events: events
-            .into_iter()
-            .skip(events_window_start)
-            .map(|event| EventRow::from(&event))
-            .collect(),
+        events: event_rows,
         trace,
     })
 }

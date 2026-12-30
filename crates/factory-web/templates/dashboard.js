@@ -249,7 +249,8 @@
   // so the fresh nodes can be found and restored afterwards.
   function detailsKey(node) {
     const panel = node.closest('.step-panel');
-    const summary = node.querySelector('summary')?.textContent.trim().replace(/\s+/g, ' ') || '';
+    // A summary whose text changes with a live update names itself instead.
+    const summary = node.dataset.key ?? (node.querySelector('summary')?.textContent.trim().replace(/\s+/g, ' ') || '');
     return `${panel?.dataset.step ?? ''}::${summary}`;
   }
   function captureSwapState(roots) {
