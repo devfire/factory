@@ -585,10 +585,11 @@ async fn github_webhook_authz_dedup_pr_linking_and_status_reporter(pool: PgPool)
     assert_eq!(kept.status, factory_core::intake::WorkItemStatus::Queued);
 
     // 10. #317.2: once the per-sender budget is exhausted, further triggers
-    // are 429 (never a 200 `rate_limited` outcome) and record no delivery,
-    // so GitHub shows them as failed and can redeliver them.
+    // are 429 (never a 200 `rate_limited` outcome) and record no delivery.
+    // GitHub does not auto-redeliver, so the operator must redeliver manually (#458).
     let mut limited: Option<(String, Value)> = None;
-    for issue_num in 100..=130_u64 {
+    let last_issue = 100 + factory_api::webhook_verify::WEBHOOK_TRIGGERS_PER_MINUTE as u64 + 5;
+    for issue_num in 100..=last_issue {
         let delivery_id = format!("d-rate-{issue_num}");
         let payload =
             issue_labeled_payload(901, 9010, 7001, "ghalice", "User", issue_num, "factory");

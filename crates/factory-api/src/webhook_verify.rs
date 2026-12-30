@@ -16,7 +16,10 @@ pub const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Dedicated concurrent in-flight webhook bulkhead capacity.
 pub const WEBHOOK_MAX_CONCURRENCY: usize = 32;
 /// Maximum trigger actions allowed per `(tenant_id, sender)` per minute.
-pub const WEBHOOK_TRIGGERS_PER_MINUTE: usize = 20;
+/// GitHub does not auto-redeliver failed App deliveries (#458), so this is
+/// set well above a bulk edit (labeling dozens of issues at once) rather
+/// than at a level an ordinary bulk action would trip.
+pub const WEBHOOK_TRIGGERS_PER_MINUTE: usize = 300;
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_BUCKETS: usize = 10_000;
 

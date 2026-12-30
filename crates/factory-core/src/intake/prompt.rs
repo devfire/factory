@@ -7,6 +7,65 @@ use super::types::{
     MAX_VERIFY_COMMAND_ARG_BYTES, MAX_VERIFY_COMMAND_ARGS, MAX_WORK_ITEM_PROMPT_BYTES,
 };
 
+/// Bytes reserved for the trigger comment ahead of title/body/url, so a
+/// large issue body cannot spend the comment's budget (#460).
+const COMMENT_RESERVE_BYTES: usize = 8 * 1024;
+
+/// Truncates `value` to its fair share of `budget` (split across
+/// `occurrences` placeholder expansions) and deducts what was kept.
+fn truncate_to_budget(value: String, occurrences: usize, budget: &mut usize) -> String {
+    if occurrences == 0 {
+        return value;
+    }
+    let truncated = crate::text::truncate_bytes(&value, *budget / occurrences).to_owned();
+    *budget = budget.saturating_sub(truncated.len().saturating_mul(occurrences));
+    truncated
+}
+
+/// Byte budget left for the untrusted segments of a prompt rendered from
+/// `template`: the cap minus the trusted skeleton and every placeholder's
+/// delimiter overhead, split into the budget title/body/url may spend and
+/// the reserve held back for the trigger comment (#460).
+fn segment_budgets(template: &str) -> (usize, usize, usize) {
+    let patterns = [
+        "{{work_item.title}}",
+        "{{work_item.body}}",
+        "{{work_item.url}}",
+        "{{work_item.comment}}",
+    ];
+    let skeleton_len = patterns.iter().fold(template.len(), |len, pat| {
+        len.saturating_sub(template.matches(pat).count().saturating_mul(pat.len()))
+    });
+    let overheads = [
+        "<untrusted_work_item_title>".len() + "</untrusted_work_item_title>".len(),
+        "<untrusted_work_item_body>\n".len() + "\n</untrusted_work_item_body>".len(),
+        0,
+        "<untrusted_work_item_comment>\n".len() + "\n</untrusted_work_item_comment>".len(),
+    ];
+    let reserved_overhead = patterns
+        .iter()
+        .zip(overheads)
+        .fold(0_usize, |sum, (pat, overhead)| {
+            sum.saturating_add(template.matches(pat).count().saturating_mul(overhead))
+        });
+    let remaining = MAX_WORK_ITEM_PROMPT_BYTES
+        .saturating_sub(skeleton_len)
+        .saturating_sub(reserved_overhead);
+    // Reserve a minimum for the trigger comment before title/body/url
+    // spend the budget: without this a near-limit body leaves the comment
+    // with 0 bytes and its instruction never reaches the agent (#460).
+    let comment_reserve = if template.matches("{{work_item.comment}}").count() > 0 {
+        remaining.min(COMMENT_RESERVE_BYTES)
+    } else {
+        0
+    };
+    (
+        remaining.saturating_sub(comment_reserve),
+        comment_reserve,
+        remaining,
+    )
+}
+
 /// Sanitizes an untrusted segment for embedding in the rendered prompt:
 /// strips NUL bytes and escapes `<` so the segment can never open or close
 /// a delimiter tag (any case/whitespace variant), keeping it inside its block.
@@ -40,68 +99,32 @@ pub fn render_work_item_prompt(
     // Truncate each untrusted segment against the budget left by the
     // template skeleton, before wrapping it in its delimiter tags, so a
     // maximum-size body cannot push the closing tags or trusted template
-    // text past the size cap.
-    let patterns = [
-        "{{work_item.title}}",
-        "{{work_item.body}}",
-        "{{work_item.url}}",
-        "{{work_item.comment}}",
-    ];
-    let skeleton_len = patterns.iter().fold(effective_template.len(), |len, pat| {
-        len.saturating_sub(
-            effective_template
-                .matches(pat)
-                .count()
-                .saturating_mul(pat.len()),
-        )
-    });
-    // Reserve every placeholder's delimiter overhead up front, so an
-    // early (e.g. body) value cannot spend the bytes a later (e.g.
-    // comment) value needs for its closing tag.
-    let overheads = [
-        "<untrusted_work_item_title>".len() + "</untrusted_work_item_title>".len(),
-        "<untrusted_work_item_body>\n".len() + "\n</untrusted_work_item_body>".len(),
-        0,
-        "<untrusted_work_item_comment>\n".len() + "\n</untrusted_work_item_comment>".len(),
-    ];
-    let reserved_overhead = patterns
-        .iter()
-        .zip(overheads)
-        .fold(0_usize, |sum, (pat, overhead)| {
-            sum.saturating_add(
-                effective_template
-                    .matches(pat)
-                    .count()
-                    .saturating_mul(overhead),
-            )
-        });
-    let mut remaining = MAX_WORK_ITEM_PROMPT_BYTES
-        .saturating_sub(skeleton_len)
-        .saturating_sub(reserved_overhead);
-    let mut truncate_to_budget = |value: String, occurrences: usize| -> String {
-        if occurrences == 0 {
-            return value;
-        }
-        let budget = remaining / occurrences;
-        let truncated = crate::text::truncate_bytes(&value, budget).to_owned();
-        remaining = remaining.saturating_sub(truncated.len().saturating_mul(occurrences));
-        truncated
-    };
+    // text past the size cap. The comment is truncated against everything
+    // the others did not use, so it can grow past its reserve (#460).
+    let (mut others_remaining, comment_reserve, remaining) = segment_budgets(effective_template);
+    let comment_occurrences = effective_template.matches("{{work_item.comment}}").count();
     let clean_title = truncate_to_budget(
         sanitize_untrusted_segment(title),
         effective_template.matches("{{work_item.title}}").count(),
+        &mut others_remaining,
     );
     let clean_body = truncate_to_budget(
         sanitize_untrusted_segment(body),
         effective_template.matches("{{work_item.body}}").count(),
+        &mut others_remaining,
     );
     let clean_url = truncate_to_budget(
         sanitize_untrusted_segment(external_url.unwrap_or("")),
         effective_template.matches("{{work_item.url}}").count(),
+        &mut others_remaining,
     );
+    let mut comment_remaining = others_remaining
+        .saturating_add(comment_reserve)
+        .min(remaining);
     let clean_comment = truncate_to_budget(
         sanitize_untrusted_segment(comment.unwrap_or("")),
-        effective_template.matches("{{work_item.comment}}").count(),
+        comment_occurrences,
+        &mut comment_remaining,
     );
     let delimited_title =
         format!("<untrusted_work_item_title>{clean_title}</untrusted_work_item_title>");
@@ -261,6 +284,10 @@ mod tests {
         ] {
             let out = render_work_item_prompt("", "t", &"a".repeat(size), None, Some("fix it"));
             assert!(out.len() <= MAX_WORK_ITEM_PROMPT_BYTES, "size {size}");
+            assert!(
+                out.contains("fix it"),
+                "trigger comment must reach the prompt, size {size}"
+            );
             assert!(
                 out.contains("</untrusted_work_item_comment>"),
                 "size {size}"

@@ -11,7 +11,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::IntakeRuleId;
 use factory_core::intake::{
     IntakeRule, IntakeRuleStore, TriggerKind, WebhookDeliveryRecord, WebhookDeliveryStore,
-    WebhookOutcome, WebhookRepoTarget,
+    WebhookIngestOutcome, WebhookOutcome, WebhookRepoTarget,
 };
 use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
@@ -393,7 +393,9 @@ impl GithubIntakeService {
         if !self.limiter.allow(target.tenant_id, &sender.id.to_string()) {
             // A 200 here would be recorded by GitHub as delivered and never
             // redelivered, silently losing the trigger (#317.2). Fail with
-            // 429 before recording anything so it can be redelivered.
+            // 429 before recording anything. GitHub does not auto-redeliver
+            // failed App deliveries, so the operator must redeliver this
+            // delivery manually from GitHub (#458).
             warn!(
                 tenant_id = %target.tenant_id,
                 sender_id = sender.id,
@@ -402,10 +404,10 @@ impl GithubIntakeService {
                 issue_id = issue.id,
                 delivery_id = %meta.delivery_id,
                 event_type = %meta.event_type,
-                "GitHub webhook trigger rate-limited; returning 429 so GitHub redelivers"
+                "GitHub webhook trigger rate-limited; returning 429; GitHub does not auto-redeliver, operator must redeliver manually"
             );
             return Err(ApiError::too_many_requests(
-                "GitHub webhook trigger rate limit exceeded; delivery not recorded, safe to redeliver",
+                "GitHub webhook trigger rate limit exceeded; delivery not recorded, redeliver manually from GitHub",
             )
             .with_retry_after(60));
         }
@@ -427,6 +429,21 @@ impl GithubIntakeService {
                 now,
             )
             .await?;
+        if matches!(outcome, WebhookIngestOutcome::BacklogFull) {
+            // #458: backlog-full refusals previously wrote no log line, so
+            // the lost trigger was invisible. Name the tenant and issue;
+            // GitHub does not auto-redeliver, so this needs manual redelivery.
+            warn!(
+                tenant_id = %target.tenant_id,
+                sender_id = sender.id,
+                sender_login = %sender.login,
+                issue_number = issue.number,
+                issue_id = issue.id,
+                delivery_id = %meta.delivery_id,
+                event_type = %meta.event_type,
+                "GitHub webhook trigger refused: tenant backlog full; returning 503; GitHub does not auto-redeliver, operator must redeliver manually"
+            );
+        }
         map_ingest_outcome(&outcome)
     }
 
@@ -507,7 +524,8 @@ impl GithubIntakeService {
         }
         // "Could not check" is not "not authorized": a missing or failing
         // live check must surface as 503 (before any delivery is recorded)
-        // so GitHub can redeliver, never as `ignored_unauthorized` (#247).
+        // so the operator can redeliver manually, never as
+        // `ignored_unauthorized` (#247, #458).
         let Some(issues_api) = &self.forge_issues else {
             warn!(
                 "rejecting GitHub webhook trigger: ForgeIssueApi unavailable for live write check"

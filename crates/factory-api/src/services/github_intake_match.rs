@@ -10,6 +10,7 @@ use factory_core::intake::{
     render_work_item_prompt,
 };
 use factory_core::text::truncate_bytes;
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::dto::webhooks::{GithubIssuePayload, WebhookAckResponse, WebhookOutcomeDto};
 use crate::error::ApiError;
@@ -48,10 +49,11 @@ pub(crate) fn map_ingest_outcome(
         WebhookIngestOutcome::CancelledQueued { .. } => Ok(WebhookAckResponse::simple(
             WebhookOutcomeDto::CancelledQueued,
         )),
-        // Nothing was recorded for a backlog-full delivery, so answer 503
-        // and let GitHub redeliver once capacity frees up (#317.7).
+        // Nothing was recorded for a backlog-full delivery, so answer 503.
+        // GitHub does not auto-redeliver failed deliveries, so the
+        // operator must redeliver manually once capacity frees up (#317.7, #458).
         WebhookIngestOutcome::BacklogFull => Err(ApiError::service_unavailable(
-            "tenant reached max active work items; delivery not recorded, safe to redeliver",
+            "tenant reached max active work items; delivery not recorded, redeliver manually from GitHub",
         )
         .with_retry_after(60)),
         WebhookIngestOutcome::Ignored(o) => Ok(WebhookAckResponse::simple((*o).into())),
@@ -148,77 +150,50 @@ pub(crate) fn comment_mentions_handle(body: &str, handle: &str) -> bool {
     false
 }
 
-/// Blanks the regions of a Markdown comment body that GitHub does not treat
-/// as mentions: fenced code blocks, blockquoted lines, and inline code
-/// spans. Blanking (rather than deleting) keeps byte offsets stable.
+/// Returns only the Markdown text a GitHub mention could appear in: text
+/// events outside code blocks, block quotes, and HTML. Inline code, HTML
+/// (including comments), and link destinations are not text events, so a
+/// mention there never triggers (#459). Fence length, info strings, list
+/// context, and inline triple-backtick spans follow CommonMark via
+/// `pulldown-cmark` instead of a line scanner.
 fn strip_non_mention_regions(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut fence: Option<char> = None;
-    for line in body.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let is_backtick_fence = trimmed.starts_with("```");
-        let is_tilde_fence = trimmed.starts_with("~~~");
-        if fence.is_some() {
-            if (fence == Some('`') && is_backtick_fence) || (fence == Some('~') && is_tilde_fence) {
-                fence = None;
+    let mut out = String::new();
+    let mut excluded: usize = 0;
+    for event in Parser::new(body) {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::BlockQuote(_) | Tag::HtmlBlock) => {
+                excluded = excluded.saturating_add(1);
             }
-            blank_line(line, &mut out);
-        } else if is_backtick_fence {
-            fence = Some('`');
-            blank_line(line, &mut out);
-        } else if is_tilde_fence {
-            fence = Some('~');
-            blank_line(line, &mut out);
-        } else if trimmed.starts_with('>') {
-            blank_line(line, &mut out);
-        } else {
-            strip_inline_code(line, &mut out);
+            Event::End(TagEnd::CodeBlock | TagEnd::BlockQuote(_) | TagEnd::HtmlBlock) => {
+                excluded = excluded.saturating_sub(1);
+            }
+            Event::Text(text) if excluded == 0 => {
+                // Separate text runs so a mention cannot be assembled
+                // across a code span, quote, or paragraph boundary.
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&text);
+            }
+            Event::SoftBreak | Event::HardBreak if excluded == 0 => out.push(' '),
+            // Inline code, HTML (incl. comments), math, link/image tags,
+            // footnote refs, rules and task markers carry no mention text.
+            Event::Start(_)
+            | Event::End(_)
+            | Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::FootnoteReference(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::TaskListMarker(_) => {}
         }
     }
     out
-}
-
-fn blank_line(line: &str, out: &mut String) {
-    for c in line.chars() {
-        out.push(if c == '\n' { '\n' } else { ' ' });
-    }
-}
-
-/// Blanks inline code spans (a backtick run and its matching closer) in
-/// `line`, appending the rest verbatim. An unmatched backtick run is
-/// literal text, so it is kept.
-fn strip_inline_code(line: &str, out: &mut String) {
-    let mut rest = line;
-    while let Some(open_at) = rest.find('`') {
-        let after = &rest[open_at..];
-        let run_len = after.len() - after.trim_start_matches('`').len();
-        let content = &after[run_len..];
-        let Some(close_at) = find_backtick_run(content, run_len) else {
-            out.push_str(&rest[..open_at + run_len]);
-            rest = content;
-            continue;
-        };
-        out.push_str(&rest[..open_at]);
-        blank_line(&rest[open_at..open_at + run_len + close_at + run_len], out);
-        rest = &rest[open_at + run_len + close_at + run_len..];
-    }
-    out.push_str(rest);
-}
-
-/// Returns the start index of the first backtick run of exactly `len`
-/// backticks in `text`, or `None` if there is no such run.
-fn find_backtick_run(text: &str, len: usize) -> Option<usize> {
-    let mut offset = 0;
-    while let Some(pos) = text.get(offset..)?.find('`') {
-        let run_start = offset + pos;
-        let after = text.get(run_start..)?;
-        let run_len = after.len() - after.trim_start_matches('`').len();
-        if run_len == len {
-            return Some(run_start);
-        }
-        offset = run_start + run_len;
-    }
-    None
 }
 
 pub(crate) fn build_github_issue_work_item(
@@ -335,6 +310,36 @@ mod tests {
         // A real mention after quoted/code regions still triggers.
         assert!(comment_mentions_handle(
             "> quoted `@factory`\n\n@factory please",
+            "factory"
+        ));
+        // #459: an inline triple-backtick span is not a fence (its info
+        // string would contain backticks), so a later mention still counts.
+        assert!(comment_mentions_handle(
+            "```cargo test``` fails on main.\n\n@factory please fix it",
+            "factory"
+        ));
+        // #459: a fence inside a list item is a code block; its closer
+        // must not be read as an opener that blanks the rest.
+        assert!(!comment_mentions_handle(
+            "- item\n\n  ```\n  @factory take a look\n  ```",
+            "factory"
+        ));
+        assert!(comment_mentions_handle(
+            "- item\n\n  ```\n  code\n  ```\n\n@factory please fix it",
+            "factory"
+        ));
+        // #459: a three-backtick line does not close a four-backtick fence.
+        assert!(!comment_mentions_handle(
+            "````markdown\n```\n@factory take a look\n````",
+            "factory"
+        ));
+        // #459: HTML comments (and multi-line code spans) do not trigger.
+        assert!(!comment_mentions_handle(
+            "<!-- mention @factory to start -->",
+            "factory"
+        ));
+        assert!(!comment_mentions_handle(
+            "run `code\n@factory\nstill code` now",
             "factory"
         ));
     }

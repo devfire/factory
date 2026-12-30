@@ -8831,8 +8831,8 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "429":
           description: >-
-            Per-sender trigger rate limit exceeded; delivery not recorded, GitHub can
-            redeliver it
+            Per-sender trigger rate limit exceeded; delivery not recorded; GitHub does not
+            auto-redeliver, operator must redeliver manually
           headers:
             X-Request-Id:
               schema:
@@ -8856,7 +8856,8 @@ paths:
         "503":
           description: >-
             GitHub write-permission check unavailable or tenant at max active work items;
-            delivery not recorded, safe to redeliver
+            delivery not recorded; GitHub does not auto-redeliver, operator must redeliver
+            manually
           headers:
             X-Request-Id:
               schema:

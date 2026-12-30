@@ -338,7 +338,8 @@ impl WebhookDeliveryStore for PgStore {
                 Err(other) => return Err(other),
             };
             // At the cap nothing is recorded (the delivery row is rolled
-            // back) so the caller can answer 503 and GitHub redelivers.
+            // back) so the caller can answer 503; the operator redelivers
+            // manually (GitHub does not auto-redeliver, #458).
             let (final_outcome, wi_id, result) = match enqueue {
                 EnqueueOutcome::Enqueued(created) => (
                     WebhookOutcome::Accepted,

@@ -71,9 +71,9 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiErro
         (status = 400, description = "Malformed headers or JSON payload", body = ProblemDetails),
         (status = 401, description = "Missing or invalid HMAC-SHA256 webhook signature", body = ProblemDetails),
         (status = 413, description = "Request body exceeds 1 MiB", body = ProblemDetails),
-        (status = 429, description = "Per-sender trigger rate limit exceeded; delivery not recorded, GitHub can redeliver it", body = ProblemDetails),
+        (status = 429, description = "Per-sender trigger rate limit exceeded; delivery not recorded; GitHub does not auto-redeliver, operator must redeliver manually", body = ProblemDetails),
         (status = 500, description = "Internal storage error", body = ProblemDetails),
-        (status = 503, description = "GitHub write-permission check unavailable or tenant at max active work items; delivery not recorded, safe to redeliver", body = ProblemDetails),
+        (status = 503, description = "GitHub write-permission check unavailable or tenant at max active work items; delivery not recorded; GitHub does not auto-redeliver, operator must redeliver manually", body = ProblemDetails),
     )
 )]
 pub async fn github_webhook(

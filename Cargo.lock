@@ -952,6 +952,7 @@ dependencies = [
  "ipnet",
  "jsonschema",
  "metrics",
+ "pulldown-cmark",
  "reqwest",
  "ring",
  "secrecy",

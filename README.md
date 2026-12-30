@@ -345,6 +345,13 @@ event was ignored, so check `outcome` in the response body:
 | `ignored_unregistered` | The repository is not registered, or the installation is not connected |
 | `ignored_unauthorized` | Step 4 |
 | `ignored_unmatched` | No rule matches the label or mention |
+| `429` | Per-sender trigger rate limit exceeded; nothing was recorded |
+| `503` | GitHub write-permission check unavailable, or the tenant is at its max active work items; nothing was recorded |
+
+GitHub does not retry failed App webhook deliveries by itself. After a
+`429` or `503`, redeliver the failed delivery manually from the App's
+Advanced page (or the GitHub API) once the limit or capacity issue clears;
+until then the trigger creates no work item.
 
 ## Trace export
 

@@ -18,7 +18,8 @@ use super::types::{NewWorkItem, WorkItem};
 ///
 /// `rate_limited` is intentionally NOT a variant: rate-limited deliveries
 /// are answered 429 before any record is written (issue #317.2), so they
-/// are never persisted and GitHub can redeliver them once the window clears.
+/// are never persisted; the operator redelivers them manually once the
+/// window clears (GitHub does not auto-redeliver, #458).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebhookOutcome {
@@ -119,8 +120,9 @@ pub enum WebhookIngestOutcome {
         count: u64,
     },
     /// The tenant is at the active-item cap. Nothing was recorded (the
-    /// delivery row was rolled back), so the caller answers 503 and GitHub
-    /// can redeliver once capacity frees up (issue #317.7).
+    /// delivery row was rolled back), so the caller answers 503 and the
+    /// operator redelivers manually once capacity frees up (GitHub does
+    /// not auto-redeliver, issues #317.7, #458).
     BacklogFull,
     Ignored(WebhookOutcome),
 }
