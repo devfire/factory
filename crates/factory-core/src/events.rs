@@ -123,7 +123,7 @@ impl ChangeSubscription {
 /// Resolves on the next change `wakes` accepts and drops the rest of the
 /// backlog: one pass over durable state answers any number of them. Never
 /// resolves without a subscription or once its bus is gone, leaving the
-/// caller's fallback timer.
+/// caller's timer, if it has one.
 ///
 /// Cancellation-safe, as [`ChangeSubscription::recv`] is.
 pub async fn next_wake(
@@ -143,12 +143,13 @@ pub async fn next_wake(
     while matches!(changes.try_recv(), TryRecvEvent::Event(_)) {}
 }
 
-/// How long an event-driven loop sleeps: until its next item is due, at least
-/// `floor` (so an item that stays due cannot spin it) and at most `fallback`
-/// (so a missed notification cannot stall it).
-#[must_use]
-pub fn idle_delay(next_due: Option<Duration>, floor: Duration, fallback: Duration) -> Duration {
-    next_due.unwrap_or(fallback).max(floor).min(fallback)
+/// Sleeps for `delay`; never resolves without one, leaving the caller to be
+/// woken by a change.
+pub async fn sleep_if_due(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Port for subscribing to real-time domain change notifications.

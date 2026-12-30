@@ -19,7 +19,7 @@ pub use failure_report::MAX_FAILURE_EXCERPT_BYTES;
 pub use output::{MAX_INLINE_STDOUT_BYTES, MAX_INLINE_STRUCTURED_OUTPUT_BYTES};
 
 use crate::error::StoreError;
-use crate::events::{ChangeEvent, EventBus, next_wake};
+use crate::events::{ChangeEvent, EventBus, next_wake, sleep_if_due};
 use crate::ids::WorkerId;
 use crate::model::RetryPolicy;
 use crate::ports::{
@@ -438,14 +438,6 @@ fn record_task_join_error(join_err: &tokio::task::JoinError) {
     };
     metrics::counter!("factory_worker_tasks_total", "outcome" => outcome).increment(1);
     error!(error = %join_err, outcome, "isolated worker task join error");
-}
-
-/// Sleeps for `delay`; never resolves without one.
-async fn sleep_if_due(delay: Option<Duration>) {
-    match delay {
-        Some(delay) => tokio::time::sleep(delay).await,
-        None => std::future::pending().await,
-    }
 }
 
 /// Whether a change may have made a task claimable.

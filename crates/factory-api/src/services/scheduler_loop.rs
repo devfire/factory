@@ -5,14 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_core::events::{ChangeEvent, ChangeSubscription, ResourceKind, idle_delay, next_wake};
+use factory_core::events::{
+    ChangeEvent, ChangeSubscription, ResourceKind, next_wake, sleep_if_due,
+};
 use factory_core::intake::{FireOutcome, ScheduleStore};
 use factory_core::ports::Clock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-/// Bounds how long a missed notification can delay a firing.
-const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_IDLE: Duration = Duration::from_millis(500);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const BATCH_LIMIT: u32 = 100;
@@ -57,13 +57,13 @@ impl SchedulerLoop {
             } else {
                 Duration::ZERO
             };
-            let delay = idle_delay(next_due, floor, FALLBACK_INTERVAL);
+            let delay = next_due.map(|due| due.max(floor));
             tokio::select! {
                 () = cancel.cancelled() => break,
                 () = async {
                     tokio::time::sleep(pause).await;
                     tokio::select! {
-                        () = tokio::time::sleep(delay.saturating_sub(pause)) => {}
+                        () = sleep_if_due(delay.map(|delay| delay.saturating_sub(pause))) => {}
                         () = next_wake(Some(&mut changes), changes_schedules) => {}
                     }
                 } => {}

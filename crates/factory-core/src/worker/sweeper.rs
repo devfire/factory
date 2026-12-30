@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::WorkerDeps;
-use crate::events::{ChangeEvent, ChangeSubscription, EventBus, idle_delay, next_wake};
+use crate::events::{ChangeEvent, ChangeSubscription, EventBus, next_wake};
 use crate::ports::{Clock, RunWorkerStore};
 
 /// Least time between sweeps while something stays due, for example because
@@ -45,7 +45,9 @@ impl Sweeper {
 
     async fn delay(&self) -> Duration {
         match self.store.next_maintenance_due(self.clock.now()).await {
-            Ok(due) => idle_delay(due, MIN_IDLE, PRUNE_INTERVAL),
+            Ok(due) => due
+                .unwrap_or(PRUNE_INTERVAL)
+                .clamp(MIN_IDLE, PRUNE_INTERVAL),
             Err(err) => {
                 warn!(error = %err, "next maintenance lookup failed");
                 self.retry

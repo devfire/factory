@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_core::events::{ChangeEvent, ChangeSubscription, idle_delay, next_wake};
+use factory_core::events::{ChangeEvent, ChangeSubscription, next_wake, sleep_if_due};
 use factory_core::forge::{ForgeIssueApi, neutralize_forge_text};
 use factory_core::intake::{
     ClaimedOutboxItem, OutboxRenderContext, StatusOutboxStore, WebhookDeliveryStore,
@@ -22,11 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::Url;
 
-/// Bounds how long a retry scheduled by another replica, or a missed
-/// notification, can wait. New updates arrive as events; retries and expired
-/// claims are slept for.
-const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_IDLE: Duration = Duration::from_millis(500);
+const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const LEASE_TTL: Duration = Duration::from_secs(60);
 /// Claim one row per send: a batch claimed together ages behind the
 /// earlier sends and can outlive the shared lease, letting a second
@@ -75,7 +72,8 @@ impl StatusReporter {
     }
 
     /// Runs the status-reporting loop until `cancel` fires, delivering as
-    /// soon as `changes` reports a work-item change.
+    /// soon as `changes` reports a work-item change. Retries and expired
+    /// claims are slept for.
     pub async fn run_until_cancelled(
         self,
         mut changes: ChangeSubscription,
@@ -85,16 +83,19 @@ impl StatusReporter {
             if cancel.is_cancelled() {
                 break;
             }
-            match self.tick_once(&cancel).await {
+            let floor = match self.tick_once(&cancel).await {
                 // A full batch may have left more due.
                 Ok(count) if u32::try_from(count).is_ok_and(|n| n >= CLAIM_LIMIT) => continue,
-                Ok(_) => {}
-                Err(err) => warn!(error = %err, "status reporter tick failed"),
-            }
-            let delay = idle_delay(self.next_due().await, MIN_IDLE, FALLBACK_INTERVAL);
+                Ok(_) => MIN_IDLE,
+                Err(err) => {
+                    warn!(error = %err, "status reporter tick failed");
+                    ERROR_BACKOFF
+                }
+            };
+            let delay = self.next_due().await.map(|due| due.max(floor));
             tokio::select! {
                 () = cancel.cancelled() => break,
-                () = tokio::time::sleep(delay) => {}
+                () = sleep_if_due(delay) => {}
                 () = next_wake(Some(&mut changes), queues_update) => {}
             }
         }
@@ -105,7 +106,7 @@ impl StatusReporter {
         self.forge_issues.as_ref()?;
         self.outbox.next_outbox_due().await.unwrap_or_else(|err| {
             warn!(error = %err, "status reporter next-due lookup failed");
-            None
+            Some(ERROR_BACKOFF)
         })
     }
 
@@ -445,6 +446,9 @@ mod tests {
     struct FakeOutbox {
         claim_limits: std::sync::Mutex<Vec<u32>>,
         delivered: std::sync::Mutex<usize>,
+        /// Claim nothing, and fail the first next-due lookup.
+        idle: bool,
+        due_lookups: std::sync::Mutex<usize>,
     }
 
     #[async_trait::async_trait]
@@ -455,6 +459,9 @@ mod tests {
             limit: u32,
         ) -> Result<Vec<ClaimedOutboxItem>, factory_core::error::IntakeStoreError> {
             self.claim_limits.lock().unwrap().push(limit);
+            if self.idle {
+                return Ok(Vec::new());
+            }
             Ok((0..limit.min(2))
                 .map(|i| ClaimedOutboxItem {
                     work_item_id: WorkItemId::from_uuid(Uuid::from_u128(10 + u128::from(i))),
@@ -469,6 +476,15 @@ mod tests {
         async fn next_outbox_due(
             &self,
         ) -> Result<Option<Duration>, factory_core::error::IntakeStoreError> {
+            let mut lookups = self.due_lookups.lock().unwrap();
+            *lookups += 1;
+            if self.idle && *lookups == 1 {
+                return Err(factory_core::error::SharedStoreError::Backend {
+                    message: "blip".to_owned(),
+                    source: None,
+                }
+                .into());
+            }
             Ok(None)
         }
 
@@ -599,6 +615,30 @@ mod tests {
         fn now(&self) -> chrono::DateTime<chrono::Utc> {
             chrono::Utc::now()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_reporter_retries_a_failed_lookup_and_then_only_waits() {
+        let outbox = Arc::new(FakeOutbox {
+            idle: true,
+            ..FakeOutbox::default()
+        });
+        let reporter = StatusReporter::new(
+            outbox.clone(),
+            Arc::new(FakeWebhooks),
+            Some(Arc::new(FakeForgeIssues)),
+            None,
+            Arc::new(FakeClock),
+        );
+        let bus = factory_core::events::BroadcastEventBus::default();
+        let changes = factory_core::events::EventBus::subscribe(&bus);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(reporter.run_until_cancelled(changes, cancel.clone()));
+
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(outbox.claim_limits.lock().unwrap().len(), 2);
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     // #317 §3: one claim per send, and a send that never finishes is

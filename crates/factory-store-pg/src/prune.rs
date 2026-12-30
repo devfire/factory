@@ -1,7 +1,7 @@
 //! Removal of expired rows, the sweep step with no deadline of its own.
 //!
-//! A worker with nothing due sweeps only every fallback interval, so each
-//! sweep works through a backlog instead of removing one small batch.
+//! An idle worker prunes only about once an hour, so each sweep works through
+//! a backlog instead of removing one small batch.
 
 use chrono::{DateTime, Utc};
 use factory_core::error::RunStoreError;

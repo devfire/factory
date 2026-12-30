@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::dto::forge_git_ref;
 use factory_core::error::RepositoryStoreError;
-use factory_core::events::{ChangeEvent, ChangeSubscription, ResourceKind, idle_delay, next_wake};
+use factory_core::events::{
+    ChangeEvent, ChangeSubscription, ResourceKind, next_wake, sleep_if_due,
+};
 use factory_core::forge::ForgeConnectApi;
 use factory_core::ids::WorkItemId;
 use factory_core::intake::{DispatchCandidate, DispatchOutcome, WorkItemStore};
@@ -19,8 +21,6 @@ use tokio::task::{Id, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-/// Bounds how long a missed notification can delay a dispatch.
-const FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_IDLE: Duration = Duration::from_millis(500);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const BATCH_LIMIT: u32 = 16;
@@ -57,6 +57,7 @@ struct Dispatches {
     running: Vec<(Id, WorkItemId)>,
     /// Finished since the last change or timer. They are left alone until the
     /// next one, so an item that stays listed is not dispatched in a loop.
+    /// Nothing need announce such an item, so it sets a retry timer.
     tried: HashSet<WorkItemId>,
 }
 
@@ -106,7 +107,8 @@ impl BacklogDispatcher {
 
     /// Runs the dispatch loop until `cancel` triggers, finishing the
     /// dispatches in progress. Sleeps until `changes` reports new work or room
-    /// for it, a deferred item falls due, or a dispatch slot frees up.
+    /// for it, a deferred item falls due, or a dispatch slot frees up. An
+    /// item that stays eligible after an attempt is retried after a pause.
     pub async fn run_until_cancelled(
         self,
         mut changes: ChangeSubscription,
@@ -124,7 +126,7 @@ impl BacklogDispatcher {
                 biased;
                 () = cancel.cancelled() => break,
                 Some(joined) = dispatches.tasks.join_next_with_id() => dispatches.finished(joined),
-                () = tokio::time::sleep(delay) => dispatches.tried.clear(),
+                () = sleep_if_due(delay) => dispatches.tried.clear(),
                 () = next_wake(Some(&mut changes), changes_backlog) => dispatches.tried.clear(),
             }
             delay = self.start_dispatches(&mut dispatches).await;
@@ -136,30 +138,41 @@ impl BacklogDispatcher {
     }
 
     /// Fills the free dispatch slots, at most [`MAX_CONCURRENT_DISPATCHES`] in
-    /// all, and returns how long to sleep if nothing else happens. A slow
+    /// all, and returns how long to sleep if nothing else happens; `None`
+    /// when only a change or a finished dispatch can bring more work. A slow
     /// dispatch holds only its own slot.
-    async fn start_dispatches(&self, dispatches: &mut Dispatches) -> Duration {
+    async fn start_dispatches(&self, dispatches: &mut Dispatches) -> Option<Duration> {
         if dispatches.tasks.len() >= MAX_CONCURRENT_DISPATCHES {
-            return FALLBACK_INTERVAL;
+            return None;
         }
+        // One instant for both queries: an item falling due between two
+        // readings would be in neither.
+        let now = self.clock.now();
         let candidates = match self
             .work_items
-            .list_dispatch_candidates(self.clock.now(), BATCH_LIMIT)
+            .list_dispatch_candidates(now, BATCH_LIMIT)
             .await
         {
             Ok(c) => c,
             Err(err) => {
                 warn!(error = %err, "backlog candidate scan failed");
-                return ERROR_BACKOFF;
+                return Some(ERROR_BACKOFF);
             }
         };
 
+        // Eligible, but already tried: locked elsewhere, or a change arrived
+        // while it was in flight, or recording its failure did not work.
+        let mut retry = None;
         for candidate in candidates {
             if dispatches.tasks.len() >= MAX_CONCURRENT_DISPATCHES {
                 break;
             }
             let item = candidate.work_item_id;
-            if dispatches.tried.contains(&item) || dispatches.is_running(item) {
+            if dispatches.is_running(item) {
+                continue;
+            }
+            if dispatches.tried.contains(&item) {
+                retry = Some(ERROR_BACKOFF);
                 continue;
             }
             let this = self.clone();
@@ -169,13 +182,14 @@ impl BacklogDispatcher {
             dispatches.running.push((task.id(), item));
         }
 
-        match self.work_items.next_dispatch_due(self.clock.now()).await {
-            Ok(due) => idle_delay(due, MIN_IDLE, FALLBACK_INTERVAL),
+        let due = match self.work_items.next_dispatch_due(now).await {
+            Ok(due) => due.map(|due| due.max(MIN_IDLE)),
             Err(err) => {
                 warn!(error = %err, "next dispatch lookup failed");
-                ERROR_BACKOFF
+                Some(ERROR_BACKOFF)
             }
-        }
+        };
+        due.into_iter().chain(retry).min()
     }
 
     /// Processes a single candidate (also callable directly in tests).
