@@ -155,6 +155,7 @@ pub async fn list_runs(
         (status = 403, description = "Not permitted to cancel runs against this repository", body = ProblemDetails),
         (status = 404, description = "Workflow run not found", body = ProblemDetails),
         (status = 409, description = "Run already reached another terminal state, idempotency payload conflict, or request in progress", body = ProblemDetails),
+        (status = 422, description = "Validation error (ill-formed Idempotency-Key)", body = ProblemDetails),
     )
 )]
 pub async fn cancel_run(

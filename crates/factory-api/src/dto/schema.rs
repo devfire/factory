@@ -5,6 +5,7 @@ use factory_core::mcp::{MAX_MCP_ALLOWED_TOOLS, MAX_MCP_TOOL_NAME_LEN};
 use factory_dsl::{MAX_ENV_KEY_LEN, MAX_ENV_VALUE_LEN, MAX_ENV_VARS};
 use utoipa::openapi::schema::{Array, ArrayBuilder, Object, ObjectBuilder, SchemaType, Type};
 
+use super::repositories::MAX_FORGE_NAME_BYTES;
 use super::requests::{MAX_VERIFY_ARG_BYTES, MAX_VERIFY_ARGS};
 
 fn string(max_length: usize) -> ObjectBuilder {
@@ -18,6 +19,17 @@ pub(super) fn verify_command() -> Array {
     ArrayBuilder::new()
         .items(string(MAX_VERIFY_ARG_BYTES))
         .max_items(Some(MAX_VERIFY_ARGS))
+        .build()
+}
+
+/// Repository names in a bulk registration: same bounds and pattern the
+/// single-create `name` publishes, applied to each item.
+pub(super) fn forge_names() -> Array {
+    ArrayBuilder::new()
+        .items(string(MAX_FORGE_NAME_BYTES).pattern(Some("^[A-Za-z0-9._-]+$")))
+        .min_items(Some(1))
+        .max_items(Some(100))
+        .description(Some("Repository names within the connection's account."))
         .build()
 }
 

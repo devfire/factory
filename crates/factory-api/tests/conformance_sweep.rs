@@ -558,6 +558,14 @@ async fn every_documented_refusal(pool: PgPool) {
                         }
                     }
                 }
+                // An ill-formed Idempotency-Key is a 422 from the header
+                // extractor, on every operation that takes one.
+                422 if op.value["parameters"].as_array().is_some_and(|params| {
+                    params.iter().any(|p| p["name"] == "Idempotency-Key")
+                }) =>
+                {
+                    request.headers.push(("idempotency-key", "a b".to_owned()));
+                }
                 // Schema-invalid JSON data (valid syntax, wrong shape) is a
                 // 422 from ApiJson; query-only 422s are covered elsewhere.
                 // A JSON string, not an array: serde reads [] as an

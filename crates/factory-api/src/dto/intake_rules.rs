@@ -44,6 +44,9 @@ impl From<TriggerKind> for TriggerKindDto {
 }
 
 /// Typed trigger filter; its `kind` matches the rule trigger kind.
+/// Requests with the `github_security_alert` and `external_source` kinds
+/// are refused with `422`: not yet supported, so no such rule can be
+/// created or updated until their intake engines land.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TriggerFilterDto {
@@ -61,14 +64,14 @@ pub enum TriggerFilterDto {
         #[schema(min_length = 1, max_length = 128)]
         mention_handle: Option<String>,
     },
+    /// Not yet supported: requests with this kind are refused with `422`.
     GithubSecurityAlert {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[schema(max_items = 8)]
         alert_types: Vec<String>,
     },
-    ExternalSource {
-        source_id: Uuid,
-    },
+    /// Not yet supported: requests with this kind are refused with `422`.
+    ExternalSource { source_id: Uuid },
 }
 
 impl From<TriggerFilter> for TriggerFilterDto {

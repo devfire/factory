@@ -4108,6 +4108,17 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Validation error (ill-formed Idempotency-Key)
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -9180,6 +9191,7 @@ components:
             type: string
             maxLength: 100
             minLength: 1
+            pattern: ^[A-Za-z0-9._-]+$
           description: Repository names within the connection's account.
           maxItems: 100
           minItems: 1
@@ -10867,7 +10879,8 @@ components:
           type: integer
           format: int32
           description: 1..=3650.
-          minimum: 0
+          maximum: 3650
+          minimum: 1
       additionalProperties: false
     RemoveTenantMemberResponse:
       type: object
@@ -12524,6 +12537,7 @@ components:
             minLength: 1
         additionalProperties: false
       - type: object
+        description: "Not yet supported: requests with this kind are refused with `422`."
         required:
         - kind
         properties:
@@ -12538,6 +12552,7 @@ components:
             - github_security_alert
         additionalProperties: false
       - type: object
+        description: "Not yet supported: requests with this kind are refused with `422`."
         required:
         - source_id
         - kind
@@ -12550,7 +12565,11 @@ components:
             type: string
             format: uuid
         additionalProperties: false
-      description: Typed trigger filter; its `kind` matches the rule trigger kind.
+      description: |-
+        Typed trigger filter; its `kind` matches the rule trigger kind.
+        Requests with the `github_security_alert` and `external_source` kinds
+        are refused with `422`: not yet supported, so no such rule can be
+        created or updated until their intake engines land.
     TriggerKindDto:
       type: string
       enum:

@@ -73,7 +73,36 @@ pub fn resolve_command_env(action: &CommandAction, run: &WorkflowRun) -> BTreeMa
 pub fn build_workflow_review_context(
     run: &WorkflowRun,
 ) -> Result<WorkflowReviewContext, SharedStoreError> {
-    let (def, sha) = super::parse_workflow(&run.workflow_yaml)?;
+    review_context(run, false)
+}
+
+/// Builds the review context for a historical `run` snapshot on a
+/// read/display path: the snapshot was already accepted when written, so
+/// it is parsed with [`super::parse_workflow_existing`] and a validation
+/// rule tightened since then cannot make an older run's plan unreadable.
+/// Still fails closed on a hash mismatch.
+///
+/// # Errors
+///
+/// Returns `SharedStoreError::Domain(DomainError::InvalidWorkflow)` when the
+/// snapshotted YAML fails to parse/validate-existing or its canonical
+/// SHA-256 does not match the bound SHA.
+pub fn build_workflow_review_context_existing(
+    run: &WorkflowRun,
+) -> Result<WorkflowReviewContext, SharedStoreError> {
+    review_context(run, true)
+}
+
+fn review_context(
+    run: &WorkflowRun,
+    existing: bool,
+) -> Result<WorkflowReviewContext, SharedStoreError> {
+    let parsed = if existing {
+        super::parse_workflow_existing(&run.workflow_yaml)
+    } else {
+        super::parse_workflow(&run.workflow_yaml)
+    };
+    let (def, sha) = parsed?;
     if sha != run.workflow_sha256 {
         return Err(SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: format!(
@@ -228,5 +257,21 @@ states:
         let mut run = run_with_yaml(YAML);
         run.workflow_yaml = YAML.replace("review-fixture", "other-name   ");
         assert!(build_workflow_review_context(&run).is_err());
+    }
+
+    #[test]
+    fn existing_snapshot_without_output_limits_stays_readable() {
+        // Persisted before output limits became mandatory: strict parsing
+        // refuses it, the lenient read path keeps the plan readable (#545).
+        let yaml = YAML.replace("default_max_output_bytes: 1024\n", "");
+        let mut run = test_claimed_task(Utc::now()).run;
+        run.workflow_yaml = yaml.clone();
+        let (_, sha) = crate::dsl_exec::parse_workflow_existing(&yaml).unwrap();
+        run.workflow_sha256 = sha;
+        assert!(build_workflow_review_context(&run).is_err());
+        let ctx = build_workflow_review_context_existing(&run).unwrap();
+        assert_eq!(ctx.workflow_name, "review-fixture");
+        run.workflow_yaml = yaml.replace("review-fixture", "other-name   ");
+        assert!(build_workflow_review_context_existing(&run).is_err());
     }
 }

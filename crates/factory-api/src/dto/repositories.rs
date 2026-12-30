@@ -650,7 +650,7 @@ pub struct BulkCreateRepositoriesResponse {
 pub struct BulkCreateRepositoriesRequest {
     pub connection_id: Uuid,
     /// Repository names within the connection's account.
-    #[schema(min_length = 1, max_length = 100, min_items = 1, max_items = 100)]
+    #[schema(schema_with = schema::forge_names)]
     pub names: Vec<String>,
 }
 

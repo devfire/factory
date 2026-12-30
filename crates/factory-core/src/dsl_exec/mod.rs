@@ -8,7 +8,7 @@ pub use publication::check_bare_url_publication;
 pub use request::build_task_harness_request;
 pub use review_context::{
     EffectiveCommand, WorkflowReviewContext, build_workflow_review_context,
-    render_workflow_review_context,
+    build_workflow_review_context_existing, render_workflow_review_context,
 };
 pub use transition::{
     NextTransitionInput, build_wait_for_approval_action, matching_catch_rule,
@@ -28,7 +28,34 @@ use factory_dsl::{StateDef, WorkflowDef};
 /// parsing/validation or canonical hashing, and propagates `DomainError` from
 /// `Sha256Hex::parse` if the canonical digest is not valid lowercase hex.
 pub fn parse_workflow(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), SharedStoreError> {
-    let def = factory_dsl::parse_and_validate(yaml).map_err(|err| {
+    parsed_workflow(yaml, false)
+}
+
+/// Parses a workflow YAML string that was already accepted when written
+/// (historical snapshot, older revision), with
+/// [`factory_dsl::parse_and_validate_existing`]: structural rules apply,
+/// harness output-limit completeness does not. Use for read/display paths
+/// only — never for accepting new definitions.
+///
+/// # Errors
+///
+/// Returns `SharedStoreError::Domain(DomainError::InvalidWorkflow)` when `yaml` fails DSL
+/// parsing/validation or canonical hashing, and propagates `DomainError` from
+/// `Sha256Hex::parse` if the canonical digest is not valid lowercase hex.
+pub fn parse_workflow_existing(yaml: &str) -> Result<(WorkflowDef, Sha256Hex), SharedStoreError> {
+    parsed_workflow(yaml, true)
+}
+
+fn parsed_workflow(
+    yaml: &str,
+    existing: bool,
+) -> Result<(WorkflowDef, Sha256Hex), SharedStoreError> {
+    let parsed = if existing {
+        factory_dsl::parse_and_validate_existing(yaml)
+    } else {
+        factory_dsl::parse_and_validate(yaml)
+    };
+    let def = parsed.map_err(|err| {
         SharedStoreError::Domain(DomainError::InvalidWorkflow {
             reason: err.to_string(),
         })

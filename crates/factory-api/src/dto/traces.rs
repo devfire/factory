@@ -500,5 +500,6 @@ impl From<TraceSettings> for TraceSettingsResponse {
 #[serde(deny_unknown_fields)]
 pub struct PutTraceSettingsRequest {
     /// 1..=3650.
+    #[schema(minimum = 1, maximum = 3_650)]
     pub retention_days: u32,
 }

@@ -258,3 +258,50 @@ async fn workflow_validate_endpoint_and_invalid_run_yaml() {
         .unwrap();
     assert_eq!(bad_run_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[test]
+fn openapi_publishes_enforced_bounds_and_refused_filter_kinds() {
+    // Issue #546: bounds the server enforces must be in the document, and
+    // intake filter kinds the server always refuses must say so.
+    let snapshot_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/openapi.yaml");
+    let checked_in = std::fs::read_to_string(&snapshot_path).expect("api/openapi.yaml missing");
+    let doc: serde_json::Value =
+        serde_saphyr::from_str(&checked_in).expect("parse api/openapi.yaml");
+    let schemas = &doc["components"]["schemas"];
+
+    let retention = &schemas["PutTraceSettingsRequest"]["properties"]["retention_days"];
+    assert_eq!(
+        retention["minimum"], 1,
+        "retention_days minimum: {retention}"
+    );
+    assert_eq!(
+        retention["maximum"], 3_650,
+        "retention_days maximum: {retention}"
+    );
+
+    let name = &schemas["UpdateTraceDestinationRequest"]["properties"]["name"];
+    assert_eq!(name["minLength"], 1, "trace destination name: {name}");
+    assert_eq!(name["maxLength"], 64, "trace destination name: {name}");
+
+    let names = &schemas["BulkCreateRepositoriesRequest"]["properties"]["names"];
+    assert_eq!(names["minItems"], 1, "bulk names: {names}");
+    assert_eq!(names["maxItems"], 100, "bulk names: {names}");
+    assert_eq!(
+        names["items"]["pattern"], "^[A-Za-z0-9._-]+$",
+        "bulk names items must publish the single-create name pattern: {names}"
+    );
+    assert_eq!(names["items"]["minLength"], 1, "bulk names items: {names}");
+    assert_eq!(
+        names["items"]["maxLength"], 100,
+        "bulk names items: {names}"
+    );
+
+    let filter = &schemas["TriggerFilterDto"];
+    let description = filter["description"].as_str().unwrap_or_default();
+    assert!(
+        description.contains("github_security_alert")
+            && description.contains("external_source")
+            && description.contains("not yet supported"),
+        "TriggerFilterDto must say the refused kinds are not yet supported: {description}"
+    );
+}

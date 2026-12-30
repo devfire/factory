@@ -37,9 +37,12 @@ pub async fn get_plan(
         .plan(&auth, RunId::from_uuid(run_id))
         .await?;
     // Fail closed rather than show a plan beside a workflow revision that
-    // no longer hashes to the SHA the approval binds.
-    let ctx = factory_core::dsl_exec::build_workflow_review_context(&run)
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    // no longer hashes to the SHA the approval binds. The snapshot is a
+    // historical read path, so it is parsed leniently; a snapshot that
+    // fails to parse or whose hash does not match is a server-side
+    // integrity failure (500), not a caller error.
+    let ctx = factory_core::dsl_exec::build_workflow_review_context_existing(&run)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     Ok(Json(PlanResponse {
         approval: approval.map(Into::into),

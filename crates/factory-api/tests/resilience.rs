@@ -998,6 +998,7 @@ async fn cancel_run_endpoint_is_idempotent(pool: PgPool) {
 
     // Without the idempotency key the request is a 400.
     let no_key = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -1009,6 +1010,22 @@ async fn cancel_run_endpoint_is_idempotent(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(no_key.status(), StatusCode::BAD_REQUEST);
+
+    // An ill-formed idempotency key is a documented 422 (issue #545):
+    // the conforming router fails the request if 422 is not in the spec.
+    let bad_key = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/runs/{}/cancel", run.id))
+                .header(header::AUTHORIZATION, "Bearer alice-secret-token-12345678")
+                .header("idempotency-key", "a b")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_key.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
