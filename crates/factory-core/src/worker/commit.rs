@@ -63,6 +63,38 @@ where
     }
 }
 
+/// Retries a read-only post-execution store call on transient errors, with
+/// the same bounded backoff as [`retry_transient_commit`]. Unlike a fenced
+/// write, a read never treats `StaleLease` as already committed.
+async fn retry_transient_read<T, F, Fut>(
+    policy: &RetryPolicy,
+    operation: &str,
+    mut op: F,
+) -> Result<T, RunStoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, RunStoreError>>,
+{
+    let max_attempts = policy.max_attempts.max(1);
+    let mut attempt: u32 = 1;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if err.is_transient() && attempt < max_attempts => {
+                warn!(
+                    operation,
+                    attempt,
+                    error = %err,
+                    "transient store error during post-execution resolution; retrying"
+                );
+                tokio::time::sleep(policy.next_delay(attempt)).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Commits a completion. A result the database rejects as invalid can never
 /// be stored, so the task is failed rather than left
 /// to be re-executed after lease expiry.
@@ -139,17 +171,23 @@ pub(super) async fn advance_claimed(
     ) -> TaskCompletion,
 ) -> Result<(), StoreError> {
     let transition_source = spec.transition_source.unwrap_or(&output_json).clone();
-    let next = match crate::dsl_exec::resolve_next_action(
-        workflow,
-        deps.artifacts.as_ref(),
-        claimed,
-        crate::dsl_exec::NextTransitionInput {
-            now: spec.now,
-            next_target: spec.next_target,
-            end: spec.end,
-            output_json: transition_source,
-            use_output_revision: spec.use_output_revision,
-            pending_artifacts: &pending_artifacts,
+    let next = match retry_transient_read(
+        &deps.config.commit_retry_policy,
+        "resolve_next_action",
+        || {
+            crate::dsl_exec::resolve_next_action(
+                workflow,
+                deps.artifacts.as_ref(),
+                claimed,
+                crate::dsl_exec::NextTransitionInput {
+                    now: spec.now,
+                    next_target: spec.next_target,
+                    end: spec.end,
+                    output_json: transition_source.clone(),
+                    use_output_revision: spec.use_output_revision,
+                    pending_artifacts: &pending_artifacts,
+                },
+            )
         },
     )
     .await
@@ -287,8 +325,43 @@ pub(super) async fn fail_claimed_on_permanent(
 
 #[cfg(test)]
 mod tests {
-    use super::is_permanent_transition_error;
-    use crate::error::{DomainError, StoreError};
+    use super::*;
+    use crate::error::{DomainError, HarnessError, RunStoreError, StoreError};
+    use crate::identity::AuthContext;
+    use crate::ids::{ArtifactId, RelativeArtifactPath, RunId, Sha256Hex, StateName, WorkerId};
+    use crate::model::{
+        ArtifactSummary, HarnessRequest, OutputSink, RetryPolicy, TaskOutcome, TaskStatus,
+    };
+    use crate::ports::{
+        ArtifactStore, CompleteTaskTransition, FailTaskTransition, HarnessRunner, NextRunAction,
+    };
+    use crate::test_support::{
+        StubArtifactStore, StubRunQueryStore, StubRunWorkerStore, test_claimed_task,
+    };
+    use crate::worker::{WorkerConfig, WorkerDeps};
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    struct UnusedHarness;
+
+    #[async_trait]
+    impl HarnessRunner for UnusedHarness {
+        async fn execute(
+            &self,
+            _request: HarnessRequest,
+            _deadline: Instant,
+            _cancel: CancellationToken,
+            _output: OutputSink,
+            _trace: crate::trace::TraceSink,
+        ) -> Result<TaskOutcome, HarnessError> {
+            unreachable!("harness is not invoked by advance_claimed")
+        }
+    }
 
     #[test]
     fn permanent_errors_cover_transition_and_domain_failures_only() {
@@ -307,5 +380,241 @@ mod tests {
             message: "db blip".to_owned(),
             source: None,
         }));
+    }
+
+    struct FlakyArtifactStore {
+        failures_remaining: AtomicUsize,
+        list_calls: AtomicUsize,
+        summaries: Vec<ArtifactSummary>,
+    }
+
+    #[async_trait]
+    impl StubArtifactStore for FlakyArtifactStore {
+        async fn list_artifact_summaries(
+            &self,
+            _auth: &AuthContext,
+            _run_id: RunId,
+        ) -> Result<Vec<ArtifactSummary>, RunStoreError> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let prev = self
+                .failures_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if prev.is_ok() {
+                return Err(RunStoreError::Backend {
+                    message: "transient artifact query error".to_owned(),
+                    source: None,
+                });
+            }
+            Ok(self.summaries.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingCommitStore {
+        completed: std::sync::Mutex<Vec<CompleteTaskTransition>>,
+        failed: std::sync::Mutex<Vec<FailTaskTransition>>,
+    }
+
+    impl StubRunQueryStore for RecordingCommitStore {}
+
+    #[async_trait]
+    impl StubRunWorkerStore for RecordingCommitStore {
+        async fn complete_task_fenced(
+            &self,
+            transition: CompleteTaskTransition,
+            _now: DateTime<Utc>,
+        ) -> Result<(), RunStoreError> {
+            self.completed.lock().unwrap().push(transition);
+            Ok(())
+        }
+
+        async fn fail_task_fenced(
+            &self,
+            failure: FailTaskTransition,
+            _now: DateTime<Utc>,
+        ) -> Result<(), RunStoreError> {
+            self.failed.lock().unwrap().push(failure);
+            Ok(())
+        }
+    }
+
+    fn approval_workflow() -> factory_dsl::WorkflowDef {
+        let yaml = r#"
+version: "1"
+name: approval-retry
+default_max_output_bytes: 1024
+start_at: Draft
+states:
+  Draft:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      workspace: read_only
+      network: disabled
+      outputs:
+        - "plan.md"
+    next: Work
+  Work:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      workspace: read_only
+      network: disabled
+    next: Approve
+  Approve:
+    type: wait_for_approval
+    prompt: "Review plan"
+    plan_artifact: "plan.md"
+    on_approve: Done
+    on_reject: Done
+  Done:
+    type: succeed
+"#;
+        let (wf, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        wf
+    }
+
+    fn test_deps_with_artifacts(
+        store: Arc<RecordingCommitStore>,
+        artifacts: Arc<dyn ArtifactStore>,
+    ) -> WorkerDeps {
+        let mut config = WorkerConfig::default_for(WorkerId::parse("w-commit").unwrap());
+        config.commit_retry_policy = RetryPolicy {
+            max_attempts: 4,
+            initial_interval: Duration::ZERO,
+            max_interval: Duration::ZERO,
+            backoff_multiplier: 1.0,
+        };
+        WorkerDeps {
+            config,
+            store: store.clone(),
+            queries: store,
+            artifacts,
+            harness: Arc::new(UnusedHarness),
+            clock: Arc::new(crate::ports::SystemClock),
+            llm: None,
+            mcp: None,
+            skills: None,
+            repositories: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn advance_claimed_retries_transient_artifact_list_error_and_commits() {
+        let now = Utc::now();
+        let mut claimed = test_claimed_task(now);
+        claimed.task.state_name = StateName::parse("Work").unwrap();
+        let artifact_id = ArtifactId::new();
+        let sha = Sha256Hex::digest_bytes(b"plan");
+        let artifacts = Arc::new(FlakyArtifactStore {
+            failures_remaining: AtomicUsize::new(1),
+            list_calls: AtomicUsize::new(0),
+            summaries: vec![ArtifactSummary {
+                id: artifact_id,
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                sha256: sha.clone(),
+                size_bytes: 4,
+                created_at: now,
+            }],
+        });
+        let store = Arc::new(RecordingCommitStore::default());
+        let deps = test_deps_with_artifacts(store.clone(), artifacts.clone());
+        let workflow = approval_workflow();
+
+        advance_claimed(
+            &deps,
+            &claimed,
+            &workflow,
+            AdvanceSpec {
+                now,
+                next_target: Some("Approve"),
+                end: false,
+                use_output_revision: false,
+                active_seconds_delta: 5,
+                transition_source: None,
+            },
+            serde_json::json!({"ok": true}),
+            Vec::new(),
+            |next, output_json, artifacts| TaskCompletion {
+                output_json,
+                output_revision: None,
+                artifacts,
+                active_seconds_delta: 5,
+                next,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(artifacts.list_calls.load(Ordering::SeqCst), 2);
+        let completed = store.completed.lock().unwrap();
+        assert_eq!(completed.len(), 1);
+        assert!(matches!(
+            completed[0].next,
+            NextRunAction::WaitForApproval { ref binding, .. }
+                if binding.plan_artifact_id == artifact_id
+        ));
+        assert!(store.failed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn advance_claimed_does_not_retry_permanent_resolution_error() {
+        struct EmptyArtifacts(AtomicUsize);
+        #[async_trait]
+        impl StubArtifactStore for EmptyArtifacts {
+            async fn list_artifact_summaries(
+                &self,
+                _auth: &AuthContext,
+                _run_id: RunId,
+            ) -> Result<Vec<ArtifactSummary>, RunStoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        }
+
+        let now = Utc::now();
+        let mut claimed = test_claimed_task(now);
+        claimed.task.state_name = StateName::parse("Work").unwrap();
+        let artifacts = Arc::new(EmptyArtifacts(AtomicUsize::new(0)));
+        let store = Arc::new(RecordingCommitStore::default());
+        let deps = test_deps_with_artifacts(store.clone(), artifacts.clone());
+        let workflow = approval_workflow();
+
+        advance_claimed(
+            &deps,
+            &claimed,
+            &workflow,
+            AdvanceSpec {
+                now,
+                next_target: Some("Approve"),
+                end: false,
+                use_output_revision: false,
+                active_seconds_delta: 5,
+                transition_source: None,
+            },
+            serde_json::json!({"ok": true}),
+            Vec::new(),
+            |next, output_json, artifacts| TaskCompletion {
+                output_json,
+                output_revision: None,
+                artifacts,
+                active_seconds_delta: 5,
+                next,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(artifacts.0.load(Ordering::SeqCst), 1);
+        assert!(store.completed.lock().unwrap().is_empty());
+        let failed = store.failed.lock().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].task_status, TaskStatus::Failed);
+        assert_eq!(failed[0].error_code, TaskErrorCode::InvalidTransition.name());
     }
 }
