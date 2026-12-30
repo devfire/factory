@@ -62,7 +62,7 @@ pub async fn preflight_check_mcp_server(
             .map_err(|e: EgressResolveError| PreflightError::NonRetryable(e.to_string()))
     };
     let fut = async {
-        match config.transport {
+        Ok(match config.transport {
             McpTransport::Http => {
                 let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"factory-preflight","version":env!("CARGO_PKG_VERSION")}}});
                 let resp = request(reqwest::Method::POST)?
@@ -80,25 +80,11 @@ pub async fn preflight_check_mcp_server(
                     .await
                     .map_err(|e| PreflightError::Retryable(e.to_string()))?;
                 let status = resp.status().as_u16();
-                // Classify first: a slow session cleanup must not turn a
-                // healthy server into a timeout.
-                let result = classify_status(status);
-                if let Some(session) = resp.headers().get("mcp-session-id").cloned() {
-                    // Best-effort cleanup; stateless servers may 405/404.
-                    if let Ok(cleanup) = request(reqwest::Method::DELETE) {
-                        let cleanup = cleanup
-                            .headers(build_mcp_upstream_headers(
-                                &HeaderMap::new(),
-                                config.bearer_value(),
-                            ))
-                            .header("mcp-session-id", session)
-                            .send();
-                        drop(
-                            tokio::time::timeout(std::time::Duration::from_secs(2), cleanup).await,
-                        );
-                    }
-                }
-                result
+                let session = resp.headers().get("mcp-session-id").cloned();
+                // The session cleanup runs after the timed probe has
+                // returned (issue #519), so a hanging DELETE cannot turn
+                // a slow-but-healthy initialize into a timeout.
+                (classify_status(status), session)
             }
             McpTransport::Sse => {
                 let resp = request(reqwest::Method::GET)?
@@ -129,19 +115,42 @@ pub async fn preflight_check_mcp_server(
                     let chunk = chunk.map_err(|e| PreflightError::Retryable(e.to_string()))?;
                     t.feed(&chunk).map_err(|e| classify_transform(&e))?;
                     if !endpoints.is_empty() {
-                        return Ok(());
+                        return Ok((Ok(()), None));
                     }
                 }
-                Err(PreflightError::NonRetryable(
-                    "SSE stream ended before endpoint event".to_owned(),
-                ))
+                (
+                    Err(PreflightError::NonRetryable(
+                        "SSE stream ended before endpoint event".to_owned(),
+                    )),
+                    None,
+                )
             }
-        }
+        })
     };
-    tokio::select! {
-        () = cancel.cancelled() => Err(PreflightError::Retryable("cancelled".to_owned())),
-        r = tokio::time::timeout(std::time::Duration::from_secs(10), fut) => r.map_err(|_| PreflightError::Retryable("timeout".to_owned()))?,
+    let (result, session) = tokio::select! {
+        () = cancel.cancelled() => (Err(PreflightError::Retryable("cancelled".to_owned())), None),
+        r = tokio::time::timeout(std::time::Duration::from_secs(10), fut) => match r {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => (Err(e), None),
+            Err(_) => (Err(PreflightError::Retryable("timeout".to_owned())), None),
+        },
+    };
+    // Cleanup runs after the timed probe returned (issue #519): it has
+    // its own 2s budget and can never turn a healthy server into a
+    // timeout. Best-effort; stateless servers may 405/404.
+    if let Some(session) = session
+        && let Ok(cleanup) = client.request(reqwest::Method::DELETE, config.endpoint_url.clone())
+    {
+        let cleanup = cleanup
+            .headers(build_mcp_upstream_headers(
+                &HeaderMap::new(),
+                config.bearer_value(),
+            ))
+            .header("mcp-session-id", session)
+            .send();
+        drop(tokio::time::timeout(std::time::Duration::from_secs(2), cleanup).await);
     }
+    result
 }
 
 #[cfg(test)]

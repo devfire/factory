@@ -100,7 +100,7 @@ pub(crate) struct ProxyState {
     /// Providers the operator exempts from the hosted-tool policy.
     pub(crate) hosted_tools: Vec<Provider>,
     pub(crate) pricing: Arc<pricing::PricingTable>,
-    pub(crate) mcp_client: McpHttpClient,
+    pub(crate) mcp_client: Arc<McpHttpClient>,
     // Write-only handle: registrations insert into the shared map the MCP
     // resolver already cloned; kept so late registrations stay visible.
     #[allow(dead_code)]
@@ -191,7 +191,7 @@ impl CredentialProxy {
         pricing: Arc<pricing::PricingTable>,
     ) -> Result<Self, ProxyError> {
         let mcp_overrides: egress::SharedOverrides = Arc::new(Mutex::new(HashMap::new()));
-        let mcp_client = McpHttpClient::new(mcp_policy.clone(), &mcp_overrides)?;
+        let mcp_client = Arc::new(McpHttpClient::new(mcp_policy.clone(), &mcp_overrides)?);
         let state = Arc::new(ProxyState {
             grants: Mutex::new(HashMap::new()),
             mcp_client,

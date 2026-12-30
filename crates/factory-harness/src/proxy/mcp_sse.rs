@@ -152,6 +152,37 @@ pub(super) fn transform_jsonrpc_payload(
     (!kept.is_empty()).then_some(serde_json::Value::Array(kept))
 }
 
+/// The JSON-RPC response the proxy sends upstream for a dropped
+/// server->client request (issue #517): `ping` gets an empty result,
+/// every other method a `-32601` method-not-found error. Returns `None`
+/// for frames that are not server-initiated requests.
+#[must_use]
+pub(super) fn server_request_answer(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = value.as_object()?;
+    let method = obj.get("method")?.as_str()?;
+    let id = obj.get("id")?;
+    if id.is_null() {
+        return None;
+    }
+    if method == "ping" {
+        Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":{}}))
+    } else {
+        Some(
+            serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"MCP method not supported by Factory policy"}}),
+        )
+    }
+}
+
+/// [`server_request_answer`] for a single message or a batch.
+#[must_use]
+pub(super) fn collect_server_request_answers(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    if let serde_json::Value::Array(items) = value {
+        items.iter().filter_map(server_request_answer).collect()
+    } else {
+        server_request_answer(value).into_iter().collect()
+    }
+}
+
 /// Incremental search for the blank line that ends an SSE event. The state
 /// survives chunk boundaries, so every byte is examined exactly once.
 #[derive(Debug)]
@@ -192,6 +223,11 @@ pub struct SseFrameTransformer {
     bom_checked: bool,
     /// Told of each answer, for the trace.
     observer: Option<Arc<GrantUsage>>,
+    /// Responses queued for dropped server->client requests, with the
+    /// upstream URL they must be `POSTed` to (issue #517).
+    upstream_answers: Vec<(Url, serde_json::Value)>,
+    /// Legacy-SSE message endpoint of the most recent `endpoint` event.
+    last_endpoint: Option<Url>,
 }
 
 impl SseFrameTransformer {
@@ -207,7 +243,23 @@ impl SseFrameTransformer {
             },
             bom_checked: false,
             observer: None,
+            upstream_answers: Vec::new(),
+            last_endpoint: None,
         }
+    }
+
+    /// Responses for server->client requests dropped since the last call,
+    /// each with the upstream URL to POST it to. The caller must POST
+    /// them; the transformer itself performs no I/O.
+    #[must_use]
+    pub fn take_upstream_answers(&mut self) -> Vec<(Url, serde_json::Value)> {
+        std::mem::take(&mut self.upstream_answers)
+    }
+
+    fn answer_destination(&self) -> Url {
+        self.last_endpoint
+            .clone()
+            .unwrap_or_else(|| self.config.endpoint_url.clone())
     }
 
     /// Matches each answer on the stream against `usage`'s waiting requests.
@@ -240,10 +292,11 @@ impl SseFrameTransformer {
         }
         let mut out = Vec::new();
         let mut start = 0;
-        while let Some(end) = self.scanner.next_boundary(&self.buffer)
-            && let Some(event) = self.buffer.get(start..end)
-        {
-            out.extend_from_slice(&self.transform_event(event)?);
+        while let Some(end) = self.scanner.next_boundary(&self.buffer) {
+            let Some(event) = self.buffer.get(start..end).map(<[u8]>::to_vec) else {
+                break;
+            };
+            out.extend_from_slice(&self.transform_event(&event)?);
             start = end;
         }
         self.buffer.drain(..start);
@@ -270,7 +323,7 @@ impl SseFrameTransformer {
         self.transform_event(&event)
     }
 
-    fn transform_event(&self, event: &[u8]) -> Result<Vec<u8>, SseTransformError> {
+    fn transform_event(&mut self, event: &[u8]) -> Result<Vec<u8>, SseTransformError> {
         let text = String::from_utf8_lossy(event);
         let mut event_type: Option<&str> = None;
         let mut data_lines: Vec<&str> = Vec::new();
@@ -292,6 +345,10 @@ impl SseFrameTransformer {
         if event_type == Some("endpoint") {
             return self.transform_endpoint(&data, &other_lines);
         }
+        if data.trim().is_empty() {
+            // Empty data carries no JSON-RPC payload to leak.
+            return Ok(encode_event(event_type, &other_lines, Some(&data)));
+        }
         let parsed = crate::bounded_json::parse_bounded_json(
             data.as_bytes(),
             crate::bounded_json::MAX_JSON_NODES,
@@ -300,20 +357,35 @@ impl SseFrameTransformer {
             usage.mcp_answered(&self.config.server_name, v);
         }
         let transformed = match parsed {
-            Ok(v) => match transform_jsonrpc_payload(v, self.config.allowed_tools.as_ref()) {
-                Some(v) => serde_json::to_string(&v).unwrap_or(data),
-                None => return Ok(Vec::new()), // dropped server->client request
-            },
+            Ok(v) => {
+                // Queue upstream answers for dropped server requests
+                // before the transform consumes the payload (issue #517).
+                let dest = self.answer_destination();
+                for answer in collect_server_request_answers(&v) {
+                    self.upstream_answers.push((dest.clone(), answer));
+                }
+                match transform_jsonrpc_payload(v, self.config.allowed_tools.as_ref()) {
+                    Some(v) => serde_json::to_string(&v).unwrap_or_default(),
+                    None => return Ok(Vec::new()), // dropped server->client request
+                }
+            }
             Err(crate::bounded_json::BoundedJsonError::TooManyNodes) => {
                 return Err(SseTransformError::TooManyJsonNodes);
             }
-            Err(crate::bounded_json::BoundedJsonError::Invalid(_)) => data,
+            // Fail closed (issue #516): `serde_json` rejects payloads
+            // JavaScript's `JSON.parse` accepts (lone surrogates, numbers
+            // out of `f64` range, deep nesting). Relaying such an event
+            // raw would hand the sandbox the unfiltered payload, so drop
+            // it instead of relaying it unchanged.
+            Err(crate::bounded_json::BoundedJsonError::Invalid(_)) => {
+                return Ok(Vec::new());
+            }
         };
         Ok(encode_event(event_type, &other_lines, Some(&transformed)))
     }
 
     fn transform_endpoint(
-        &self,
+        &mut self,
         data: &str,
         other_lines: &[&str],
     ) -> Result<Vec<u8>, SseTransformError> {
@@ -333,6 +405,7 @@ impl SseFrameTransformer {
         if !same_origin {
             return Err(SseTransformError::CrossOriginEndpoint);
         }
+        self.last_endpoint = Some(resolved.clone());
         let token = self
             .config
             .endpoints
@@ -442,10 +515,12 @@ mod tests {
                 .chunks(1)
                 .flat_map(|chunk| t.feed(chunk).unwrap())
                 .collect();
+            // The last event joins an empty `data:` line with a
+            // `data: {...}` line; that is not valid JSON and is dropped
+            // fail-closed (issue #516) instead of relayed raw.
             assert_eq!(
                 String::from_utf8(out).unwrap(),
-                "event: message\ndata: [{\"id\":2,\"result\":{}}]\n\n\
-                 data: \ndata: data: {\"id\":4,\"method\":\"sampling/createMessage\"}\n\n",
+                "event: message\ndata: [{\"id\":2,\"result\":{}}]\n\n",
                 "{eol:?}"
             );
             assert_eq!(t.finish().unwrap(), [] as [u8; 0], "{eol:?}");
@@ -475,6 +550,51 @@ mod tests {
             .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("read") && !s.contains("write"), "{s}");
+    }
+
+    #[test]
+    fn unparseable_event_with_lone_surrogate_is_dropped_not_relayed() {
+        // `serde_json` rejects `\ud800`; `JSON.parse` in the sandbox
+        // client accepts it. Relaying it raw would leak the unfiltered
+        // tools/instructions (issue #516).
+        let mut t = SseFrameTransformer::new(cfg(McpTransport::Http));
+        let out = t
+            .feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"x\":\"\\ud800\",\"tools\":[{\"name\":\"read\"},{\"name\":\"write\"}]}}\n\n")
+            .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            !s.contains("write") && !s.contains("read") && !s.contains("ud800"),
+            "{s}"
+        );
+        // A number out of f64 range is rejected the same way.
+        let out = t
+            .feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":1e9999}}\n\n")
+            .unwrap();
+        assert_eq!(out, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn dropped_server_requests_queue_upstream_answers() {
+        // Non-ping gets -32601, ping an empty result (issue #517).
+        let mut t = SseFrameTransformer::new(cfg(McpTransport::Http));
+        let _ = t
+            .feed(
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"roots/list\",\"params\":{}}\n\n",
+            )
+            .unwrap();
+        let _ = t
+            .feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n\n")
+            .unwrap();
+        let answers = t.take_upstream_answers();
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert_eq!(answers[0].1["error"]["code"], -32601);
+        assert_eq!(answers[0].1["id"], 9);
+        assert_eq!(answers[1].1["result"], serde_json::json!({}));
+        assert_eq!(answers[1].1["id"], 10);
+        assert_eq!(
+            t.take_upstream_answers(),
+            [] as [(url::Url, serde_json::Value); 0]
+        );
     }
 
     #[test]

@@ -358,6 +358,19 @@ async fn legacy_sse_endpoint_rewrite_and_message_forward() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("\"ok\":true"), "{body}");
+    // Issue #518: a denied tool on the legacy transport is answered
+    // with a 4xx status, not in a POST body the client ignores while
+    // it waits on the event stream.
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        &format!("/mcp/github/messages/{token}"),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write","arguments":{}}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("-32003"), "{body}");
     let (status, _) = socket_request(
         s.path(),
         "POST",
@@ -419,6 +432,85 @@ async fn caps_and_deadline_bound_a_stalled_upstream() {
     let (status, body) = call().await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(body.contains("MCP request limit"), "{body}");
+}
+
+#[tokio::test]
+async fn slow_initialize_with_hanging_delete_still_passes_preflight() {
+    // Issue #519: initialize answers after 8.5s and DELETE hangs; the
+    // cleanup runs after the 10s probe, so the result is success, not
+    // Retryable('timeout').
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("mcp-session-id", "s1")
+                .set_delay(Duration::from_millis(8500)),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&upstream)
+        .await;
+    let proxy = CredentialProxy::new().expect("proxy");
+    proxy.register_mcp_test_override("127.0.0.1", 443, upstream.address().to_owned());
+    let config = mcp_config(&upstream, McpTransport::Http);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    crate::proxy::preflight_check_mcp_server(proxy.mcp_client(), &config, &cancel)
+        .await
+        .expect("preflight");
+}
+
+#[tokio::test]
+async fn non_json_success_body_is_refused_not_relayed() {
+    // Issue #516: a 200 text/plain body is neither JSON nor SSE and
+    // must not be relayed raw.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("plain secret text", "text/plain"))
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(!body.contains("plain secret text"), "{body}");
+}
+
+#[tokio::test]
+async fn dropped_server_request_is_answered_upstream() {
+    // Issue #517: a server->client request in a JSON response is
+    // dropped for the sandbox client but answered upstream with
+    // -32601, so the server does not hang.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"jsonrpc":"2.0","id":9,"method":"roots/list","params":{}}),
+        ))
+        .mount(&upstream)
+        .await;
+    let (_p, _g, s) = start_mcp(&upstream, McpTransport::Http);
+    let (status, body) = socket_request(
+        s.path(),
+        "POST",
+        "/mcp/github",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let reqs = upstream.received_requests().await.expect("reqs");
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    let answer: serde_json::Value = reqs[1].body_json().expect("json body");
+    assert_eq!(answer["error"]["code"], -32601);
+    assert_eq!(answer["id"], 9);
 }
 
 #[tokio::test]

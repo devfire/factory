@@ -8,7 +8,9 @@ use tokio::time::Instant;
 
 use super::ProxyState;
 use super::grant::{Grant, McpGrantConfig, grant_for};
-use super::mcp_relay::{RelayContext, admit, build_mcp_response, local_response};
+use super::mcp_relay::{
+    RelayContext, admit, build_mcp_response, local_response, refused_local_response,
+};
 use super::mcp_trace::{McpPendingGuard, McpRequests};
 use super::server::error_response;
 
@@ -93,7 +95,34 @@ fn rebuild_client_frame(
         serde_json::Value::String(method.to_owned()),
     );
     if let Some(params) = obj.remove("params") {
-        if method == "tools/call" {
+        if method == "initialize" {
+            // Issue #517: the proxy drops server->client requests, so
+            // the client must not advertise capabilities that elicit
+            // them (`roots`, `sampling`, `elicitation`); a server that
+            // asks anyway would hang waiting for an answer.
+            let mut params = match params {
+                serde_json::Value::Object(map) => map,
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::String(_)
+                | serde_json::Value::Array(_) => serde_json::Map::new(),
+            };
+            if let Some(caps) = params
+                .get_mut("capabilities")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for key in ["roots", "sampling", "elicitation"] {
+                    caps.remove(key);
+                }
+            } else {
+                params.insert(
+                    "capabilities".to_owned(),
+                    serde_json::Value::Object(serde_json::Map::new()),
+                );
+            }
+            frame.insert("params".to_owned(), serde_json::Value::Object(params));
+        } else if method == "tools/call" {
             // Move the kept fields out of the parsed params instead of
             // cloning them: the payload is untrusted sandbox input and
             // the borrow-based version cloned the tree twice (issue #312).
@@ -117,6 +146,8 @@ fn rebuild_client_frame(
         } else {
             frame.insert("params".to_owned(), params);
         }
+    } else if method == "initialize" {
+        frame.insert("params".to_owned(), serde_json::json!({"capabilities":{}}));
     }
     serde_json::Value::Object(frame)
 }
@@ -403,6 +434,12 @@ pub(crate) async fn handle_mcp_request(
             ) {
                 PolicyAction::Local(local) => {
                     grant.usage.mcp_refused(&mut requests, &local);
+                    // Issue #518: legacy SSE clients ignore the POST
+                    // body and wait on the stream, so answer denials
+                    // with a 4xx status they act on immediately.
+                    if is_messages && !local.is_empty() {
+                        return refused_local_response(local, was_batch);
+                    }
                     return local_response(local, was_batch);
                 }
                 PolicyAction::Forward { items, batch } => {
@@ -421,9 +458,11 @@ pub(crate) async fn handle_mcp_request(
         }
     }
     let headers = build_mcp_upstream_headers(&parts.headers, config.bearer_value());
+    let answer_headers = headers.clone();
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");
     };
+    let upstream_url_for_ctx = upstream_url.clone();
     let Ok(rb) = state.mcp_client.request(method, upstream_url) else {
         tracing::warn!(task=%grant.task_label, mcp_server=%name, "MCP upstream refused by egress policy");
         return error_response(StatusCode::BAD_GATEWAY, "MCP upstream request failed");
@@ -466,6 +505,10 @@ pub(crate) async fn handle_mcp_request(
         permit,
         deadline,
         pending,
+        client: Arc::clone(&state.mcp_client),
+        upstream_url: upstream_url_for_ctx,
+        answer_headers,
+        is_messages,
     };
     let (response, pending) = build_mcp_response(upstream, ctx, request_id, local_errors).await;
     // A guard still held here settles as an error on an error status and
@@ -521,6 +564,22 @@ mod tests {
         let batch = serde_json::json!([{"jsonrpc":"2.0","method":"notifications/progress"},{"jsonrpc":"2.0","id":2,"method":"prompts/get"}]);
         assert!(
             matches!(evaluate_client_payload(batch, Some(&allowed_tools), "t", "s"), PolicyAction::Local(v) if v.len() == 1)
+        );
+    }
+
+    #[test]
+    fn initialize_forwards_empty_capabilities_without_roots_sampling_elicitation() {
+        let allowed_tools = allowed();
+        let init = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":false},"sampling":{},"elicitation":{},"experimental":{}},"clientInfo":{"name":"omp"}}});
+        assert!(
+            matches!(evaluate_client_payload(init, Some(&allowed_tools), "t", "s"), PolicyAction::Forward { items, .. } if items.len() == 1 && items[0]["params"]["capabilities"] == serde_json::json!({"experimental":{}})),
+            "roots/sampling/elicitation must be stripped (issue #517)"
+        );
+        // An initialize whose only capability is roots forwards empty
+        // capabilities, exactly as issue #517's done-when requires.
+        let roots_only = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"roots":{"listChanged":false}}}});
+        assert!(
+            matches!(evaluate_client_payload(roots_only, Some(&allowed_tools), "t", "s"), PolicyAction::Forward { items, .. } if items[0]["params"]["capabilities"] == serde_json::json!({}))
         );
     }
 
