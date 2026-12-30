@@ -89,7 +89,7 @@ pub async fn device_code(State(state): State<ApiState>) -> Response {
     request_body = DeviceTokenRequest,
     responses(
         (status = 200, description = "Session token, returned exactly once", body = DeviceTokenResponse),
-        (status = 400, description = "`authorization_pending`, `slow_down`, `expired_token`, `invalid_grant`, or `invalid_request`", body = DeviceErrorResponse),
+        (status = 400, description = "`authorization_pending`, `slow_down`, `expired_token`, `invalid_grant`, `access_denied`, or `invalid_request`", body = DeviceErrorResponse),
         (status = 403, description = "`invalid_request`: cross-origin browser request", body = DeviceErrorResponse),
         (status = 410, description = "`consumed`: the token was already returned", body = DeviceErrorResponse),
         (status = 413, description = "`invalid_request`: body exceeds 256 KiB", body = DeviceErrorResponse),
@@ -137,6 +137,7 @@ pub async fn device_token(
         Ok(DeviceTokenPoll::Consumed) => {
             device_error(StatusCode::GONE, DeviceErrorCode::Consumed, None, None)
         }
+        Ok(DeviceTokenPoll::Denied) => pending(DeviceErrorCode::AccessDenied, None),
         Err(err) => server_error(&err, "poll_device_code"),
     }
 }

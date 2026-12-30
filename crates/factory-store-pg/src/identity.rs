@@ -225,7 +225,8 @@ impl IdentityStore for PgStore {
     ) -> Result<Option<DeviceCodeInfo>, IdentityStoreError> {
         let row = sqlx::query_as::<_, DeviceCodeRow>(
             "SELECT user_code, expires_at, interval_secs, next_poll_at, \
-                    authorized_at, consumed_at, user_id, tenant_id \
+                    authorized_at, consumed_at, user_id, tenant_id, \
+                    approver_session_expires_at \
              FROM oauth_device_codes WHERE user_code = $1",
         )
         .bind(user_code)
@@ -239,6 +240,7 @@ impl IdentityStore for PgStore {
             consumed_at: r.consumed_at,
             user_id: r.user_id,
             tenant_id: r.tenant_id,
+            approver_session_expires_at: r.approver_session_expires_at,
         }))
     }
 
@@ -247,11 +249,13 @@ impl IdentityStore for PgStore {
         user_code: &str,
         user_id: Uuid,
         tenant_id: Uuid,
+        approver_session_expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, IdentityStoreError> {
         let res = sqlx::query(
             "UPDATE oauth_device_codes \
-             SET authorized_at = $2, user_id = $3, tenant_id = $4 \
+             SET authorized_at = $2, user_id = $3, tenant_id = $4, \
+                 approver_session_expires_at = $5 \
              WHERE user_code = $1 AND consumed_at IS NULL \
                AND expires_at > $2 AND authorized_at IS NULL",
         )
@@ -259,6 +263,7 @@ impl IdentityStore for PgStore {
         .bind(now)
         .bind(user_id)
         .bind(tenant_id)
+        .bind(approver_session_expires_at)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_err)?;
@@ -274,7 +279,8 @@ impl IdentityStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         let row = sqlx::query_as::<_, DeviceCodeRow>(
             "SELECT user_code, expires_at, interval_secs, next_poll_at, \
-                    authorized_at, consumed_at, user_id, tenant_id \
+                    authorized_at, consumed_at, user_id, tenant_id, \
+                    approver_session_expires_at \
              FROM oauth_device_codes WHERE device_code_sha256 = $1 FOR UPDATE",
         )
         .bind(device_code_sha256.as_str())
@@ -297,10 +303,14 @@ impl IdentityStore for PgStore {
             // fall back to them (FK violation / 500). Reject cleanly and
             // verify the approved pair still holds a membership.
             let (Some(uid), Some(tid)) = (row.user_id, row.tenant_id) else {
-                return Err(IdentityStoreError::Forbidden {
-                    reason: "device code authorization is incomplete".to_owned(),
-                });
+                return Ok(DevicePoll::Denied);
             };
+            // The approval is only as fresh as the session that signed it.
+            if let Some(cap) = row.approver_session_expires_at
+                && cap <= now
+            {
+                return Ok(DevicePoll::Denied);
+            }
             let is_member: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
                  WHERE m.tenant_id = $1 AND m.user_id = $2 \
@@ -313,13 +323,15 @@ impl IdentityStore for PgStore {
             .await
             .map_err(map_sqlx_err)?;
             if !is_member {
-                return Err(IdentityStoreError::Forbidden {
-                    reason: "device code approver is not a tenant member".to_owned(),
-                });
+                return Ok(DevicePoll::Denied);
             }
             let mut session = new_session.clone();
             session.user_id = uid;
             session.tenant_id = tid;
+            if let Some(cap) = row.approver_session_expires_at {
+                session.expires_at = session.expires_at.min(cap);
+            }
+            let expires_at = session.expires_at;
             insert_session(&mut tx, &session).await?;
             sqlx::query(
                 "UPDATE oauth_device_codes SET consumed_at = $2 WHERE device_code_sha256 = $1",
@@ -330,7 +342,7 @@ impl IdentityStore for PgStore {
             .await
             .map_err(map_sqlx_err)?;
             tx.commit().await.map_err(map_sqlx_err)?;
-            return Ok(DevicePoll::Authorized);
+            return Ok(DevicePoll::Authorized { expires_at });
         }
         if now < row.next_poll_at {
             let interval_secs = i64::from((row.interval_secs * 2).min(60));

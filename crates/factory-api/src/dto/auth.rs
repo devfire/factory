@@ -99,6 +99,8 @@ pub enum DeviceErrorCode {
     Consumed,
     /// Unknown device code.
     InvalidGrant,
+    /// The approver lost access; a permanent refusal, not a temporary one.
+    AccessDenied,
     /// Malformed, oversize, or cross-origin request.
     InvalidRequest,
     ServerError,
@@ -115,6 +117,7 @@ impl DeviceErrorCode {
             Self::ExpiredToken => "expired_token",
             Self::Consumed => "consumed",
             Self::InvalidGrant => "invalid_grant",
+            Self::AccessDenied => "access_denied",
             Self::InvalidRequest => "invalid_request",
             Self::ServerError => "server_error",
             Self::TemporarilyUnavailable => "temporarily_unavailable",

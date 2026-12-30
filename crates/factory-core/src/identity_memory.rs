@@ -48,6 +48,7 @@ pub(crate) struct DeviceRec {
     pub(crate) consumed_at: Option<DateTime<Utc>>,
     pub(crate) user_id: Option<Uuid>,
     pub(crate) tenant_id: Option<Uuid>,
+    pub(crate) approver_session_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -297,6 +298,11 @@ impl IdentityStore for InMemoryIdentityStore {
             {
                 rec.revoked_at = Some(_now);
             }
+            // Drop unredeemed approvals for the removed tenant too: the
+            // approver lost access, so a later poll must not mint a session.
+            inner.device_codes.retain(|_, d| {
+                d.user_id != Some(user_id) || d.tenant_id != Some(t) || d.consumed_at.is_some()
+            });
         }
 
         for group in groups {
@@ -519,6 +525,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 consumed_at: None,
                 user_id: None,
                 tenant_id: None,
+                approver_session_expires_at: None,
             },
         );
         Ok(())
@@ -540,6 +547,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 consumed_at: d.consumed_at,
                 user_id: d.user_id,
                 tenant_id: d.tenant_id,
+                approver_session_expires_at: d.approver_session_expires_at,
             }))
     }
 
@@ -548,6 +556,7 @@ impl IdentityStore for InMemoryIdentityStore {
         user_code: &str,
         user_id: Uuid,
         tenant_id: Uuid,
+        approver_session_expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, IdentityStoreError> {
         let mut inner = self.inner.lock().map_err(|_| backend("lock poisoned"))?;
@@ -564,6 +573,7 @@ impl IdentityStore for InMemoryIdentityStore {
                 rec.authorized_at = Some(now);
                 rec.user_id = Some(user_id);
                 rec.tenant_id = Some(tenant_id);
+                rec.approver_session_expires_at = Some(approver_session_expires_at);
                 Ok(true)
             }
             _ => Ok(false),
@@ -586,14 +596,16 @@ impl IdentityStore for InMemoryIdentityStore {
             && peek.expires_at > now
         {
             let (Some(uid), Some(tid)) = (peek.user_id, peek.tenant_id) else {
-                return Err(IdentityStoreError::Forbidden {
-                    reason: "device code authorization is incomplete".to_owned(),
-                });
+                return Ok(DevicePoll::Denied);
             };
             if !inner.memberships.contains_key(&(tid, uid)) || inner.is_disabled(uid) {
-                return Err(IdentityStoreError::Forbidden {
-                    reason: "device code approver is not a tenant member".to_owned(),
-                });
+                return Ok(DevicePoll::Denied);
+            }
+            // The approval is only as fresh as the session that signed it.
+            if let Some(cap) = peek.approver_session_expires_at
+                && cap <= now
+            {
+                return Ok(DevicePoll::Denied);
             }
         }
         let Some(rec) = inner.device_codes.get_mut(&key) else {
@@ -606,12 +618,15 @@ impl IdentityStore for InMemoryIdentityStore {
             return Ok(DevicePoll::Expired);
         }
         if rec.authorized_at.is_some() {
-            // Validated above: authorized implies Some ids + membership.
+            // Validated above: authorized implies Some ids + membership
+            // and a live approving-session cap.
             let (uid, tid) = (rec.user_id, rec.tenant_id);
             let (Some(uid), Some(tid)) = (uid, tid) else {
-                return Err(IdentityStoreError::Forbidden {
-                    reason: "device code authorization is incomplete".to_owned(),
-                });
+                return Ok(DevicePoll::Denied);
+            };
+            let expires_at = match rec.approver_session_expires_at {
+                Some(cap) => new_session.expires_at.min(cap),
+                None => new_session.expires_at,
             };
             rec.consumed_at = Some(now);
             inner.sessions.insert(
@@ -620,12 +635,12 @@ impl IdentityStore for InMemoryIdentityStore {
                     user_id: uid,
                     tenant_id: tid,
                     kind: new_session.kind,
-                    expires_at: new_session.expires_at,
+                    expires_at,
                     revoked_at: None,
                     created_at: new_session.created_at,
                 },
             );
-            return Ok(DevicePoll::Authorized);
+            return Ok(DevicePoll::Authorized { expires_at });
         }
         if now < rec.next_poll_at {
             rec.interval_secs = (rec.interval_secs * 2).min(60);

@@ -211,7 +211,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/DeviceTokenResponse"
         "400":
-          description: "`authorization_pending`, `slow_down`, `expired_token`, `invalid_grant`, or `invalid_request`"
+          description: "`authorization_pending`, `slow_down`, `expired_token`, `invalid_grant`, `access_denied`, or `invalid_request`"
           headers:
             X-Request-Id:
               schema:
@@ -9800,6 +9800,7 @@ components:
       - expired_token
       - consumed
       - invalid_grant
+      - access_denied
       - invalid_request
       - server_error
       - temporarily_unavailable

@@ -110,10 +110,14 @@ pub struct IssuedDeviceCode {
 pub enum DeviceTokenPoll {
     Authorized(IssuedSession),
     Pending,
-    SlowDown { interval_secs: i64 },
+    SlowDown {
+        interval_secs: i64,
+    },
     Expired,
     Consumed,
     Unknown,
+    /// Permanent refusal: the approver lost access. Not a storage failure.
+    Denied,
 }
 
 #[derive(Debug)]
@@ -276,6 +280,8 @@ impl AuthService {
 
     /// Marks `user_code` approved by `user_id` for one of their tenants. No
     /// session is minted until the device next polls.
+    /// `approver_session_expires_at` is the expiry of the browser session
+    /// that signed the approval; the minted CLI session is capped at it.
     ///
     /// # Errors
     ///
@@ -286,6 +292,7 @@ impl AuthService {
         user_id: Uuid,
         tenant_slug: &str,
         user_code: &str,
+        approver_session_expires_at: DateTime<Utc>,
     ) -> Result<(), AuthError> {
         let tenants = self.identity_store.list_user_tenants(user_id).await?;
         let tenant = tenants
@@ -295,7 +302,13 @@ impl AuthService {
         let user_code = user_code.trim().to_ascii_uppercase();
         let approved = self
             .identity_store
-            .authorize_device_code(&user_code, user_id, tenant.tenant_id, self.clock.now())
+            .authorize_device_code(
+                &user_code,
+                user_id,
+                tenant.tenant_id,
+                approver_session_expires_at,
+                self.clock.now(),
+            )
             .await?;
         if approved {
             Ok(())
@@ -334,9 +347,13 @@ impl AuthService {
             DevicePoll::Consumed => DeviceTokenPoll::Consumed,
             DevicePoll::Pending => DeviceTokenPoll::Pending,
             DevicePoll::SlowDown { interval_secs } => DeviceTokenPoll::SlowDown { interval_secs },
-            DevicePoll::Authorized => DeviceTokenPoll::Authorized(IssuedSession {
+            DevicePoll::Denied => DeviceTokenPoll::Denied,
+            DevicePoll::Authorized { expires_at } => DeviceTokenPoll::Authorized(IssuedSession {
                 token: token.into(),
-                expires_in: SESSION_MAX_AGE_SECS,
+                // Report the persisted session's actual remaining lifetime:
+                // it may be capped below the full session age at the
+                // approving session's expiry.
+                expires_in: u32::try_from((expires_at - now).num_seconds()).unwrap_or(0),
             }),
         })
     }

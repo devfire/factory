@@ -28,13 +28,25 @@ async fn authorized_device_code_cannot_be_reassigned() {
     let (first_user, first_tenant) = (Uuid::new_v4(), Uuid::new_v4());
     assert!(
         store
-            .authorize_device_code("ABCD2345", first_user, first_tenant, now)
+            .authorize_device_code(
+                "ABCD2345",
+                first_user,
+                first_tenant,
+                now + Duration::hours(12),
+                now
+            )
             .await
             .unwrap()
     );
 
     let reassigned = store
-        .authorize_device_code("ABCD2345", Uuid::new_v4(), Uuid::new_v4(), now)
+        .authorize_device_code(
+            "ABCD2345",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            now + Duration::hours(12),
+            now,
+        )
         .await
         .unwrap();
 
@@ -70,7 +82,13 @@ async fn seed_authorized_device(
         .unwrap();
     assert!(
         store
-            .authorize_device_code(user_code, user_id, tenant_id, now)
+            .authorize_device_code(
+                user_code,
+                user_id,
+                tenant_id,
+                now + Duration::hours(12),
+                now
+            )
             .await
             .unwrap()
     );
@@ -160,7 +178,9 @@ async fn revoke_user_sessions_clears_pending_device_codes() {
             .poll_device_code(&personal_dev, &pers_tok, now)
             .await
             .unwrap(),
-        DevicePoll::Authorized
+        DevicePoll::Authorized {
+            expires_at: now + Duration::hours(12)
+        }
     );
     let resolved = store
         .resolve_session(&pers_tok.token_sha256, now)
@@ -170,6 +190,228 @@ async fn revoke_user_sessions_clears_pending_device_codes() {
     assert_eq!(
         (resolved.user_id, resolved.tenant_id),
         (bob.user_id, bob.personal_tenant_id)
+    );
+}
+
+/// A poll after the approver's membership row disappeared between approval
+/// and poll is a permanent refusal (`Denied`), not a storage error.
+#[tokio::test]
+async fn device_poll_denied_when_approver_loses_membership() {
+    let store = InMemoryIdentityStore::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "42".to_owned(),
+                login: "alice".to_owned(),
+                email: None,
+            },
+            &[GroupSync {
+                external_group_id: "999".to_owned(),
+                name: "acme".to_owned(),
+                role: TenantRole::Member,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+    let org = outcome
+        .memberships
+        .iter()
+        .find(|m| m.slug == "github-org-999")
+        .unwrap();
+    let hash = seed_authorized_device(
+        &store,
+        b"denied-dev",
+        "DENY2345",
+        outcome.user_id,
+        org.tenant_id,
+        now,
+    )
+    .await;
+    // Simulate the membership row being deleted after approval (a change
+    // that bypasses the sync/admin paths, which would also drop the code).
+    store
+        .inner
+        .lock()
+        .unwrap()
+        .memberships
+        .remove(&(org.tenant_id, outcome.user_id));
+    let cand = NewSession {
+        token_sha256: Sha256Hex::digest_bytes(b"denied-tok"),
+        user_id: Uuid::nil(),
+        tenant_id: Uuid::nil(),
+        kind: SessionKind::Cli,
+        expires_at: now + Duration::hours(12),
+        created_at: now,
+    };
+    assert_eq!(
+        store.poll_device_code(&hash, &cand, now).await.unwrap(),
+        DevicePoll::Denied
+    );
+    // No session was minted.
+    assert!(
+        store
+            .resolve_session(&cand.token_sha256, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The minted CLI session is capped at the approving browser session's
+/// expiry, and an approving session that has already expired by poll time
+/// is a refusal, not a stillborn session.
+#[tokio::test]
+async fn device_poll_caps_cli_session_at_approver_session_expiry() {
+    let store = InMemoryIdentityStore::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "42".to_owned(),
+                login: "alice".to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+        .unwrap();
+    let cap = now + Duration::minutes(5);
+    let hash = Sha256Hex::digest_bytes(b"cap-dev");
+    store
+        .create_device_code(&NewDeviceCode {
+            device_code_sha256: hash.clone(),
+            user_code: "CAPA2345".to_owned(),
+            expires_at: now + Duration::minutes(10),
+            created_at: now,
+            next_poll_at: now,
+            interval_secs: 5,
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .authorize_device_code(
+                "CAPA2345",
+                outcome.user_id,
+                outcome.personal_tenant_id,
+                cap,
+                now
+            )
+            .await
+            .unwrap()
+    );
+    let cand = NewSession {
+        token_sha256: Sha256Hex::digest_bytes(b"cap-tok"),
+        user_id: Uuid::nil(),
+        tenant_id: Uuid::nil(),
+        kind: SessionKind::Cli,
+        expires_at: now + Duration::hours(12),
+        created_at: now,
+    };
+    assert_eq!(
+        store.poll_device_code(&hash, &cand, now).await.unwrap(),
+        DevicePoll::Authorized { expires_at: cap }
+    );
+    let resolved = store
+        .resolve_session(&cand.token_sha256, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.expires_at, cap);
+
+    // Approving session already expired by poll time: denied.
+    let stale_hash = Sha256Hex::digest_bytes(b"stale-dev");
+    store
+        .create_device_code(&NewDeviceCode {
+            device_code_sha256: stale_hash.clone(),
+            user_code: "STAL2345".to_owned(),
+            expires_at: now + Duration::minutes(10),
+            created_at: now,
+            next_poll_at: now,
+            interval_secs: 5,
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .authorize_device_code(
+                "STAL2345",
+                outcome.user_id,
+                outcome.personal_tenant_id,
+                now - Duration::minutes(1),
+                now
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .poll_device_code(&stale_hash, &cand, now)
+            .await
+            .unwrap(),
+        DevicePoll::Denied
+    );
+}
+
+/// A login that prunes a stale group membership also drops the user's
+/// unredeemed device approvals for that tenant.
+#[tokio::test]
+async fn sync_login_pruning_membership_deletes_approved_device_code() {
+    let store = InMemoryIdentityStore::new();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 12, 0, 0).unwrap();
+    let identity = ExternalIdentity {
+        subject: "42".to_owned(),
+        login: "alice".to_owned(),
+        email: None,
+    };
+    let outcome = store
+        .sync_login(
+            "github",
+            &identity,
+            &[GroupSync {
+                external_group_id: "999".to_owned(),
+                name: "acme".to_owned(),
+                role: TenantRole::Member,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+    let org = outcome
+        .memberships
+        .iter()
+        .find(|m| m.slug == "github-org-999")
+        .unwrap();
+    let hash = seed_authorized_device(
+        &store,
+        b"prune-dev",
+        "PRUN2345",
+        outcome.user_id,
+        org.tenant_id,
+        now,
+    )
+    .await;
+    // Second login without the group: the membership is pruned.
+    store
+        .sync_login("github", &identity, &[], now)
+        .await
+        .unwrap();
+    let cand = NewSession {
+        token_sha256: Sha256Hex::digest_bytes(b"prune-tok"),
+        user_id: Uuid::nil(),
+        tenant_id: Uuid::nil(),
+        kind: SessionKind::Cli,
+        expires_at: now + Duration::hours(12),
+        created_at: now,
+    };
+    assert_eq!(
+        store.poll_device_code(&hash, &cand, now).await.unwrap(),
+        DevicePoll::Unknown
     );
 }
 

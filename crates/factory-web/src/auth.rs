@@ -11,7 +11,9 @@ use factory_api::auth_service::{AuthError, AuthService, IssuedSession, mint_sess
 use factory_api::dto::TenantSwitchRequest;
 use factory_api::error::ApiError;
 use factory_api::handlers::ApiJson;
-use factory_core::identity::{AuthContext, IdentityProvider, IdentityStore, SessionKind};
+use factory_core::identity::{
+    AuthContext, IdentityProvider, IdentityStore, ResolvedSession, SessionKind,
+};
 use factory_core::ports::Clock;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -344,13 +346,15 @@ pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
     cookie_named(headers, SESSION_COOKIE)
 }
 
-/// Resolves the browser session cookie to an [`AuthContext`] plus the CSRF
-/// seed (the session token hash hex). Cookie-only: `/ui/*` never accepts
-/// Bearer/Basic headers, and `/v1/*` never accepts cookies.
-pub(crate) async fn authenticate_request(
+/// Resolves the browser session cookie to the full [`ResolvedSession`]
+/// plus the CSRF seed (the session token hash hex). Cookie-only: `/ui/*`
+/// never accepts Bearer/Basic headers, and `/v1/*` never accepts cookies.
+/// Callers that need the session's expiry (device approval, which caps
+/// the minted CLI session at it) use this directly.
+pub(crate) async fn authenticate_request_full(
     headers: &HeaderMap,
     auth: &AuthState,
-) -> Result<Option<(AuthContext, String)>, factory_core::error::IdentityStoreError> {
+) -> Result<Option<(ResolvedSession, String)>, factory_core::error::IdentityStoreError> {
     let Some(session_id) = cookie_session_id(headers) else {
         return Ok(None);
     };
@@ -363,8 +367,19 @@ pub(crate) async fn authenticate_request(
     else {
         return Ok(None);
     };
-    Ok((record.kind == SessionKind::Browser)
-        .then(|| (record.context(), token_sha256.as_str().to_owned())))
+    Ok((record.kind == SessionKind::Browser).then(|| (record, token_sha256.as_str().to_owned())))
+}
+
+/// Resolves the browser session cookie to an [`AuthContext`] plus the CSRF
+/// seed (the session token hash hex). Cookie-only: `/ui/*` never accepts
+/// Bearer/Basic headers, and `/v1/*` never accepts cookies.
+pub(crate) async fn authenticate_request(
+    headers: &HeaderMap,
+    auth: &AuthState,
+) -> Result<Option<(AuthContext, String)>, factory_core::error::IdentityStoreError> {
+    Ok(authenticate_request_full(headers, auth)
+        .await?
+        .map(|(record, seed)| (record.context(), seed)))
 }
 
 /// A session-store outage is not a sign-out: answer 503 so page fetches

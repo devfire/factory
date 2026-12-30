@@ -104,6 +104,11 @@ async fn poll_for_token(
             DeviceTokenOutcome::InvalidGrant => {
                 anyhow::bail!("device code rejected; run `factory login` again");
             }
+            DeviceTokenOutcome::Denied => {
+                anyhow::bail!(
+                    "device login denied: the approver no longer has access; run `factory login` again"
+                );
+            }
             DeviceTokenOutcome::Temporary => {
                 interval = wait_duration(
                     i64::try_from(interval.as_secs().saturating_mul(2).saturating_add(5))
@@ -147,6 +152,19 @@ mod tests {
         .unwrap();
         assert_eq!(token.expose_secret(), "t");
         assert_eq!(calls, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn denied_poll_stops_polling_immediately() {
+        let mut calls = 0;
+        let err = poll_for_token(600, 1, async || {
+            calls += 1;
+            Ok(DeviceTokenOutcome::Denied)
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("denied"), "{err}");
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test(start_paused = true)]

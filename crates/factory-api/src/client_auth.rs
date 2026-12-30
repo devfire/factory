@@ -44,6 +44,8 @@ pub enum DeviceTokenOutcome {
     Expired,
     Consumed,
     InvalidGrant,
+    /// Permanent refusal: the approver lost access. Stop polling.
+    Denied,
     /// The server or a proxy failed temporarily (RFC 8628
     /// `temporarily_unavailable`/`server_error`, a 502/503/504 page, or a
     /// connect/timeout error). Keep polling with a longer interval.
@@ -117,6 +119,7 @@ impl FactoryClient {
                 DeviceErrorCode::ExpiredToken => return Ok(DeviceTokenOutcome::Expired),
                 DeviceErrorCode::Consumed => return Ok(DeviceTokenOutcome::Consumed),
                 DeviceErrorCode::InvalidGrant => return Ok(DeviceTokenOutcome::InvalidGrant),
+                DeviceErrorCode::AccessDenied => return Ok(DeviceTokenOutcome::Denied),
                 DeviceErrorCode::ServerError | DeviceErrorCode::TemporarilyUnavailable => {
                     return Ok(DeviceTokenOutcome::Temporary);
                 }

@@ -324,10 +324,20 @@ pub struct DeviceCodeInfo {
     pub consumed_at: Option<DateTime<Utc>>,
     pub user_id: Option<Uuid>,
     pub tenant_id: Option<Uuid>,
+    /// Expiry of the browser session that approved the code. The minted
+    /// CLI session never outlives it: membership is only re-synced at
+    /// login, and the approving session's lifetime bounds that staleness.
+    /// `None` until approval (or for codes approved before this was
+    /// recorded).
+    pub approver_session_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Result of one device-token poll. `Authorized` means the accompanying
-/// [`NewSession`] was persisted and the code marked consumed atomically.
+/// [`NewSession`] was persisted and the code marked consumed atomically;
+/// `expires_at` is the persisted session's expiry (the candidate's,
+/// capped at the approving session's). `Denied` is a permanent refusal —
+/// the approver is no longer a member, is disabled, or is gone — and is
+/// distinct from a storage failure so callers stop polling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevicePoll {
     Unknown,
@@ -335,7 +345,8 @@ pub enum DevicePoll {
     Consumed,
     Pending,
     SlowDown { interval_secs: i64 },
-    Authorized,
+    Authorized { expires_at: DateTime<Utc> },
+    Denied,
 }
 
 /// Persistence port for users, tenants, sessions, and OAuth transients.
@@ -402,20 +413,26 @@ pub trait IdentityStore: crate::identity_admin::IdentityAdminStore {
         user_code: &str,
     ) -> Result<Option<DeviceCodeInfo>, IdentityStoreError>;
 
-    /// Marks a device code authorized by (user, tenant). False if the code is
-    /// unknown, expired, already authorized, or already consumed: the first
-    /// approval wins.
+    /// Marks a device code authorized by (user, tenant), recording the
+    /// approving browser session's expiry so the minted CLI session can be
+    /// capped at it. False if the code is unknown, expired, already
+    /// authorized, or already consumed: the first approval wins.
     async fn authorize_device_code(
         &self,
         user_code: &str,
         user_id: Uuid,
         tenant_id: Uuid,
+        approver_session_expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, IdentityStoreError>;
 
     /// Polls a device code. On `Authorized`, persists `new_session` (with the
-    /// tenant recorded at approval time) and marks the code consumed, in one
-    /// transaction. Early polls advance `next_poll_at` and double the interval.
+    /// tenant recorded at approval time, capped at the approving session's
+    /// expiry) and marks the code consumed, in one transaction. Returns
+    /// `Denied` — not an error — when the approver no longer holds a
+    /// membership, is disabled, or is gone: a permanent refusal callers must
+    /// not treat as temporary. Early polls advance `next_poll_at` and
+    /// double the interval.
     async fn poll_device_code(
         &self,
         device_code_sha256: &Sha256Hex,

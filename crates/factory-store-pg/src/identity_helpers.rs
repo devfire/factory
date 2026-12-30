@@ -86,6 +86,7 @@ pub(crate) struct DeviceCodeRow {
     pub(crate) consumed_at: Option<DateTime<Utc>>,
     pub(crate) user_id: Option<Uuid>,
     pub(crate) tenant_id: Option<Uuid>,
+    pub(crate) approver_session_expires_at: Option<DateTime<Utc>>,
 }
 
 /// Serializes changes to one identity until the transaction ends.
@@ -349,6 +350,22 @@ pub(crate) async fn revoke_and_prune_stale_group_memberships(
     .bind(provider)
     .bind(wanted)
     .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
+    // Drop unredeemed approvals for the tenants being left too: the
+    // approver lost access, so a later poll must not mint a session.
+    sqlx::query(
+        "DELETE FROM oauth_device_codes \
+             WHERE user_id = $1 AND consumed_at IS NULL AND tenant_id IN ( \
+                 SELECT id FROM tenants \
+                 WHERE kind = 'group' AND source_provider = $2 \
+                   AND NOT (source_external_group_id = ANY($3::text[])) \
+             )",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .bind(wanted)
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;

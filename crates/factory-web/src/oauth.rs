@@ -13,8 +13,9 @@ use serde::Deserialize;
 
 use crate::auth::{
     AUTH_REQUEST_TTL_SECS, AuthState, append_cookie, authenticate_request,
-    clear_state_cookie_value, csrf_token_for, render_login, safe_next, session_store_unavailable,
-    start_session, state_cookie_value, tokens_match, verify_state_cookie,
+    authenticate_request_full, clear_state_cookie_value, csrf_token_for, render_login, safe_next,
+    session_store_unavailable, start_session, state_cookie_value, tokens_match,
+    verify_state_cookie,
 };
 use crate::origin::{MaybeConnectInfo, connect_peer};
 use factory_api::auth::hash_session_token;
@@ -285,19 +286,25 @@ pub async fn device_approve(
     headers: HeaderMap,
     Form(form): Form<DeviceApproveForm>,
 ) -> Response {
-    let resolved = match authenticate_request(&headers, &auth).await {
+    let resolved = match authenticate_request_full(&headers, &auth).await {
         Ok(resolved) => resolved,
         Err(err) => return session_store_unavailable(&err),
     };
-    let Some((context, seed)) = resolved else {
+    let Some((record, seed)) = resolved else {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };
+    let context = record.context();
     if !tokens_match(&csrf_token_for(&seed), &form.csrf_token) {
         return (StatusCode::FORBIDDEN, "CSRF validation failed.").into_response();
     }
     match auth
         .service()
-        .authorize_device_code(context.user_id, &form.tenant, &form.user_code)
+        .authorize_device_code(
+            context.user_id,
+            &form.tenant,
+            &form.user_code,
+            record.expires_at,
+        )
         .await
     {
         Ok(()) => match DeviceApprovedTemplate.render() {

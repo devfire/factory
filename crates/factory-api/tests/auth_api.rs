@@ -114,6 +114,7 @@ async fn device_flow_runs_on_the_standalone_router() {
             alice_id(&state).await,
             "github-user-111",
             code["user_code"].as_str().unwrap(),
+            fixed_now() + chrono::Duration::hours(12),
         )
         .await
         .unwrap();
@@ -122,7 +123,10 @@ async fn device_flow_runs_on_the_standalone_router() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(body["token_type"], "Bearer");
-    assert_eq!(body["expires_in"], 43_200);
+    // The approving session signed in at `fixed_now` with 12h left; the
+    // CLI session is capped at its expiry, so 10 elapsed seconds are not
+    // re-granted (#527).
+    assert_eq!(body["expires_in"], 43_190);
     let token = body["access_token"].as_str().unwrap();
     assert_eq!(me(&router, token).await, StatusCode::OK);
 
@@ -142,6 +146,7 @@ async fn device_code_approval_is_scoped_to_the_approvers_tenants() {
             alice_id(&state).await,
             "github-user-222",
             code["user_code"].as_str().unwrap(),
+            fixed_now() + chrono::Duration::hours(12),
         )
         .await
         .unwrap_err();
@@ -490,4 +495,73 @@ async fn tenant_switch_rotates_within_the_callers_tenants_only() {
     assert_eq!(rotated.tenant_id, other.tenant_id);
     assert_eq!(rotated.expires_at, expires_at);
     assert_eq!(me(&router, BOB_TOKEN).await, StatusCode::UNAUTHORIZED);
+}
+
+/// #526: approving a code and then losing the membership before the next
+/// poll is a permanent refusal (`400 access_denied`), never a `500`.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn device_poll_after_membership_loss_is_access_denied(pool: sqlx::PgPool) {
+    let store = common::pg_store(pool.clone());
+    let state = common::api_state_pg(store.clone(), false).await;
+    let router = common::build_router(state.clone());
+    let (status, _, code) = new_code(&router, "203.0.113.1").await;
+    assert_eq!(status, StatusCode::OK, "{code}");
+    let alice = alice_id(&state).await;
+    state
+        .auth_service()
+        .authorize_device_code(
+            alice,
+            "github-user-111",
+            code["user_code"].as_str().unwrap(),
+            fixed_now() + chrono::Duration::hours(12),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM tenant_memberships \
+         WHERE user_id = $1 AND tenant_id IN (SELECT id FROM tenants WHERE slug = 'github-user-111')",
+    )
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, _, body) = poll(&router, &code["device_code"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({ "error": "access_denied" }));
+}
+
+/// #527: a CLI session minted from a device approval never outlives the
+/// approving browser session, and `expires_in` reports the capped lifetime.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn device_session_is_capped_at_approver_session_expiry(pool: sqlx::PgPool) {
+    let store = common::pg_store(pool.clone());
+    let state = common::api_state_pg(store.clone(), false).await;
+    let router = common::build_router(state.clone());
+    let (status, _, code) = new_code(&router, "203.0.113.1").await;
+    assert_eq!(status, StatusCode::OK, "{code}");
+    state
+        .auth_service()
+        .authorize_device_code(
+            alice_id(&state).await,
+            "github-user-111",
+            code["user_code"].as_str().unwrap(),
+            fixed_now() + chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap();
+    let (status, _, body) = poll(&router, &code["device_code"]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["expires_in"], 300);
+    let token = body["access_token"].as_str().unwrap();
+    let resolved = state
+        .browser_login()
+        .identity_store
+        .resolve_session(&hash_session_token(token), fixed_now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.expires_at,
+        fixed_now() + chrono::Duration::minutes(5)
+    );
 }
