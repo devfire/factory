@@ -1,7 +1,7 @@
 //! Bedrock federation materialization (issue #52 Phase 3): at
 //! grant-mint time, call `sts:AssumeRole` with the deployment's AWS
 //! identity + the connection's non-secret config (`role_arn`,
-//! `external_id`) for a ~15-minute credential. No caching — every task
+//! `external_id`) for a 1-hour credential. No caching — every task
 //! re-assumes, so revocation (disable/disconnect/unbind, or removing
 //! the trust) is effective at the next grant on every worker pod.
 //! The minted credentials live only in the task's grant (`SigV4`) and
@@ -27,8 +27,13 @@ const STS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// STS XML responses are a few hundred bytes; cap at 64 KiB so a
 /// misbehaving/compromised endpoint cannot buffer unbounded memory.
 const MAX_STS_RESPONSE_BYTES: usize = 64 * 1024;
-/// 15 minutes: covers a task grant without minting long-lived material.
-const ASSUME_ROLE_DURATION_SECS: u32 = 900;
+/// 1 hour (the role-session maximum): the default step timeout is 15
+/// minutes and starts only after the rest of pre-flight (repository
+/// grant, skills, MCP token refresh, which can wait ~32 s per server),
+/// so a 900 s session could expire before the step deadline. 3600 s
+/// covers a full step with pre-flight headroom without minting
+/// long-lived material (role chaining permits it too).
+const ASSUME_ROLE_DURATION_SECS: u32 = 3600;
 
 fn failed(reason: String) -> CredentialResolveError {
     CredentialResolveError::Failed { reason }
@@ -406,6 +411,7 @@ mod tests {
         let req = requests.first().expect("one STS POST");
         let body = String::from_utf8(req.body.clone()).unwrap();
         assert!(body.contains("Action=AssumeRole"), "{body}");
+        assert!(body.contains("DurationSeconds=3600"), "{body}");
         assert!(
             body.contains("ExternalId=factory-tenant-conn-secret1234"),
             "{body}"

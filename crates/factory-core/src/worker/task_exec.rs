@@ -68,11 +68,13 @@ async fn finish_failed_attempt(
 
 /// Tenant LLM credential resolution stage: decrypts bound rows into the
 /// request and clamps the `OmpYolo` budget to the smallest in-scope
-/// remaining spend ceiling. Returns the launch error, if any; the caller
-/// funnels it through the same harness-error path as other pre-flight.
+/// remaining spend ceiling (and reserves it for the attempt, issue
+/// #524). Returns the launch error, if any; the caller funnels it
+/// through the same harness-error path as other pre-flight.
 async fn resolve_llm_credential_error(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
+    attempt: &TaskAttempt,
     req: &mut crate::model::HarnessRequest,
 ) -> Result<(), HarnessError> {
     match (&deps.llm, &req.command) {
@@ -81,14 +83,18 @@ async fn resolve_llm_credential_error(
             HarnessCommand::OmpYolo {
                 model,
                 llm_provider_ref,
+                max_cost_usd,
                 ..
             },
         ) => {
+            let max_cost_usd = *max_cost_usd;
             let (offers, clamp) = super::llm_credentials::resolve_task_credentials(
                 llm,
+                attempt.id,
                 claimed,
                 Some(model),
                 llm_provider_ref.as_deref(),
+                Some(max_cost_usd),
                 deps.clock.now(),
             )
             .await?;
@@ -136,7 +142,7 @@ async fn run_preflight(
     req: &mut crate::model::HarnessRequest,
     step_timeout: Duration,
 ) -> Result<(), HarnessError> {
-    resolve_llm_credential_error(deps, claimed, req).await?;
+    resolve_llm_credential_error(deps, claimed, attempt, req).await?;
     resolve_repository_grant(deps, claimed, req).await?;
     resolve_and_record_task_skills(deps, claimed, attempt, req).await?;
     super::mcp_credentials::resolve_and_record_task_mcp_servers(
@@ -210,7 +216,8 @@ pub(super) async fn execute_dsl_task_state(
         exec_cancel.clone(),
         &deps.events,
     );
-    let step_timeout = effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
+    let mut step_timeout =
+        effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
     if step_timeout.is_zero() {
         let lease_lost = finish_failed_attempt(
             deps,
@@ -324,6 +331,41 @@ pub(super) async fn execute_dsl_task_state(
         .await
         .err();
 
+    if preflight_error.is_some() {
+        // No spend is recorded on this path, so the step-start spend
+        // reservation (issue #524) would never be settled here — the
+        // sweep is only a backstop. The LLM stage may have succeeded
+        // before a later pre-flight stage failed.
+        if let Some(llm) = &deps.llm {
+            llm.release_reservations(attempt.id, deps.clock.now()).await;
+        }
+    } else if let Some(expires_at) =
+        super::llm_credentials::min_federated_expiry(&req.llm_credentials)
+    {
+        // A federated credential is assumed up-front (in pre-flight
+        // above) but the step clock starts now, so the session can run
+        // out before the step deadline (issue #525). Cap the step at
+        // the earliest credential expiry, as the MCP path warns for
+        // tokens that expire before the step timeout.
+        let remaining = match expires_at.signed_duration_since(deps.clock.now()).to_std() {
+            Ok(remaining) if !remaining.is_zero() => remaining,
+            _ => Duration::ZERO,
+        };
+        if remaining < step_timeout {
+            warn!(
+                run_id = %run_id,
+                task_id = %task_id,
+                remaining_secs = remaining.as_secs(),
+                step_timeout_secs = step_timeout.as_secs(),
+                "federated LLM credential expires before step deadline; shortening step to credential expiry"
+            );
+            step_timeout = remaining;
+            if let HarnessCommand::OmpYolo { max_time, .. } = &mut req.command {
+                *max_time = (*max_time).min(step_timeout);
+            }
+        }
+    }
+
     info!(
         run_id = %run_id,
         task_id = %task_id,
@@ -371,6 +413,13 @@ pub(super) async fn execute_dsl_task_state(
         // spend of a cancelled step entirely (#454). Flushes still run
         // while the attempt holds the lease, even if debiting failed.
         let spend_res = record_spend(deps, &attempt, &executed).await;
+        // The recorded spend (in the PG store) already settled the
+        // reservation in the same transaction; settle again so any
+        // store without that atomicity (and as a belt-and-braces
+        // idempotent no-op otherwise) never leaks it (issue #524).
+        if let Some(llm) = &deps.llm {
+            llm.release_reservations(attempt.id, deps.clock.now()).await;
+        }
         // A pull request the harness created exists even if the run was
         // cancelled in the meantime: record its URL unfenced, like
         // spend, before the lease check below discards the outcome.

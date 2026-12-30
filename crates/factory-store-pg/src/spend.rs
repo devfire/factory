@@ -113,6 +113,18 @@ impl PgStore {
             .await
             .map_err(map_sqlx_err)?;
         }
+        // The recorded spend takes over from the step-start reservation
+        // (issue #524): freeing it in the same transaction avoids a
+        // window where both spent and reserved count against the ceiling.
+        sqlx::query(
+            "UPDATE llm_spend_reservations SET settled_at = $1 \
+             WHERE attempt_id = $2 AND settled_at IS NULL",
+        )
+        .bind(now)
+        .bind(attempt_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
 
         tx.commit().await.map_err(|e| map_sqlx_err(e).into())
     }

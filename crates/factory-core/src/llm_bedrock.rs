@@ -4,7 +4,7 @@
 //! Factory-generated `external_id`) in `config_json` — zero long-lived
 //! secret in Postgres. At grant-mint time the worker calls
 //! `sts:AssumeRole` with the deployment's own AWS identity plus that
-//! `external_id`, yielding a ~15-minute credential that materializes
+//! `external_id`, yielding a 1-hour credential that materializes
 //! into the task's grant (never cached, never persisted). The proxy
 //! then presents it to Bedrock Runtime's OpenAI-compatible endpoint,
 //! SigV4-signed per request.

@@ -27,6 +27,7 @@ impl PgStore {
         let mut report = SweepReport::default();
 
         self.reclaim_expired_leases(now, limit, &mut report).await?;
+        self.settle_orphaned_reservations(now).await?;
         self.promote_due_retries(now, limit, &mut report).await?;
         self.expire_pending_approvals(now, limit, &mut report)
             .await?;
@@ -63,6 +64,23 @@ impl PgStore {
         .await
         .map_err(map_sqlx_err)?;
         Ok(due_in(millis))
+    }
+
+    /// Releases spend-ceiling reservations whose attempt is no longer
+    /// running (issue #524): lease reclaim, worker crash, or pre-flight
+    /// failure that never recorded spend. The backstop behind the
+    /// worker's own settle calls; indexed by the partial indexes.
+    async fn settle_orphaned_reservations(&self, now: DateTime<Utc>) -> Result<(), RunStoreError> {
+        sqlx::query(
+            "UPDATE llm_spend_reservations SET settled_at = $1 \
+             WHERE settled_at IS NULL \
+             AND attempt_id IN (SELECT id FROM task_attempts WHERE status <> 'running')",
+        )
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
     }
 
     /// 1. Reclaim expired running leases (`SKIP LOCKED` across active-active replicas),

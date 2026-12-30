@@ -531,6 +531,22 @@ impl LlmProviderStore for FakeLlmStore {
     ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError> {
         unimplemented!()
     }
+    async fn reserve_spend(
+        &self,
+        _: factory_core::ids::AttemptId,
+        _: Uuid,
+        _: i64,
+        _: DateTime<Utc>,
+    ) -> Result<i64, LlmProviderStoreError> {
+        unimplemented!()
+    }
+    async fn settle_spend_reservations(
+        &self,
+        _: factory_core::ids::AttemptId,
+        _: DateTime<Utc>,
+    ) -> Result<(), LlmProviderStoreError> {
+        unimplemented!()
+    }
 }
 
 struct FakeWorkflowStore {

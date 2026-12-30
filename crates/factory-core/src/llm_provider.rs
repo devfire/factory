@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::error::LlmProviderStoreError;
 use crate::identity::AuthContext;
-use crate::ids::Sha256Hex;
+use crate::ids::{AttemptId, Sha256Hex};
 
 pub use crate::llm_enrollment::{
     CredentialMaterial, CredentialResolveError, CredentialSource, LlmEnrollmentRegistry,
@@ -340,4 +340,41 @@ pub trait LlmProviderStore: Send + Sync + 'static {
         workflow_id: Option<Uuid>,
         run_id: Uuid,
     ) -> Result<Vec<LlmProviderConnection>, LlmProviderStoreError>;
+
+    /// Atomically reserves up to `amount_micros` of the connection's
+    /// remaining spend ceiling (`spend_ceiling - spent - active
+    /// reservations`) for `attempt_id` (issue #524). Returns the amount
+    /// actually reserved (`0` when the ceiling is already exhausted;
+    /// `amount_micros` unchanged when the connection has no ceiling —
+    /// nothing to protect). Idempotent per `(attempt_id, connection_id)`:
+    /// re-reserving returns the already-reserved amount without
+    /// double-counting. Concurrent reservations on one connection
+    /// serialize on its row lock, so parallel steps can never reserve
+    /// more than the ceiling minus recorded spend.
+    /// Worker-plane, tenant-agnostic: the connection id is a globally
+    /// unique PK and the caller is trusted.
+    ///
+    /// # Errors
+    /// [`LlmProviderStoreError::LlmProviderNotFound`] for an unknown
+    /// connection; storage failures propagate (transient when the
+    /// backend is unhealthy, so the caller can schedule a retry).
+    async fn reserve_spend(
+        &self,
+        attempt_id: AttemptId,
+        connection_id: Uuid,
+        amount_micros: i64,
+        now: DateTime<Utc>,
+    ) -> Result<i64, LlmProviderStoreError>;
+
+    /// Settles (releases) every active spend reservation of `attempt_id`:
+    /// the recorded spend takes over as the ceiling accounting and the
+    /// reserved amount is freed. Idempotent; also called by the
+    /// maintenance sweep for attempts that are no longer running
+    /// (lease reclaim, worker crash, pre-flight failure that never
+    /// recorded spend).
+    async fn settle_spend_reservations(
+        &self,
+        attempt_id: AttemptId,
+        now: DateTime<Utc>,
+    ) -> Result<(), LlmProviderStoreError>;
 }

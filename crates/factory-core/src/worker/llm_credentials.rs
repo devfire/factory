@@ -14,8 +14,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 use crate::error::HarnessError;
+use crate::ids::AttemptId;
 use crate::llm_crypto::SecretDecryptionRing;
-use crate::llm_enrollment::{CredentialSource, StoredSecretCredentialSource};
+use crate::llm_enrollment::{CredentialMaterial, CredentialSource, StoredSecretCredentialSource};
 use crate::llm_provider::{LlmProviderConnection, LlmProviderStore};
 use crate::model::{ClaimedTask, CostUsd, LlmCredentialOffer};
 
@@ -43,6 +44,17 @@ impl LlmExecutionDeps {
                 federated,
             }),
         }
+    }
+
+    /// Releases (settles) the spend-ceiling reservations taken for
+    /// `attempt_id` (issue #524). Best-effort at the call sites that
+    /// matter — pre-flight failure, post-spend cleanup — with the
+    /// maintenance sweep settling anything left behind once the
+    /// attempt is no longer running.
+    pub(super) async fn release_reservations(&self, attempt_id: AttemptId, now: DateTime<Utc>) {
+        // Best-effort: the sweep settles anything left behind once the
+        // attempt is no longer running, so a failed settle is not fatal.
+        drop(self.store.settle_spend_reservations(attempt_id, now).await);
     }
 }
 
@@ -92,6 +104,21 @@ fn retryable(message: String) -> HarnessError {
 fn ceiling_remaining_micros(conn: &LlmProviderConnection) -> Option<i64> {
     conn.spend_ceiling_micros_usd
         .map(|ceiling| ceiling - conn.spent_micros_usd)
+}
+
+/// Earliest expiry among the federated (STS-assumed) offers of a grant,
+/// if any (issue #525). Stored-secret offers never expire here. The
+/// caller caps the step deadline at this instant so a step can never
+/// outlive the credentials it was issued with, even when pre-flight
+/// consumed part of the session before the step clock started.
+pub(super) fn min_federated_expiry(offers: &[LlmCredentialOffer]) -> Option<DateTime<Utc>> {
+    offers
+        .iter()
+        .filter_map(|offer| match &offer.material {
+            CredentialMaterial::Federated(federated) => Some(federated.expires_at),
+            CredentialMaterial::ApiKey(_) => None,
+        })
+        .min()
 }
 
 /// Usable rows (enabled, unexpired, ceiling not exhausted) plus the grant
@@ -201,17 +228,30 @@ fn plan<'a>(
 /// Loads, filters, and decrypts the tenant credentials for one task.
 /// Returns the offers plus the spend-ceiling budget clamp, if any.
 ///
+/// On success the clamp is also reserved against every in-scope
+/// ceiling-bearing connection for `attempt_id` (issue #524): parallel
+/// steps sharing one connection then partition the ceiling instead of
+/// each spending the whole remainder. The reservation is settled when
+/// the attempt's spend is recorded, on pre-flight failure, or by the
+/// maintenance sweep once the attempt is no longer running. The
+/// returned clamp is the smallest amount actually reserved (further
+/// clamped by `budget`, the step's own `max_cost_usd`, when given).
+///
 /// # Errors
 /// [`HarnessError`] when the load fails or any usable bound credential
-/// cannot be materialized. Transient failures (DB backend errors,
-/// STS transport/timeout/429/5xx) are retryable; decrypt failures and
-/// config errors fail closed (non-retryable) rather than silently
+/// cannot be materialized, or when the ceiling is already exhausted by
+/// spend plus other active reservations. Transient failures (DB
+/// backend errors, STS transport/timeout/429/5xx) are retryable;
+/// decrypt failures, config errors, and a ceiling exhausted by other
+/// running steps fail closed (non-retryable) rather than silently
 /// dropping a provider.
 pub(super) async fn resolve_task_credentials(
     deps: &LlmExecutionDeps,
+    attempt_id: AttemptId,
     claimed: &ClaimedTask,
     model: Option<&str>,
     provider_ref: Option<&str>,
+    budget: Option<CostUsd>,
     now: DateTime<Utc>,
 ) -> Result<(Vec<LlmCredentialOffer>, Option<CostUsd>), HarnessError> {
     let rows = deps
@@ -230,7 +270,7 @@ pub(super) async fn resolve_task_credentials(
         })?;
     let (usable, clamp) = plan(&rows, model, provider_ref, now).map_err(non_retryable)?;
     let mut offers = Vec::with_capacity(usable.len());
-    for conn in usable {
+    for conn in usable.iter().copied() {
         let resolved = deps.source.resolve(conn).await.map_err(|err| {
             let message = format!(
                 "llm credential for connection {} could not be resolved: {err}",
@@ -251,7 +291,70 @@ pub(super) async fn resolve_task_credentials(
             material: resolved.material,
         });
     }
+    let clamp = reserve_clamp(deps, attempt_id, &usable, clamp, budget, now).await?;
     Ok((offers, clamp))
+}
+
+/// Reserves the budget clamp against every in-scope ceiling-bearing
+/// connection for `attempt_id` (issue #524). Returns the smallest
+/// reserved amount as the effective clamp, or `None` when no in-scope
+/// connection carries a ceiling. A connection that cannot reserve even
+/// one micro (ceiling exhausted by recorded spend plus other steps'
+/// active reservations) fails closed non-retryably, as an exhausted
+/// connection does in [`plan`]. Any reservations made by this call are
+/// released before the error returns.
+async fn reserve_clamp(
+    deps: &LlmExecutionDeps,
+    attempt_id: AttemptId,
+    usable: &[&LlmProviderConnection],
+    clamp: Option<CostUsd>,
+    budget: Option<CostUsd>,
+    now: DateTime<Utc>,
+) -> Result<Option<CostUsd>, HarnessError> {
+    let Some(clamp) = clamp else {
+        return Ok(None);
+    };
+    let mut desired = clamp.as_micros();
+    if let Some(budget) = budget {
+        desired = desired.min(budget.as_micros());
+    }
+    if desired <= 0 {
+        return Ok(None);
+    }
+    let mut effective: Option<i64> = None;
+    for conn in usable
+        .iter()
+        .filter(|conn| conn.spend_ceiling_micros_usd.is_some())
+    {
+        let reserved = deps
+            .store
+            .reserve_spend(attempt_id, conn.id, desired, now)
+            .await;
+        let reserved = match reserved {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                deps.release_reservations(attempt_id, now).await;
+                return Err(HarnessError::launch_failed(
+                    format!(
+                        "spend-ceiling reservation for connection {} failed: {err}",
+                        conn.id
+                    ),
+                    err.is_transient(),
+                ));
+            }
+        };
+        if reserved <= 0 {
+            deps.release_reservations(attempt_id, now).await;
+            return Err(non_retryable(format!(
+                "spend ceiling exhausted for connection {} (recorded spend plus other running steps fill it); refusing to bill deployment-global env keys",
+                conn.id
+            )));
+        }
+        effective = Some(effective.map_or(reserved, |current: i64| current.min(reserved)));
+    }
+    Ok(effective
+        .and_then(|micros| CostUsd::try_from_micros(micros).ok())
+        .filter(|clamp| !clamp.is_zero()))
 }
 
 #[cfg(test)]
@@ -406,6 +509,349 @@ mod tests {
         assert_eq!(
             scoped.first().map(|conn| conn.kind.as_str()),
             Some("openrouter")
+        );
+    }
+
+    // --- Spend-ceiling reservations (issue #524) and federated expiry
+    // --- caps (issue #525), exercised through `resolve_task_credentials`
+    // --- with in-memory fakes that mirror the store semantics.
+
+    struct FakeSpendStore {
+        conns: Vec<LlmProviderConnection>,
+        reservations: std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid), i64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProviderStore for FakeSpendStore {
+        async fn create_llm_auth_request(
+            &self,
+            _: &crate::llm_provider::NewLlmAuthRequest,
+        ) -> Result<(), crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn consume_llm_auth_request(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &crate::ids::Sha256Hex,
+            _: DateTime<Utc>,
+        ) -> Result<
+            Option<crate::llm_provider::ConsumedLlmAuthRequest>,
+            crate::error::LlmProviderStoreError,
+        > {
+            unimplemented!()
+        }
+        async fn purge_expired_llm_auth_requests(
+            &self,
+            _: DateTime<Utc>,
+            _: u32,
+        ) -> Result<u64, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn insert_connection(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: &crate::llm_provider::NewLlmProviderConnection,
+            _: DateTime<Utc>,
+        ) -> Result<LlmProviderConnection, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn update_connection_secret(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+            _: &crate::llm_provider::ReloginSecret,
+            _: DateTime<Utc>,
+        ) -> Result<LlmProviderConnection, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn get_connection(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+        ) -> Result<Option<LlmProviderConnection>, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn list_connections(
+            &self,
+            _: &crate::identity::AuthContext,
+        ) -> Result<Vec<LlmProviderConnection>, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn patch_connection(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+            _: &crate::llm_provider::LlmProviderPatch,
+            _: DateTime<Utc>,
+        ) -> Result<LlmProviderConnection, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn delete_connection(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<bool, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn list_workflow_bindings(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+        ) -> Result<Vec<crate::llm_provider::LlmProviderBinding>, crate::error::LlmProviderStoreError>
+        {
+            unimplemented!()
+        }
+        async fn bind_workflow_llm_provider(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<crate::llm_provider::LlmProviderBinding, crate::error::LlmProviderStoreError>
+        {
+            unimplemented!()
+        }
+        async fn unbind_workflow_llm_provider(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+            _: Uuid,
+            _: DateTime<Utc>,
+        ) -> Result<bool, crate::error::LlmProviderStoreError> {
+            unimplemented!()
+        }
+        async fn replace_workflow_bindings(
+            &self,
+            _: &crate::identity::AuthContext,
+            _: Uuid,
+            _: &[Uuid],
+            _: DateTime<Utc>,
+        ) -> Result<Vec<crate::llm_provider::LlmProviderBinding>, crate::error::LlmProviderStoreError>
+        {
+            unimplemented!()
+        }
+        async fn load_execution_connections(
+            &self,
+            _: Uuid,
+            _: Option<Uuid>,
+            _: Uuid,
+        ) -> Result<Vec<LlmProviderConnection>, crate::error::LlmProviderStoreError> {
+            Ok(self.conns.clone())
+        }
+        async fn reserve_spend(
+            &self,
+            attempt_id: AttemptId,
+            connection_id: Uuid,
+            amount_micros: i64,
+            _: DateTime<Utc>,
+        ) -> Result<i64, crate::error::LlmProviderStoreError> {
+            if amount_micros <= 0 {
+                return Ok(0);
+            }
+            let conn = self
+                .conns
+                .iter()
+                .find(|conn| conn.id == connection_id)
+                .ok_or(crate::error::LlmProviderStoreError::LlmProviderNotFound(
+                    connection_id,
+                ))?;
+            let Some(ceiling) = conn.spend_ceiling_micros_usd else {
+                return Ok(amount_micros);
+            };
+            let mut reservations = self.reservations.lock().unwrap();
+            if let Some(reserved) = reservations.get(&(attempt_id.as_uuid(), connection_id)) {
+                return Ok(*reserved);
+            }
+            let active: i64 = reservations
+                .iter()
+                .filter(|((_, conn_id), _)| *conn_id == connection_id)
+                .map(|(_, amount)| *amount)
+                .sum();
+            let remaining = ceiling
+                .saturating_sub(conn.spent_micros_usd)
+                .saturating_sub(active)
+                .max(0);
+            let reserved = amount_micros.min(remaining);
+            if reserved > 0 {
+                reservations.insert((attempt_id.as_uuid(), connection_id), reserved);
+            }
+            Ok(reserved)
+        }
+        async fn settle_spend_reservations(
+            &self,
+            attempt_id: AttemptId,
+            _: DateTime<Utc>,
+        ) -> Result<(), crate::error::LlmProviderStoreError> {
+            let mut reservations = self.reservations.lock().unwrap();
+            reservations.retain(|(attempt, _), _| *attempt != attempt_id.as_uuid());
+            Ok(())
+        }
+    }
+
+    struct FakeSource;
+
+    #[async_trait::async_trait]
+    impl CredentialSource for FakeSource {
+        async fn resolve(
+            &self,
+            _conn: &LlmProviderConnection,
+        ) -> Result<
+            crate::llm_provider::ResolvedCredential,
+            crate::llm_provider::CredentialResolveError,
+        > {
+            Ok(crate::llm_provider::ResolvedCredential {
+                material: CredentialMaterial::ApiKey(secrecy::SecretString::from("test-key")),
+            })
+        }
+    }
+
+    fn deps_with_conn(ceiling: i64, spent: i64) -> LlmExecutionDeps {
+        let store = FakeSpendStore {
+            conns: vec![conn("openrouter", Some(ceiling), spent, true)],
+            reservations: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        LlmExecutionDeps {
+            store: Arc::new(store),
+            source: Arc::new(FakeSource),
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_resolves_partition_a_shared_ceiling() {
+        // Ceiling 10 USD, budget 5 USD per step: exactly two steps may
+        // reserve; the third fails closed instead of each being granted
+        // the whole remainder (issue #524).
+        let deps = deps_with_conn(10_000_000, 0);
+        let claimed = crate::test_support::test_claimed_task(now());
+        let budget = CostUsd::from_usd_whole(5);
+        let (_, clamp) = resolve_task_credentials(
+            &deps,
+            AttemptId::new(),
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            Some(budget),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamp, Some(budget));
+        let (_, clamp) = resolve_task_credentials(
+            &deps,
+            AttemptId::new(),
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            Some(budget),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamp, Some(budget));
+        let err = resolve_task_credentials(
+            &deps,
+            AttemptId::new(),
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            Some(budget),
+            now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("spend ceiling exhausted"), "{err}");
+        // Without a step budget the first step reserves the whole
+        // remainder and a second parallel resolve has nothing left.
+        let deps = deps_with_conn(10_000_000, 0);
+        let (_, clamp) = resolve_task_credentials(
+            &deps,
+            AttemptId::new(),
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamp, CostUsd::try_from_micros(10_000_000).ok());
+        let err = resolve_task_credentials(
+            &deps,
+            AttemptId::new(),
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("spend ceiling exhausted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn settling_a_reservation_frees_the_ceiling_again() {
+        // Reservation held by a step whose spend is then recorded: after
+        // settling, another step may reserve (issue #524 settle path).
+        let deps = deps_with_conn(10_000_000, 0);
+        let claimed = crate::test_support::test_claimed_task(now());
+        let first = AttemptId::new();
+        let budget = CostUsd::from_usd_whole(10);
+        let (_, clamp) = resolve_task_credentials(
+            &deps,
+            first,
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            Some(budget),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamp, Some(budget));
+        deps.release_reservations(first, now()).await;
+        let (_, clamp) = resolve_task_credentials(
+            &deps,
+            AttemptId::new(),
+            &claimed,
+            Some("openrouter/vendor/model"),
+            None,
+            Some(budget),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clamp, Some(budget));
+    }
+
+    #[test]
+    fn min_federated_expiry_picks_the_earliest_federated_offer() {
+        // Issue #525: the cap must use the earliest expiry, ignoring
+        // stored-secret offers that never expire.
+        let far = now() + chrono::Duration::hours(4);
+        let near = now() + chrono::Duration::minutes(15);
+        let federated = |expires_at: DateTime<Utc>| LlmCredentialOffer {
+            connection_id: Uuid::from_u128(9),
+            kind: LlmProviderKind::bedrock(),
+            material: CredentialMaterial::Federated(crate::llm_bedrock::FederatedCredential {
+                access_key_id: "ASIATEST".to_owned(),
+                secret_access_key: secrecy::SecretString::from("secret"),
+                session_token: None,
+                region: crate::llm_bedrock::AwsRegion::parse("us-east-1").unwrap(),
+                expires_at,
+            }),
+        };
+        let api_key = LlmCredentialOffer {
+            connection_id: Uuid::from_u128(8),
+            kind: LlmProviderKind::parse("openrouter").unwrap(),
+            material: CredentialMaterial::ApiKey(secrecy::SecretString::from("key")),
+        };
+        assert_eq!(min_federated_expiry(&[]), None);
+        assert_eq!(min_federated_expiry(std::slice::from_ref(&api_key)), None);
+        assert_eq!(
+            min_federated_expiry(&[federated(far), api_key, federated(near)]),
+            Some(near)
         );
     }
 }
