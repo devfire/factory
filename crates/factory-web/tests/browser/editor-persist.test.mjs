@@ -186,3 +186,46 @@ test('#330 §5 the editor is inert while a save is in flight', async t => {
   release();
   await page.waitFor("!document.getElementById('btnSave')");
 });
+
+const clickBannerRetry = page =>
+  page.evaluate("[...document.querySelectorAll('#wfeBanners button')].find(b => b.textContent === 'Retry')?.click()");
+const saveCount = server => server.state.requests.filter(r => r.path === '/ui/workflows/wf1/revisions').length;
+
+test('#396 re-signing into another tenant does not resume the save', async t => {
+  const { server, page } = await open(t, edit({ draftScope: 'user-a:tenant-acme', tenantSlug: 'acme' }));
+  await click(page, 'btnAdd');
+  server.state.save = () => ({ status: 401, body: {} });
+  await click(page, 'btnSave');
+  await page.waitFor(`${byId('wfeBanners')}.textContent.includes('Session expired')`);
+  assert.equal(saveCount(server), 1);
+  // The new session is in the personal tenant.
+  server.state.csrf = {
+    csrf_token: 't2',
+    draft_scope: 'user-a:tenant-personal',
+    tenant_slug: 'personal',
+    user_id: 'user-a',
+    tenant_id: 'tenant-personal',
+  };
+  await clickBannerRetry(page);
+  await page.waitFor(`${byId('wfeBanners')}.textContent.includes('Switch back to acme')`);
+  await sleep(100);
+  assert.equal(saveCount(server), 1);
+  assert.match(await banners(page), /tenant personal/);
+  assert.match(await banners(page), /tenant acme/);
+  assert.notEqual(await draftKeys(page), []);
+  assert.notEqual(await page.evaluate("document.getElementById('btnSave')"), null);
+});
+
+test('#396 re-signing into the same tenant resumes the save', async t => {
+  const { server, page } = await open(t, edit({ draftScope: 'user-a:tenant-acme', tenantSlug: 'acme' }));
+  await click(page, 'btnAdd');
+  let calls = 0;
+  server.state.save = () => ({ status: ++calls === 1 ? 401 : 200, body: { workflow: { id: 'saved' } } });
+  await click(page, 'btnSave');
+  await page.waitFor(`${byId('wfeBanners')}.textContent.includes('Session expired')`);
+  assert.equal(saveCount(server), 1);
+  // state.csrf is null, so /ui/csrf answers with the matching scope.
+  await clickBannerRetry(page);
+  await page.waitFor("!document.getElementById('btnSave')");
+  assert.equal(saveCount(server), 2);
+});

@@ -75,6 +75,7 @@ async fn setup_fixture(public_base_url: Option<&str>) -> Fixture {
     let policy = auth_state.origin_policy();
     let app = Router::new()
         .ui_route("/ui", get(|| async { "ok" }))
+        .ui_route("/ui/csrf", get(auth::csrf_endpoint))
         .ui_route("/ui/tenant/switch", post(auth::tenant_switch))
         .with_state(auth_state.clone())
         .route_layer(axum_mw::from_fn_with_state(
@@ -356,4 +357,72 @@ async fn browser_tenant_switch_form_sanitizes_next_and_preserves_expiry() {
         .unwrap();
     assert_eq!(resolved_2.tenant_id, fx.personal_tenant_id);
     assert_eq!(resolved_2.expires_at, fx.original_expiry);
+}
+
+async fn csrf_scope(app: &Router, token: &str) -> serde_json::Value {
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/csrf")
+                .header(header::COOKIE, format!("factory_session={token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn csrf_endpoint_reports_session_scope_across_tenant_switch() {
+    let fx = setup_fixture(None).await;
+    let resolved = fx
+        .store
+        .resolve_session(&hash_session_token(BROWSER_TOKEN), fx.clock.now())
+        .await
+        .unwrap()
+        .unwrap();
+    let before = csrf_scope(&fx.app, BROWSER_TOKEN).await;
+    assert_eq!(before["csrf_token"], session_csrf());
+    assert_eq!(before["tenant_slug"], "github-user-111");
+    assert_eq!(
+        before["draft_scope"],
+        format!("{}:{}", resolved.user_id, fx.personal_tenant_id)
+    );
+    assert_eq!(before["tenant_id"], fx.personal_tenant_id.to_string());
+    assert_eq!(before["user_id"], resolved.user_id.to_string());
+
+    // Rotate into the org tenant; the scope must follow the new session so
+    // the editor can tell it apart from the tenant it was opened in (#396).
+    let res = fx
+        .app
+        .clone()
+        .oneshot(json_switch(
+            None,
+            Some(&browser_cookie()),
+            Some(&session_csrf()),
+            r#"{"slug":"github-org-acme"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let new_token = extract_session_token(
+        res.headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    let after = csrf_scope(&fx.app, &new_token).await;
+    assert_eq!(after["tenant_slug"], "github-org-acme");
+    assert_eq!(
+        after["draft_scope"],
+        format!("{}:{}", resolved.user_id, fx.org_tenant_id)
+    );
+    assert_ne!(before["draft_scope"], after["draft_scope"]);
 }

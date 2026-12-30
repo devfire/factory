@@ -35,6 +35,9 @@ export async function startEditorServer(initial = {}) {
     initial: { mode: 'new', csrfToken: 't', name: def.name, def, yaml: JSON.stringify(def, null, 2), ...initial },
     validate: defaultValidate,
     save: () => ({ status: 200, body: { workflow: { id: 'saved' } } }),
+    // null = GET /ui/csrf answers with the editor's own scope; otherwise
+    // the exact body it answers with (#396 re-sign-in into another tenant).
+    csrf: null,
     requests: [], // { path, body } of every POST
     offline: false, // drop every connection without answering
   };
@@ -69,6 +72,14 @@ export async function startEditorServer(initial = {}) {
       }
       const saved = await state.save(body);
       return reply(saved.status, 'application/json', JSON.stringify(saved.body));
+    }
+    if (pathname === '/ui/csrf') {
+      const body = state.csrf ?? (() => {
+        const scope = state.initial.draftScope;
+        const [user_id, tenant_id] = scope ? String(scope).split(':') : [null, null];
+        return { csrf_token: 't2', draft_scope: scope, tenant_slug: state.initial.tenantSlug ?? null, user_id, tenant_id };
+      })();
+      return reply(200, 'application/json', JSON.stringify(body));
     }
     if (pathname === '/ui/workflow-editor.js') return reply(200, 'text/javascript', script);
     if (pathname === '/edit') return reply(200, 'text/html', page());

@@ -24,7 +24,7 @@
     mode: 'visual', yaml: init.yaml || '', def: init.def || { version: '1', name: init.name || '', start_at: '', states: {} },
     layout: init.layout || { nodes: {}, viewport: { x: 40, y: 40, zoom: 1 } }, description: init.description || '',
     selected: null, selEdge: null, visualDirty: false, layoutDirty: false, yamlDirty: false, regenNotice: false,
-    validErr: '', conflict: '', netErr: '', authExpired: false, statusMsg: '', saving: false, pendingSave: false, undo: [], redo: [], idemKey: null,
+    validErr: '', conflict: '', netErr: '', authExpired: false, scopeErr: '', statusMsg: '', saving: false, pendingSave: false, undo: [], redo: [], idemKey: null,
   };
   S.layout.nodes ||= {}; S.layout.viewport ||= { x: 40, y: 40, zoom: 1 };
   // Layout keys must track the current state names: the server validates

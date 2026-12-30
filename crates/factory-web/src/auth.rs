@@ -374,11 +374,21 @@ pub(crate) fn session_store_unavailable(err: &factory_core::error::IdentityStore
     ApiError::service_unavailable("session lookup failed; try again").into_response()
 }
 
-/// `GET /ui/csrf` — returns the active session's synchronizer CSRF token.
+/// `GET /ui/csrf` — returns the active session's synchronizer CSRF token
+/// plus the session's user/tenant scope so callers holding cross-request
+/// state (notably the workflow editor's draft) can refuse to resume when
+/// a re-authenticated session lands in a different tenant (#396).
 pub async fn csrf_endpoint(
     axum::extract::Extension(csrf): axum::extract::Extension<CsrfToken>,
+    axum::extract::Extension(context): axum::extract::Extension<AuthContext>,
 ) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "csrf_token": csrf.0 }))
+    Json(serde_json::json!({
+        "csrf_token": csrf.0,
+        "user_id": context.user_id,
+        "tenant_id": context.tenant_id,
+        "tenant_slug": context.tenant_slug,
+        "draft_scope": format!("{}:{}", context.user_id, context.tenant_id),
+    }))
 }
 
 /// `GET /ui/login` — the in-page sign-in screen. Already-authenticated

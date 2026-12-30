@@ -110,6 +110,24 @@
     const res = await request('/ui/csrf', { headers: { Accept: 'application/json' } }); if (!res?.ok) return;
     const d = await res.json().catch(() => ({}));
     if (!d.csrf_token) return;
+    // #396: a re-authenticated session lands in the personal tenant. Adopting
+    // its CSRF token would save a new workflow into the wrong tenant (and
+    // edits would 404 forever), so refuse to update CSRF or resume the save
+    // when the fresh scope differs from this editor's draftScope.
+    const expectedScope = init.draftScope || '';
+    const newScope = d.draft_scope || (d.user_id && d.tenant_id ? `${d.user_id}:${d.tenant_id}` : '');
+    if (expectedScope && newScope && newScope !== expectedScope) {
+      const expectedTenant = expectedScope.split(':')[1];
+      const newTenant = newScope.split(':')[1];
+      const expectedName = init.tenantSlug || expectedTenant;
+      const newName = d.tenant_slug || newTenant || 'your personal tenant';
+      S.scopeErr = newScope.split(':')[0] !== expectedScope.split(':')[0]
+        ? 'You signed in as a different user. This draft belongs to another user; sign in as the original user to resume saving.'
+        : `You signed in to tenant ${newName}, but this editor was for tenant ${expectedName}. Switch back to ${expectedName} and Retry; saving now would use the wrong tenant.`;
+      renderBanners();
+      return;
+    }
+    S.scopeErr = '';
     const resume = retry && S.pendingSave;
     csrf = d.csrf_token; S.authExpired = S.pendingSave = false; renderBanners();
     if (resume) await saveWorkflow();

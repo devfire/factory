@@ -16,6 +16,7 @@
     if (S.authExpired) b.append(el('div', { class: 'wfe-banner err' }, 'Session expired. Your draft is preserved in this tab.',
       el('a', { class: 'btn btn-ghost', href: '/ui/login', target: '_blank', rel: 'noopener noreferrer', text: 'Sign in again' }),
       el('button', { class: 'btn btn-primary', type: 'button', text: 'Retry', onClick: () => refreshCsrf(true) })));
+    if (S.scopeErr) b.append(el('div', { class: 'wfe-banner err', text: S.scopeErr }));
     if (S.statusMsg) b.append(el('div', { class: 'wfe-banner ok', text: S.statusMsg }));
     if (S.importErr) b.append(el('div', { class: 'wfe-banner err', text: S.importErr }));
     if (S.validErr) b.append(el('div', { class: 'wfe-banner err wfe-problems', text: S.validErr }));
