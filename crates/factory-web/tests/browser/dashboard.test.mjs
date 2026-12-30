@@ -207,3 +207,15 @@ test('#330 §9 a page opened with no runs loads the first run when it appears', 
   await page.waitFor(`document.querySelector('#workflow [data-line="${FIRST}"]')`);
   await subscribed(server, `/ui/runs/${FIRST}/events`);
 });
+
+test('#330 a server-rendered live region updates without losing typed input', async t => {
+  const { server, page } = await open(t, '/ui/live', []);
+  await subscribed(server, '/ui/live/events');
+  await page.evaluate("document.getElementById('name').value = 'half typed'");
+
+  server.state.status = 'sent';
+  server.send('/ui/live/events', 'change', {});
+
+  await page.waitFor("document.getElementById('status').textContent === 'sent'");
+  assert.equal(await page.evaluate("document.getElementById('name').value"), 'half typed');
+});

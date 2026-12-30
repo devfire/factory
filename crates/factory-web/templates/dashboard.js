@@ -1152,7 +1152,7 @@
   // The stream only says that something changed; the page refetches itself
   // and swaps the region, so markup and CSRF forms come from the server.
   // A page may mark several regions; the first one names the stream.
-  const liveRegions = document.querySelectorAll('[data-live]');
+  const liveRegions = Array.from(document.querySelectorAll('[data-live]'));
   if (liveRegions.length) {
     const source = new EventSource(liveRegions[0].dataset.live);
     let reading = false;

@@ -73,10 +73,17 @@ const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
 <form id="disconnect" method="post" action="/ui/disconnect" data-confirm="Disconnect acme?">
 <button type="submit">Disconnect</button></form>`);
 
+const liveRegionPage = status => layout(`${liveIndicator}
+<div class="live-region" data-live="/ui/live/events"><table><tbody>
+  <tr><td id="status">${status}</td></tr>
+  <tr><td><details><summary>Details</summary><pre>more</pre></details></td></tr>
+</tbody></table></div>
+<input id="name" aria-label="Name">`);
+
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);
   const streams = new Map(); // SSE path -> set of open responses
-  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false };
+  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false, status: 'queued' };
 
   const server = createServer((request, response) => {
     const { pathname } = new URL(request.url, 'http://fixture');
@@ -103,6 +110,7 @@ export async function startFixtureServer(runs) {
       return undefined;
     }
     if (pathname === '/ui/repositories') return reply(200, 'text/html', repositoriesPage);
+    if (pathname === '/ui/live') return reply(200, 'text/html', liveRegionPage(state.status));
     if (pathname === '/ui') return reply(200, 'text/html', indexPage(state.runs));
     const item = state.runs.find(candidate => pathname === `/ui/runs/${candidate.id}`);
     if (!item) return reply(404, 'text/plain', 'Not found');
