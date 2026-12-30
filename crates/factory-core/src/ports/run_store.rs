@@ -19,6 +19,16 @@ pub const MAX_EVENTS_PAGE_QUERY: u32 = 501;
 /// Maximum number of events returned by a single `RunQueryStore::list_recent_events` query.
 pub const MAX_RECENT_EVENTS_QUERY: u32 = 5_000;
 
+/// Result of a run cancellation: the run as it stands, and whether this
+/// call performed the transition to `cancelled`. Only a transition counts
+/// as a cancellation; replaying a key or cancelling an already-cancelled
+/// run with a fresh key is not a new cancellation.
+#[derive(Debug, Clone)]
+pub struct CancelRunOutcome {
+    pub run: WorkflowRun,
+    pub transitioned: bool,
+}
+
 /// Control-plane port: the user-initiated run writes.
 #[async_trait]
 pub trait RunControlStore: Send + Sync + 'static {
@@ -66,13 +76,15 @@ pub trait RunControlStore: Send + Sync + 'static {
     /// gates who may cancel its runs. An already-cancelled run returns
     /// as-is, while any other terminal status is `InvalidTransition`,
     /// so racing completion yields exactly one terminal state.
+    /// [`CancelRunOutcome::transitioned`] is true only when this call
+    /// moved the run to `cancelled`.
     async fn cancel_run_idempotent(
         &self,
         auth: &AuthContext,
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError>;
+    ) -> Result<CancelRunOutcome, RunStoreError>;
 }
 
 /// Keyset cursor for run lists ordered by `created_at DESC, id DESC`:

@@ -191,6 +191,7 @@ fn test_deps<S: RunWorkerStore + RunQueryStore>(
         mcp: None,
         skills,
         repositories: None,
+        events: std::sync::Arc::new(crate::events::BroadcastEventBus::default()),
     };
     (deps, claimed, attempt)
 }
@@ -312,6 +313,85 @@ impl StubRunWorkerStore for BlipStore {
         self.retries.lock().unwrap().push(retry.error_code);
         Ok(())
     }
+}
+
+/// Store whose `record_attempt_finished` reports a fenced lease (#465).
+struct StaleFinishStore;
+
+impl StubRunQueryStore for StaleFinishStore {}
+
+#[async_trait]
+impl StubRunWorkerStore for StaleFinishStore {
+    async fn record_attempt_started(
+        &self,
+        fence: &crate::ports::LeaseFence,
+        external_id: &ExternalExecutionId,
+        _kind: crate::model::AttemptKind,
+        started_at: DateTime<Utc>,
+    ) -> Result<TaskAttempt, RunStoreError> {
+        Ok(TaskAttempt {
+            id: AttemptId::new(),
+            task_id: fence.task_id,
+            attempt_number: 1,
+            retry_attempt_number: 1,
+            external_execution_id: external_id.clone(),
+            status: AttemptStatus::Running,
+            exit_code: None,
+            cost_usd: None,
+            error_kind: None,
+            started_at,
+            finished_at: None,
+        })
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        _: CostUsd,
+        _: &[(uuid::Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        finish: FinishAttemptRequest,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Err(RunStoreError::StaleLease {
+            task_id: finish.fence.task_id,
+            expected: finish.fence.lease_epoch,
+        })
+    }
+}
+
+#[tokio::test]
+async fn stale_lease_on_record_attempt_finished_is_ok_not_a_worker_error() {
+    // #465: cancelling just before the step finishes fences the lease;
+    // recording the finished attempt then fails stale and must be
+    // treated as "no longer ours", not propagated as a store error.
+    let store = Arc::new(StaleFinishStore);
+    let (mut deps, claimed, _) = test_deps(store, None);
+    deps.harness = Arc::new(FailingHarness {
+        make_error: Box::new(|| HarnessError::launch_failed("boom".to_owned(), false)),
+    });
+    let (workflow, _) = dsl_exec::parse_workflow(
+        "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: T\nstates:\n  T:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: writable_worktree\n      network: disabled\n    end: true\n",
+    )
+    .unwrap();
+    let factory_dsl::StateDef::Task(task_state) = &workflow.states["T"] else {
+        panic!("T is a task state");
+    };
+    execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

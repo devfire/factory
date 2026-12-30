@@ -208,6 +208,7 @@ pub(super) async fn execute_dsl_task_state(
         claimed,
         deps.config.lease_ttl,
         exec_cancel.clone(),
+        &deps.events,
     );
     let step_timeout = effective_step_timeout(claimed, deps.config.step_timeout, deps.clock.now());
     if step_timeout.is_zero() {
@@ -338,7 +339,7 @@ pub(super) async fn execute_dsl_task_state(
     let (stage, outcome_res) = if let Some(herr) = preflight_error {
         (FailureStage::PreFlight, Err(herr))
     } else {
-        let live = LiveOutput::start(deps, claimed, attempt.id, &req.command);
+        let live = LiveOutput::start(deps, claimed, attempt.id, &req.command, exec_cancel.clone());
         let trace = TraceWriter::start(deps, attempt.id);
         let executed = deps
             .harness
@@ -370,9 +371,17 @@ pub(super) async fn execute_dsl_task_state(
         // spend of a cancelled step entirely (#454). Flushes still run
         // while the attempt holds the lease, even if debiting failed.
         let spend_res = record_spend(deps, &attempt, &executed).await;
+        // A pull request the harness created exists even if the run was
+        // cancelled in the meantime: record its URL unfenced, like
+        // spend, before the lease check below discards the outcome.
+        let cr_res = record_change_request(deps, run_id, &executed).await;
         live.finish().await;
         trace.finish().await;
         if let Err(err) = spend_res {
+            let _ = heartbeater.stop_and_check_lost().await;
+            return Err(err);
+        }
+        if let Err(err) = cr_res {
             let _ = heartbeater.stop_and_check_lost().await;
             return Err(err);
         }
@@ -413,7 +422,7 @@ pub(super) async fn execute_dsl_task_state(
                 error_kind: None,
                 llm_provider_id: outcome.llm_provider_id,
             };
-            if let Err(err) = retry_transient_commit(
+            match retry_transient_commit(
                 &deps.config.commit_retry_policy,
                 "record_attempt_finished",
                 || {
@@ -423,23 +432,34 @@ pub(super) async fn execute_dsl_task_state(
             )
             .await
             {
-                Err(err.into())
-            } else {
-                handle_task_outcome(
-                    deps,
-                    claimed,
-                    OutcomeContext {
-                        workflow,
-                        task_state,
-                        attempt_number: attempt.attempt_number,
-                        retry_attempt_number: attempt.retry_attempt_number,
-                        active_delta,
-                        now: finished_at,
-                        effective_command,
-                    },
-                    outcome,
-                )
-                .await
+                // Lease fenced (e.g. cancelled) while the step finished:
+                // not ours any more, not a worker error.
+                Err(RunStoreError::StaleLease { .. }) => {
+                    info!(
+                        run_id = %run_id,
+                        task_id = %task_id,
+                        "lease lost when recording finished attempt; aborting commit"
+                    );
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+                Ok(()) => {
+                    handle_task_outcome(
+                        deps,
+                        claimed,
+                        OutcomeContext {
+                            workflow,
+                            task_state,
+                            attempt_number: attempt.attempt_number,
+                            retry_attempt_number: attempt.retry_attempt_number,
+                            active_delta,
+                            now: finished_at,
+                            effective_command,
+                        },
+                        outcome,
+                    )
+                    .await
+                }
             }
         }
         Err(herr) => {
@@ -476,6 +496,36 @@ async fn release_export(deps: &WorkerDeps, attempt_id: crate::ids::AttemptId) {
     if let Err(err) = deps.store.release_attempt_export(attempt_id).await {
         warn!(error = %err, "failed to release the trace export");
     }
+}
+
+/// Persists a change-request URL the harness created, unfenced.
+async fn record_change_request(
+    deps: &WorkerDeps,
+    run_id: crate::ids::RunId,
+    outcome: &Result<TaskOutcome, HarnessError>,
+) -> Result<(), StoreError> {
+    let Ok(outcome) = outcome else {
+        return Ok(());
+    };
+    let Some(url) = outcome
+        .change_request_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let url = url.to_owned();
+    let now = deps.clock.now();
+    retry_transient_commit(
+        &deps.config.commit_retry_policy,
+        "record_published_change_request",
+        || {
+            deps.store
+                .record_published_change_request(run_id, &url, now)
+        },
+    )
+    .await
+    .map_err(Into::into)
 }
 
 /// Persists whatever spend the harness observed, on success or failure.

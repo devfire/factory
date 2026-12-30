@@ -11,6 +11,7 @@ use factory_core::model::{
     ApprovalStatus, AttemptStatus, IdempotentOutcome, RunEventKind, RunStatus, TaskStatus,
     WorkflowRun,
 };
+use factory_core::ports::CancelRunOutcome;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -46,14 +47,30 @@ impl PgStore {
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
+    ) -> Result<CancelRunOutcome, RunStoreError> {
+        // A cancel racing a just-inserted task's claim can deadlock;
+        // retrying the whole idempotent transaction resolves it.
+        crate::retry::retry_on_deadlock(|| async {
+            self.cancel_run_idempotent_once(auth, idempotency_key, run_id, now)
+                .await
+        })
+        .await
+    }
+
+    async fn cancel_run_idempotent_once(
+        &self,
+        auth: &AuthContext,
+        idempotency_key: &IdempotencyKey,
+        run_id: RunId,
+        now: DateTime<Utc>,
+    ) -> Result<CancelRunOutcome, RunStoreError> {
         let scope = cancel_idempotency_scope(auth, run_id);
         let fingerprint = fingerprint_json(&serde_json::json!({
             "tenant_id": auth.tenant_id,
             "user_id": auth.user_id,
             "run_id": run_id,
         }))?;
-        run_idempotent_tx(
+        let outcome = run_idempotent_tx(
             &self.pool,
             &scope,
             idempotency_key,
@@ -62,7 +79,17 @@ impl PgStore {
             "run",
             async |tx| cancel_run_tx(tx, auth, run_id, now).await,
         )
-        .await
+        .await?;
+        Ok(match outcome {
+            IdempotentOutcome::Created((run, transitioned)) => {
+                CancelRunOutcome { run, transitioned }
+            }
+            // A replay is never a new cancellation.
+            IdempotentOutcome::Replayed((run, _)) => CancelRunOutcome {
+                run,
+                transitioned: false,
+            },
+        })
     }
 }
 
@@ -71,7 +98,7 @@ async fn cancel_run_tx(
     auth: &AuthContext,
     run_id: RunId,
     now: DateTime<Utc>,
-) -> Result<WorkflowRun, RunStoreError> {
+) -> Result<(WorkflowRun, bool), RunStoreError> {
     // Canonical lock order (approvals -> tasks -> runs, see `db.rs`):
     // holding the pending approvals and every task row serializes with
     // approval decisions, fenced task transitions and the maintenance
@@ -84,7 +111,7 @@ async fn cancel_run_tx(
     .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;
-    let task_ids: Vec<Uuid> =
+    let _task_ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM workflow_tasks WHERE run_id = $1 FOR UPDATE")
             .bind(run_id.as_uuid())
             .fetch_all(&mut **tx)
@@ -116,7 +143,7 @@ async fn cancel_run_tx(
     match run.status {
         // Already cancelled: cancelling again is a no-op success, with
         // or without the original idempotency key.
-        RunStatus::Cancelled => return Ok(run),
+        RunStatus::Cancelled => return Ok((run, false)),
         RunStatus::Succeeded | RunStatus::Failed { .. } | RunStatus::TimedOut => {
             return Err(RunStoreError::InvalidTransition {
                 reason: format!(
@@ -128,10 +155,10 @@ async fn cancel_run_tx(
         RunStatus::Pending | RunStatus::Running | RunStatus::WaitingApproval { .. } => {}
     }
 
-    apply_cancellation_tx(tx, auth, run_id, &task_ids, now).await?;
+    apply_cancellation_tx(tx, auth, run_id, now).await?;
     run.status = RunStatus::Cancelled;
     run.updated_at = now;
-    Ok(run)
+    Ok((run, true))
 }
 
 /// Cancels attempts, tasks and pending approvals of an active run and
@@ -141,20 +168,22 @@ async fn apply_cancellation_tx(
     tx: &mut Transaction<'_, Postgres>,
     auth: &AuthContext,
     run_id: RunId,
-    task_ids: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<(), RunStoreError> {
     // Running attempts end with the run. Unfenced spend recording checks
     // only `cost_usd IS NULL`, so spend observed before or just after
-    // cancellation is still retained on these rows.
+    // cancellation is still retained on these rows. Ends attempts by
+    // `run_id` join, not the earlier locked id list, so a task inserted
+    // while this transaction waited is covered too.
     sqlx::query(
         "UPDATE task_attempts SET status = $1, finished_at = $2 \
-         WHERE task_id = ANY($3) AND status = $4",
+         WHERE status = $3 AND task_id IN \
+             (SELECT id FROM workflow_tasks WHERE run_id = $4)",
     )
     .bind(AttemptStatus::Cancelled.as_db_str())
     .bind(now)
-    .bind(task_ids)
     .bind(AttemptStatus::Running.as_db_str())
+    .bind(run_id.as_uuid())
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;

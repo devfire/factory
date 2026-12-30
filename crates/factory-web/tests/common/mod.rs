@@ -80,7 +80,7 @@ impl RunControlStore for FixtureStore {
         _: &IdempotencyKey,
         _: RunId,
         _: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
+    ) -> Result<factory_core::ports::CancelRunOutcome, RunStoreError> {
         unimplemented!()
     }
 }

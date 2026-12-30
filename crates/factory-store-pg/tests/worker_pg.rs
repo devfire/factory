@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
-use factory_core::error::{RunStoreError, StoreError};
+use factory_core::error::RunStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RunId, WorkerId};
 use factory_core::model::{
@@ -272,11 +272,9 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
         .into_inner();
 
     // First attempt loses its lease right before fenced completion: must persist zero artifacts.
-    let err = worker
-        .step_once(CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, StoreError::StaleLease { .. }));
+    // A stale lease on record_attempt_finished is "no longer ours", not a
+    // worker error (#465), so the step completes without error.
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap());
     assert_eq!(
         store
             .list_artifact_summaries(&auth, run.id)

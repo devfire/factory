@@ -119,7 +119,7 @@ impl RunControlStore for PgStore {
         idempotency_key: &IdempotencyKey,
         run_id: RunId,
         now: DateTime<Utc>,
-    ) -> Result<IdempotentOutcome<WorkflowRun>, RunStoreError> {
+    ) -> Result<factory_core::ports::CancelRunOutcome, RunStoreError> {
         self.cancel_run_idempotent_inner(auth, idempotency_key, run_id, now)
             .await
     }

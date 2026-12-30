@@ -108,13 +108,10 @@ impl RunService {
             .control
             .cancel_run_idempotent(auth, key, run_id, self.clock.now())
             .await?;
-        Ok(match outcome {
-            IdempotentOutcome::Created(run) => {
-                metrics::counter!("factory_runs_cancelled_total").increment(1);
-                run
-            }
-            IdempotentOutcome::Replayed(run) => run,
-        })
+        if outcome.transitioned {
+            metrics::counter!("factory_runs_cancelled_total").increment(1);
+        }
+        Ok(outcome.run)
     }
 
     pub async fn list(

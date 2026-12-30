@@ -129,6 +129,18 @@ impl RunWorkerStore for PgStore {
         .await
     }
 
+    async fn record_published_change_request(
+        &self,
+        run_id: factory_core::ids::RunId,
+        url: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        crate::retry::retry_on_deadlock(|| {
+            self.record_published_change_request_inner(run_id, url, now)
+        })
+        .await
+    }
+
     async fn complete_task_fenced(
         &self,
         transition: CompleteTaskTransition,

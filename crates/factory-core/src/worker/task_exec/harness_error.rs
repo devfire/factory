@@ -2,7 +2,7 @@
 
 use super::WorkerDeps;
 use crate::dsl_exec;
-use crate::error::{HarnessError, HarnessErrorKind, StoreError};
+use crate::error::{HarnessError, HarnessErrorKind, RunStoreError, StoreError};
 use crate::ids::RelativeArtifactPath;
 use crate::model::{AttemptErrorKind, AttemptStatus, ClaimedTask, TaskAttempt, TaskStatus};
 use crate::ports::{FinishAttemptRequest, NewArtifact, ScheduleRetryTransition};
@@ -55,7 +55,7 @@ pub(super) async fn handle_harness_error(
         error_kind: Some(error_kind),
         llm_provider_id: None,
     };
-    retry_transient_commit(
+    match retry_transient_commit(
         &deps.config.commit_retry_policy,
         "record_attempt_finished",
         || {
@@ -63,7 +63,21 @@ pub(super) async fn handle_harness_error(
                 .record_attempt_finished(finish.clone(), finished_at)
         },
     )
-    .await?;
+    .await
+    {
+        // Lease fenced (e.g. cancelled) while the step failed: not ours
+        // any more, not a worker error (and not a drain failure).
+        Err(RunStoreError::StaleLease { .. }) => {
+            info!(
+                run_id = %run_id,
+                task_id = %task_id,
+                "lease lost when recording failed attempt; aborting commit"
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+        Ok(()) => {}
+    }
 
     if shutdown_cancelled
         && handle_shutdown_cancellation(deps, claimed, &ctx, attempt, stage, finished_at).await?

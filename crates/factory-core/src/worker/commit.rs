@@ -498,6 +498,7 @@ states:
             mcp: None,
             skills: None,
             repositories: None,
+            events: std::sync::Arc::new(crate::events::BroadcastEventBus::default()),
         }
     }
 

@@ -113,6 +113,10 @@ pub(super) struct WorkerDeps {
     /// Resolves the forge grant of a run's repository; `None` fails such
     /// runs closed.
     pub(super) repositories: Option<Arc<dyn crate::repository::RepositoryStore>>,
+    /// Change notifications: the lease heartbeater subscribes so a
+    /// cancellation of its own run renews the lease at once instead of
+    /// waiting for the next heartbeat.
+    pub(super) events: Arc<dyn EventBus>,
 }
 
 /// Active-active task-claiming worker loop.
@@ -144,6 +148,7 @@ impl Worker {
                 mcp: None,
                 skills: None,
                 repositories: None,
+                events: events.clone(),
             },
             events,
         }

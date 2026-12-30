@@ -46,7 +46,88 @@ fn is_retryable_store_error(err: &RunStoreError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_retryable_sqlstate;
+    use super::{is_retryable_sqlstate, retry_on_deadlock};
+    use crate::db::map_sqlx_err;
+    use factory_core::error::RunStoreError;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+    }
+
+    impl fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "fake pg error {}", self.code)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            self.code
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn deadlock() -> RunStoreError {
+        map_sqlx_err(sqlx::Error::Database(Box::new(FakeDbError {
+            code: "40P01",
+        })))
+        .into()
+    }
+
+    #[tokio::test]
+    async fn retries_deadlock_then_succeeds() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = std::sync::Arc::clone(&attempts);
+        let result = retry_on_deadlock(|| {
+            let attempts_ref = std::sync::Arc::clone(&attempts_ref);
+            async move {
+                let n = attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n < 3 { Err(deadlock()) } else { Ok("done") }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "done");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_other_errors() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = std::sync::Arc::clone(&attempts);
+        let result: Result<(), RunStoreError> = retry_on_deadlock(|| {
+            let attempts_ref = std::sync::Arc::clone(&attempts_ref);
+            async move {
+                attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(RunStoreError::RunNotFound(factory_core::ids::RunId::new()))
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn only_deadlock_and_serialization_sqlstates_are_retryable() {

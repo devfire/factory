@@ -116,4 +116,30 @@ impl PgStore {
 
         tx.commit().await.map_err(|e| map_sqlx_err(e).into())
     }
+
+    /// Records a change-request URL unfenced, like spend: the pull
+    /// request exists even when the run was cancelled and the lease
+    /// fenced. Keeps the first non-empty URL.
+    pub(crate) async fn record_published_change_request_inner(
+        &self,
+        run_id: RunId,
+        url: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        if url.trim().is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE workflow_runs \
+             SET change_request_url = COALESCE(change_request_url, $1), updated_at = $2 \
+             WHERE id = $3",
+        )
+        .bind(url)
+        .bind(now)
+        .bind(run_id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
 }

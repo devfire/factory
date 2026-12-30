@@ -5,7 +5,7 @@ use super::{
     CompleteTaskTransition, FailTaskTransition, LeaseFence, ScheduleRetryTransition, SweepReport,
 };
 use crate::error::RunStoreError;
-use crate::ids::{AttemptId, ExternalExecutionId, WorkerId};
+use crate::ids::{AttemptId, ExternalExecutionId, RunId, WorkerId};
 use crate::model::{
     AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, OutputChunk, TaskAttempt,
 };
@@ -144,6 +144,20 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         llm_debits: &[(uuid::Uuid, CostUsd)],
         now: DateTime<Utc>,
     ) -> Result<(), RunStoreError>;
+
+    /// Records a change-request URL a harness created, unfenced like
+    /// [`Self::record_attempt_spend`]: the pull request exists even when
+    /// the run was cancelled and the lease fenced, so it must be recorded
+    /// rather than discarded. Keeps the first non-empty URL. Default
+    /// drops it; durable stores override.
+    async fn record_published_change_request(
+        &self,
+        _run_id: RunId,
+        _url: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
 
     /// Atomically commits a fenced task completion, optional output revision,
     /// next task / approval gate / run finish, and appends `run_events`.

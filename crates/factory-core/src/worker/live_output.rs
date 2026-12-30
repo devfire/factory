@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::WorkerDeps;
@@ -38,6 +39,7 @@ impl LiveOutput {
         claimed: &ClaimedTask,
         attempt_id: AttemptId,
         command: &HarnessCommand,
+        exec_cancel: CancellationToken,
     ) -> Self {
         // The step's own output limit applies to what followers see too.
         let keep_bytes = match command {
@@ -61,6 +63,7 @@ impl LiveOutput {
             attempt_id,
             keep_bytes,
             chunks,
+            exec_cancel,
         ));
         Self {
             sink,
@@ -95,6 +98,7 @@ async fn write_output(
     attempt_id: AttemptId,
     keep_bytes: usize,
     mut chunks: mpsc::Receiver<OutputChunk>,
+    exec_cancel: CancellationToken,
 ) {
     while let Some(first) = chunks.recv().await {
         let mut batch = Vec::new();
@@ -116,8 +120,13 @@ async fn write_output(
             .await
         {
             Ok(()) => {}
-            // Another worker owns the task now.
-            Err(RunStoreError::StaleLease { .. }) => return,
+            // Another worker owns the task now (e.g. the run was
+            // cancelled and its lease fenced): stop the harness too, so
+            // it does not keep spending until the heartbeater notices.
+            Err(RunStoreError::StaleLease { .. }) => {
+                exec_cancel.cancel();
+                return;
+            }
             Err(err) => warn!(error = %err, "failed to store live output"),
         }
     }
