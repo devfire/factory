@@ -27,7 +27,7 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> SharedStoreError {
             message: err.to_string(),
             source: Some(Box::new(err)),
         }
-    } else if sqlstate(&err).is_some_and(|code| is_data_exception_sqlstate(&code)) {
+    } else if sqlstate(&err).is_some_and(|code| is_non_transient_data_sqlstate(&code)) {
         SharedStoreError::InvalidData {
             message: format!("postgres error: {err}"),
         }
@@ -105,9 +105,12 @@ pub(crate) fn work_item_status_list_sql(statuses: &[WorkItemStatus]) -> String {
     out
 }
 
-/// SQLSTATE class 22 (`data_exception`), e.g. a NUL in `jsonb`.
-fn is_data_exception_sqlstate(code: &str) -> bool {
-    code.starts_with("22")
+/// SQLSTATE class 22 (`data_exception`, e.g. a NUL in `jsonb`) and class 23
+/// (`integrity_constraint_violation`, e.g. foreign-key, unique, not-null, or
+/// check constraint violations). Neither is transient: retrying the same
+/// statement cannot cure a data or constraint violation.
+fn is_non_transient_data_sqlstate(code: &str) -> bool {
+    code.starts_with("22") || code.starts_with("23")
 }
 
 pub(crate) fn sqlstate(err: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
@@ -469,6 +472,75 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::error::{DatabaseError, ErrorKind};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+    }
+
+    impl fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "fake pg error {}", self.code)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            self.code
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn map_sqlx_err_classifies_data_and_constraint_violations_as_non_transient() {
+        for code in ["22P02", "22021", "23000", "23502", "23503", "23505", "23514"] {
+            let err = map_sqlx_err(sqlx::Error::Database(Box::new(FakeDbError { code })));
+            assert!(
+                matches!(err, SharedStoreError::InvalidData { .. }),
+                "expected InvalidData for SQLSTATE {code}, got {err:?}"
+            );
+            assert!(
+                !err.is_transient(),
+                "SQLSTATE {code} must not be retried as transient"
+            );
+        }
+
+        for code in ["08006", "40001", "57P01"] {
+            let err = map_sqlx_err(sqlx::Error::Database(Box::new(FakeDbError { code })));
+            assert!(
+                matches!(err, SharedStoreError::Backend { .. }),
+                "expected Backend for SQLSTATE {code}, got {err:?}"
+            );
+            assert!(
+                err.is_transient(),
+                "SQLSTATE {code} should remain transient"
+            );
+        }
+    }
 
     #[test]
     fn checked_deadline_preserves_subsecond_and_rejects_overflow() {

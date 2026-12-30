@@ -522,3 +522,102 @@ states:
     );
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn record_attempt_finished_succeeds_after_llm_connection_deleted(pool: PgPool) {
+    use factory_core::ids::ExternalExecutionId;
+    use factory_core::llm_provider::{
+        LlmProviderKind, LlmProviderStore, NewLlmProviderConnection,
+    };
+    use factory_core::model::{AttemptKind, AttemptStatus};
+    use factory_core::ports::{FinishAttemptRequest, LeaseFence, RunWorkerStore};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    let store = PgStore::new(pool.clone());
+    let auth = test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+
+    // Create a tenant LLM connection.
+    let conn = store
+        .insert_connection(
+            &auth,
+            &NewLlmProviderConnection {
+                id: Uuid::new_v4(),
+                kind: LlmProviderKind::parse(LlmProviderKind::OPENROUTER).unwrap(),
+                display_name: "ephemeral-key".to_owned(),
+                key_label: Some("sk-…1234".to_owned()),
+                account_label: None,
+                config_json: serde_json::json!({}),
+                secret_encrypted: Some(vec![1, 2, 3, 4]),
+                key_id: Some("k1".to_owned()),
+                provider_expires_at: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    // Start a run, claim its first task, and start an attempt.
+    let run = store
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("llm-delete-mid-step").unwrap(),
+            &base_req(
+                "walking-skeleton",
+                include_str!("../../../examples/walking-skeleton.yaml"),
+            ),
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let worker_id = WorkerId::parse("w-llm-delete").unwrap();
+    let claimed = store
+        .claim_next_task(&worker_id, Duration::from_secs(60), now)
+        .await
+        .unwrap()
+        .expect("task should be claimed");
+    assert_eq!(claimed.run.id, run.id);
+    let fence = LeaseFence {
+        run_id: claimed.run.id,
+        task_id: claimed.task.id,
+        lease_owner: claimed.lease_owner.clone(),
+        lease_epoch: claimed.lease_epoch,
+    };
+    let ext_id = ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1);
+    let attempt = store
+        .record_attempt_started(&fence, &ext_id, AttemptKind::Agent, now)
+        .await
+        .unwrap();
+
+    // Admin deletes the LLM connection while the step is still running.
+    assert!(store.delete_connection(&auth, conn.id, now).await.unwrap());
+
+    // Finishing the attempt with the deleted connection's ID must succeed
+    // instead of failing with a foreign key violation (SQLSTATE 23503).
+    store
+        .record_attempt_finished(
+            FinishAttemptRequest {
+                attempt_id: attempt.id,
+                fence,
+                status: AttemptStatus::Completed,
+                exit_code: Some(0),
+                error_kind: None,
+                llm_provider_id: Some(conn.id),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let (status, recorded_provider): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT status, llm_provider_id FROM task_attempts WHERE id = $1",
+    )
+    .bind(attempt.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(recorded_provider, Some(conn.id));
+}
