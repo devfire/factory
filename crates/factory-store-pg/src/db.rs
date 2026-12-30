@@ -39,6 +39,21 @@ pub(crate) fn map_sqlx_err(err: sqlx::Error) -> SharedStoreError {
     }
 }
 
+/// Locks the tenant row `FOR NO KEY UPDATE`, serializing concurrent
+/// per-tenant creations so a check-then-insert cap (schedules, intake
+/// rules, active work items) cannot race past the cap.
+pub(crate) async fn lock_tenant_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+) -> Result<(), SharedStoreError> {
+    sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 /// Single definition of the JSON-encoding helper shared by intake and
 /// repository persistence.
 pub(crate) fn encode_json<T: Serialize>(value: &T) -> Result<serde_json::Value, SharedStoreError> {

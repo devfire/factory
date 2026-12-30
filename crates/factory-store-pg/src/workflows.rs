@@ -13,7 +13,7 @@ use factory_core::ports::{RunListCursor, WorkflowListCursor, WorkflowStore};
 
 use crate::PgStore;
 use crate::db::{fingerprint_json, map_sqlx_err, notify_change_tx, run_idempotent_tx};
-use crate::mapping::{RunRow, RunSummaryRow, run_summary_query};
+use crate::mapping::{RUN_LIST_COLUMNS, RunListRow, RunSummaryRow, run_summary_query};
 use crate::workflow_rows::{
     RevisionRow, RevisionSummaryRow, WorkflowRow, encode_layout, ensure_workflow_exists,
     is_active_name_conflict,
@@ -30,11 +30,11 @@ impl PgStore {
         ensure_workflow_exists(&self.pool, auth.tenant_id, workflow_id).await?;
         let (after_at, after_id) =
             after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
-        let rows = sqlx::query_as::<_, RunRow>(
-            "SELECT * FROM workflow_runs WHERE tenant_id = $1 AND workflow_id = $2 \
+        let rows = sqlx::query_as::<_, RunListRow>(&format!(
+            "SELECT {RUN_LIST_COLUMNS} FROM workflow_runs WHERE tenant_id = $1 AND workflow_id = $2 \
              AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
-             ORDER BY created_at DESC, id DESC LIMIT $5",
-        )
+             ORDER BY created_at DESC, id DESC LIMIT $5"
+        ))
         .bind(auth.tenant_id)
         .bind(workflow_id.as_uuid())
         .bind(after_at)

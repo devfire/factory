@@ -39,7 +39,13 @@ impl PgStore {
         in_batches(|| self.prune_schedule_firings(now)).await?;
         in_batches(|| self.prune_task_output(now)).await?;
         in_batches(|| self.prune_trace_spans(now)).await?;
-        report.pruned_skill_blobs = self.prune_skill_blobs(batch).await?;
+        // The orphan probe is the only sweep step that can scan every
+        // `skills` / `run_skills` row, so it runs at most hourly
+        // (issue #549): a sweep fires whenever a lease, retry, approval,
+        // or deadline is next due, not only once an hour.
+        if skill_blob_prune_due(&self.last_skill_blob_prune) {
+            report.pruned_skill_blobs = self.prune_skill_blobs(batch).await?;
+        }
         Ok(())
     }
 
@@ -117,6 +123,25 @@ impl PgStore {
         .map_err(map_sqlx_err)?;
         Ok(res.rows_affected())
     }
+}
+
+/// Longest interval between orphan-blob prunes: orphans accumulate
+/// slowly, and between passes they cost one unreferenced row each.
+const SKILL_BLOB_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether the hourly orphan-blob prune is due; claiming the slot here
+/// keeps concurrent sweeps from all probing at once.
+fn skill_blob_prune_due(
+    last: &std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+) -> bool {
+    let mut guard = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let due = guard.is_none_or(|at| at.elapsed() >= SKILL_BLOB_PRUNE_INTERVAL);
+    if due {
+        *guard = Some(std::time::Instant::now());
+    }
+    due
 }
 
 /// Repeats `prune` until it removes less than a full batch, and returns how

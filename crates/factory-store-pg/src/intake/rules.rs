@@ -15,7 +15,7 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{decode_json, encode_json, is_unique_violation, map_sqlx_err};
+use crate::db::{decode_json, encode_json, is_unique_violation, lock_tenant_tx, map_sqlx_err};
 use crate::repositories::lock_repository_tx;
 
 #[derive(FromRow)]
@@ -168,6 +168,10 @@ impl IntakeRuleStore for PgStore {
         // Canonical lock order: repositories FOR SHARE first.
         let _repo = lock_repository_tx(&mut tx, auth.tenant_id, rule.repository_id).await?;
         validate_workflow_ref_tx(&mut tx, auth.tenant_id, rule.workflow_id).await?;
+        // Serialize per-tenant creators so the count is stable when
+        // the insert below runs: concurrent creates would otherwise
+        // each count below the cap and all insert, exceeding it.
+        lock_tenant_tx(&mut tx, auth.tenant_id).await?;
 
         let active_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM intake_rules WHERE tenant_id = $1 AND archived_at IS NULL",

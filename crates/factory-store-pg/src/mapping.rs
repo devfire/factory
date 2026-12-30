@@ -228,6 +228,82 @@ fn decode_transitions_count(raw: i32) -> Result<u32, SharedStoreError> {
     })
 }
 
+/// The [`RunRow`] columns a run list shows: every column except
+/// `workflow_yaml`, which no list consumer reads (`RunResponse` does
+/// not contain it) but which can be 64 KiB per row.
+pub(crate) const RUN_LIST_COLUMNS: &str = "id, tenant_id, workflow_id, workflow_revision, \
+    workflow_name, workflow_sha256, repo_url, repository_id, environment_json, requested_by, \
+    work_item_id, source_issue_json, change_request_url, base_commit_sha, prompt, \
+    verify_command_json, status, status_detail_json, limits_json, transitions_count, \
+    active_seconds, cost_usd, created_at, updated_at, wall_clock_deadline_at";
+
+/// A run-list row, selected with [`RUN_LIST_COLUMNS`]. The domain run
+/// carries an empty `workflow_yaml`: list consumers never read it, and
+/// callers that need the definition use the single-run read.
+#[derive(FromRow)]
+pub(crate) struct RunListRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    workflow_id: Option<Uuid>,
+    workflow_revision: Option<i32>,
+    workflow_name: String,
+    workflow_sha256: String,
+    repo_url: String,
+    repository_id: Option<Uuid>,
+    environment_json: serde_json::Value,
+    requested_by: String,
+    work_item_id: Option<Uuid>,
+    source_issue_json: Option<serde_json::Value>,
+    change_request_url: Option<String>,
+    base_commit_sha: String,
+    prompt: String,
+    verify_command_json: serde_json::Value,
+    status: String,
+    status_detail_json: serde_json::Value,
+    limits_json: serde_json::Value,
+    transitions_count: i32,
+    active_seconds: i64,
+    cost_usd: i64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    wall_clock_deadline_at: DateTime<Utc>,
+}
+
+impl RunListRow {
+    pub(crate) fn into_domain(self) -> Result<WorkflowRun, SharedStoreError> {
+        let r = self;
+        RunRow {
+            id: r.id,
+            tenant_id: r.tenant_id,
+            workflow_id: r.workflow_id,
+            workflow_revision: r.workflow_revision,
+            workflow_name: r.workflow_name,
+            workflow_yaml: String::new(),
+            workflow_sha256: r.workflow_sha256,
+            repo_url: r.repo_url,
+            repository_id: r.repository_id,
+            environment_json: r.environment_json,
+            requested_by: r.requested_by,
+            work_item_id: r.work_item_id,
+            source_issue_json: r.source_issue_json,
+            change_request_url: r.change_request_url,
+            base_commit_sha: r.base_commit_sha,
+            prompt: r.prompt,
+            verify_command_json: r.verify_command_json,
+            status: r.status,
+            status_detail_json: r.status_detail_json,
+            limits_json: r.limits_json,
+            transitions_count: r.transitions_count,
+            active_seconds: r.active_seconds,
+            cost_usd: r.cost_usd,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            wall_clock_deadline_at: r.wall_clock_deadline_at,
+        }
+        .into_domain()
+    }
+}
+
 /// A run-list row; select it with [`run_summary_query!`].
 #[derive(FromRow)]
 pub(crate) struct RunSummaryRow {

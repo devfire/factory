@@ -20,7 +20,8 @@ use uuid::Uuid;
 use crate::PgStore;
 use crate::db::map_sqlx_err;
 use crate::mapping::{
-    ApprovalRow, EventRow, InlineSnapshotRow, RunRow, RunSummaryRow, TaskRow, run_summary_query,
+    ApprovalRow, EventRow, InlineSnapshotRow, RUN_LIST_COLUMNS, RunListRow, RunRow, RunSummaryRow,
+    TaskRow, run_summary_query,
 };
 
 #[derive(FromRow)]
@@ -117,9 +118,11 @@ impl RunQueryStore for PgStore {
         let limit_i64 = i64::from(limit.min(500));
         let (after_at, after_id) =
             after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
-        let rows = sqlx::query_as::<_, RunRow>(
-            "SELECT * FROM workflow_runs WHERE tenant_id = $1              AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))              ORDER BY created_at DESC, id DESC LIMIT $4",
-        )
+        let rows = sqlx::query_as::<_, RunListRow>(&format!(
+            "SELECT {RUN_LIST_COLUMNS} FROM workflow_runs WHERE tenant_id = $1 \
+             AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3)) \
+             ORDER BY created_at DESC, id DESC LIMIT $4"
+        ))
         .bind(auth.tenant_id)
         .bind(after_at)
         .bind(after_id)

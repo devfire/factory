@@ -124,3 +124,73 @@ async fn create_skill_refuses_past_snapshot_cap(pool: PgPool) {
         "unexpected error: {err:?}"
     );
 }
+
+/// Regression test for #549: the orphan-blob prune probe looks up
+/// referencing rows by `blob_id`, so `run_skills` and `skills` need a
+/// `(tenant_id, blob_id)` index; without one the probe scans every row.
+#[sqlx::test(migrations = "./migrations")]
+async fn prune_probe_uses_blob_id_indexes(pool: PgPool) {
+    let store = PgStore::new(pool);
+    let auth = common::test_auth(&store).await;
+
+    let blob_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO skill_blobs (id, tenant_id, sha256, created_at) \
+         VALUES ($1, $2, repeat('b', 64), now())",
+    )
+    .bind(blob_id)
+    .bind(auth.tenant_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_runs (id, tenant_id, workflow_name, workflow_yaml, \
+             workflow_sha256, repo_url, base_commit_sha, prompt, requested_by, status, \
+             limits_json, created_at, updated_at, wall_clock_deadline_at) \
+         SELECT gen_random_uuid(), $1, 'w', 'version: \"1\"', repeat('a', 64), \
+             'https://example.com/r.git', repeat('a', 40), 'p', 'alice', 'pending', \
+             '{}', now(), now(), now() \
+         FROM generate_series(1, 200)",
+    )
+    .bind(auth.tenant_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO run_skills (tenant_id, run_id, skill_id, blob_id, name, description, body, created_at) \
+         SELECT tenant_id, id, gen_random_uuid(), $2, 's', '', '', now() \
+         FROM workflow_runs WHERE tenant_id = $1",
+    )
+    .bind(auth.tenant_id)
+    .bind(blob_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let mut tx = store.pool().begin().await.unwrap();
+    // With seq scans disabled the planner must pick the blob_id indexes
+    // for the probe; a missing index would fall back to a seq scan.
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plan_lines: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN (COSTS OFF) SELECT b.id FROM skill_blobs b \
+         WHERE NOT EXISTS (SELECT 1 FROM skills s WHERE s.blob_id = b.id AND s.tenant_id = b.tenant_id) \
+           AND NOT EXISTS (SELECT 1 FROM run_skills rs WHERE rs.blob_id = b.id AND rs.tenant_id = b.tenant_id) \
+         ORDER BY b.created_at ASC LIMIT 1",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let plan = plan_lines.join("\n");
+    tx.rollback().await.unwrap();
+    assert!(
+        plan.contains("idx_run_skills_tenant_blob_id"),
+        "run_skills probe must use the blob_id index:\n{plan}"
+    );
+    assert!(
+        plan.contains("idx_skills_tenant_blob_id"),
+        "skills probe must use the blob_id index:\n{plan}"
+    );
+}

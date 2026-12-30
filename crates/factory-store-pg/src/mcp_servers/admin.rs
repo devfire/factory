@@ -320,14 +320,18 @@ impl McpAdminStore for PgStore {
                 });
             }
         }
-        let name: String =
-            sqlx::query_scalar("SELECT name FROM mcp_servers WHERE tenant_id=$1 AND id=$2")
-                .bind(auth.tenant_id)
-                .bind(mcp_server_id.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_err)?
-                .ok_or(McpStoreError::McpServerNotFound(mcp_server_id.as_uuid()))?;
+        // `FOR KEY SHARE` blocks a concurrent delete of the server
+        // until this transaction commits, so the binding insert below
+        // cannot fail with a raw FK violation against a just-deleted row.
+        let name: String = sqlx::query_scalar(
+            "SELECT name FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR KEY SHARE",
+        )
+        .bind(auth.tenant_id)
+        .bind(mcp_server_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or(McpStoreError::McpServerNotFound(mcp_server_id.as_uuid()))?;
         sqlx::query("INSERT INTO workflow_mcp_servers (tenant_id, workflow_id, mcp_server_id, allowed_tools_json, created_by_user_id, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
                      ON CONFLICT (tenant_id, workflow_id, mcp_server_id) DO UPDATE SET allowed_tools_json=EXCLUDED.allowed_tools_json, created_by_user_id=EXCLUDED.created_by_user_id, created_at=EXCLUDED.created_at")
             .bind(auth.tenant_id).bind(workflow_id).bind(mcp_server_id.as_uuid()).bind(tools_json(allowed_tools.as_deref())?).bind(auth.user_id).bind(now)
@@ -409,6 +413,22 @@ impl McpAdminStore for PgStore {
         }
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_workflow_tx(&mut tx, auth.tenant_id, WorkflowId::from_uuid(workflow_id)).await?;
+        // Lock every referenced server `FOR KEY SHARE` in id order
+        // before any binding write: blocks concurrent deletes of the
+        // servers until commit (so the re-inserts cannot hit a raw FK
+        // violation) and keeps the lock order consistent with the
+        // delete-then-cascade path, so replace cannot deadlock it.
+        let mut server_ids: Vec<Uuid> =
+            bindings.iter().map(|b| b.mcp_server_id.as_uuid()).collect();
+        server_ids.sort_unstable();
+        for server_id in &server_ids {
+            sqlx::query("SELECT id FROM mcp_servers WHERE tenant_id=$1 AND id=$2 FOR KEY SHARE")
+                .bind(auth.tenant_id)
+                .bind(server_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        }
         // Validate all servers exist before any write (no partial write).
         let mut names = Vec::with_capacity(bindings.len());
         for b in bindings {

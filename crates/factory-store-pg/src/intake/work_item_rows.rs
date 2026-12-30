@@ -13,6 +13,7 @@ use factory_core::model::LimitCeiling;
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::db::lock_tenant_tx;
 use crate::db::{
     decode_json, encode_json, map_sqlx_err, work_item_status_list_sql, work_item_status_values,
 };
@@ -183,6 +184,10 @@ async fn tenant_at_active_cap_tx(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
 ) -> Result<bool, IntakeStoreError> {
+    // Serialize per-tenant creators so the count below is stable when
+    // the caller inserts: without this, concurrent enqueues each count
+    // below the cap and all insert, exceeding it.
+    lock_tenant_tx(tx, tenant_id).await?;
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM work_items \
          WHERE tenant_id = $1 AND status = ANY($2)",

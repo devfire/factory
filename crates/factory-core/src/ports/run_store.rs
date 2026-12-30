@@ -132,7 +132,9 @@ pub trait RunQueryStore: Send + Sync + 'static {
     /// Lists runs ordered by `created_at DESC, id DESC`. `after` is the
     /// keyset cursor of the last row of the previous page (`None` for
     /// the first page), so rows removed between pages cannot shift the
-    /// window and skip rows.
+    /// window and skip rows. The returned runs carry an empty
+    /// `workflow_yaml`: lists never load it (see
+    /// [`Self::get_run`]).
     async fn list_runs(
         &self,
         auth: &AuthContext,
@@ -142,7 +144,8 @@ pub trait RunQueryStore: Send + Sync + 'static {
 
     /// The newest runs started from one saved workflow, newest first.
     /// Returns [`RunStoreError::WorkflowNotFound`] for a workflow the tenant
-    /// does not have.
+    /// does not have. Like [`Self::list_runs`], the returned runs carry
+    /// an empty `workflow_yaml`.
     async fn list_workflow_runs(
         &self,
         auth: &AuthContext,

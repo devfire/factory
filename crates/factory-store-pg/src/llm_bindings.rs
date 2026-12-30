@@ -47,8 +47,11 @@ async fn connection_kind_tx(
     tenant_id: Uuid,
     llm_provider_id: Uuid,
 ) -> Result<String, LlmProviderStoreError> {
+    // `FOR KEY SHARE` blocks a concurrent delete of the connection
+    // until this transaction commits, so the binding insert below
+    // cannot fail with a raw FK violation against a just-deleted row.
     sqlx::query_scalar::<_, String>(
-        "SELECT kind FROM llm_providers WHERE tenant_id = $1 AND id = $2",
+        "SELECT kind FROM llm_providers WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE",
     )
     .bind(tenant_id)
     .bind(llm_provider_id)
@@ -300,9 +303,13 @@ impl PgStore {
         // One batched lookup (`= ANY($2)`) instead of N sequential
         // SELECTs; presence + kind-uniqueness validation preserves
         // input order exactly as the per-id loop did.
+        // `FOR KEY SHARE`, ordered by id: blocks concurrent deletes of
+        // the connections until commit (so the re-inserts cannot hit a
+        // raw FK violation) and keeps the lock order consistent with
+        // the delete-then-cascade path, so replace cannot deadlock it.
         let rows = sqlx::query_as::<_, KindRow>(
             "SELECT id, kind, enabled FROM llm_providers \
-             WHERE tenant_id = $1 AND id = ANY($2)",
+             WHERE tenant_id = $1 AND id = ANY($2) ORDER BY id FOR KEY SHARE",
         )
         .bind(auth.tenant_id)
         .bind(llm_provider_ids)

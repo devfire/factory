@@ -43,12 +43,19 @@ pub use crate::events::{ListenerLiveness, PG_EVENTS_CHANNEL, PgEventBus};
 #[derive(Debug, Clone)]
 pub struct PgStore {
     pool: PgPool,
+    /// Last orphan-blob prune, shared by every clone: the prune probe is
+    /// the most expensive sweep step, so it runs at most once an hour
+    /// instead of on every maintenance sweep (issue #549).
+    last_skill_blob_prune: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl PgStore {
     #[must_use]
-    pub const fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            last_skill_blob_prune: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     #[must_use]

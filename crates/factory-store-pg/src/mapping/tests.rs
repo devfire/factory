@@ -133,3 +133,69 @@ fn negative_counters_are_decode_errors() {
         ));
     }
 }
+
+#[test]
+fn run_list_columns_cover_run_response_without_yaml() {
+    // Every `RunResponse` field must be loadable from the list columns
+    // (JSON names map to their `_json` columns, micros to `cost_usd`);
+    // `workflow_yaml` must stay out of the list read (issue #550).
+    let columns: Vec<&str> = RUN_LIST_COLUMNS.split(", ").collect();
+    assert!(!columns.contains(&"workflow_yaml"));
+    for column in [
+        "id",
+        "workflow_id",
+        "workflow_revision",
+        "workflow_name",
+        "workflow_sha256",
+        "repo_url",
+        "repository_id",
+        "requested_by",
+        "work_item_id",
+        "change_request_url",
+        "base_commit_sha",
+        "prompt",
+        "verify_command_json",
+        "status",
+        "limits_json",
+        "transitions_count",
+        "active_seconds",
+        "cost_usd",
+        "created_at",
+        "updated_at",
+        "wall_clock_deadline_at",
+    ] {
+        assert!(columns.contains(&column), "missing list column {column}");
+    }
+
+    let now = Utc::now();
+    let row = RunListRow {
+        id: Uuid::new_v4(),
+        tenant_id: Uuid::nil(),
+        workflow_id: None,
+        workflow_revision: None,
+        workflow_name: "w".to_owned(),
+        workflow_sha256: "a".repeat(64),
+        repo_url: "https://example.com/r.git".to_owned(),
+        repository_id: None,
+        environment_json: serde_json::json!({}),
+        requested_by: "alice".to_owned(),
+        work_item_id: None,
+        source_issue_json: None,
+        change_request_url: None,
+        base_commit_sha: "a".repeat(40),
+        prompt: String::new(),
+        verify_command_json: serde_json::json!([]),
+        status: "pending".to_owned(),
+        status_detail_json: serde_json::json!({}),
+        limits_json: serde_json::to_value(RunLimits::default()).unwrap(),
+        transitions_count: 0,
+        active_seconds: 0,
+        cost_usd: 0,
+        created_at: now,
+        updated_at: now,
+        wall_clock_deadline_at: now,
+    };
+    let run = row.into_domain().unwrap();
+    assert_eq!(run.workflow_yaml, "");
+    assert_eq!(run.workflow_name, "w");
+}

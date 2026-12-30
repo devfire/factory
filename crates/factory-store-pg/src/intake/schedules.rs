@@ -16,7 +16,7 @@ use factory_core::intake::{
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
+use crate::db::{encode_json, is_unique_violation, lock_tenant_tx, map_sqlx_err};
 use crate::intake::rules::{validate_workflow_ref_for_patch_tx, validate_workflow_ref_tx};
 use crate::intake::schedule_rows::{
     SCHEDULE_COLUMNS, SCHEDULE_FIRING_COLUMNS, ScheduleFiringRow, ScheduleRow,
@@ -90,6 +90,10 @@ impl ScheduleStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
         lock_repository_tx(&mut tx, auth.tenant_id, spec.repository_id).await?;
         validate_workflow_ref_tx(&mut tx, auth.tenant_id, spec.workflow_id).await?;
+        // Serialize per-tenant creators so the count is stable when
+        // the insert below runs: concurrent creates would otherwise
+        // each count below the cap and all insert, exceeding it.
+        lock_tenant_tx(&mut tx, auth.tenant_id).await?;
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM schedules WHERE tenant_id = $1 AND archived_at IS NULL",
         )
