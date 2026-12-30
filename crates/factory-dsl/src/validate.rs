@@ -205,7 +205,7 @@ fn validate_inner(def: &WorkflowDef, require_output_limits: bool) -> Result<(), 
         validate_state_name(name, &mut issues);
         validate_state(name, state, def, &mut issues);
     }
-    validate_artifact_wiring(def, &mut issues);
+    crate::artifact_wiring::validate_artifact_wiring(def, &mut issues);
 
     if def.states.contains_key(&def.start_at) {
         validate_graph_reachability(def, &mut issues);
@@ -279,6 +279,7 @@ fn validate_error_equals(
     state_name: &str,
     field: &str,
     patterns: &[String],
+    catch: bool,
     issues: &mut Vec<String>,
 ) {
     for pattern in patterns {
@@ -295,8 +296,8 @@ fn validate_error_equals(
             ));
             continue;
         }
-        if TaskErrorCode::parse(pattern).is_none() {
-            match TaskErrorCode::suggest(pattern) {
+        match TaskErrorCode::parse(pattern) {
+            None => match TaskErrorCode::suggest(pattern) {
                 Some(code) => issues.push(format!(
                     "state `{state_name}`: `{field}` entry `{pattern}` is not a known error code; did you mean `{}`?",
                     code.name()
@@ -304,6 +305,20 @@ fn validate_error_equals(
                 None => issues.push(format!(
                     "state `{state_name}`: `{field}` entry `{pattern}` is not a known error code"
                 )),
+            },
+            Some(code) => {
+                let reachable = if catch {
+                    code.catchable()
+                } else {
+                    code.retryable()
+                };
+                if !reachable {
+                    let position = if catch { "catch" } else { "retry" };
+                    issues.push(format!(
+                        "state `{state_name}`: `{field}` entry `{pattern}` is a known error \
+                         code but can never reach a `{position}` rule"
+                    ));
+                }
             }
         }
     }
@@ -419,6 +434,7 @@ fn validate_task_state(name: &str, task: &TaskState, def: &WorkflowDef, issues: 
             name,
             &format!("retry[{idx}].error_equals"),
             &rule.error_equals,
+            false,
             issues,
         );
         if rule.max_attempts == 0 || rule.max_attempts > 20 {
@@ -457,6 +473,7 @@ fn validate_task_state(name: &str, task: &TaskState, def: &WorkflowDef, issues: 
             name,
             &format!("catch[{idx}].error_equals"),
             &rule.error_equals,
+            true,
             issues,
         );
         validate_target_exists(name, "catch.next", &rule.next, def, issues);
@@ -544,6 +561,13 @@ fn validate_omp_yolo_action(name: &str, action: &OmpYoloAction, issues: &mut Vec
         ));
     }
     validate_text(name, "omp_yolo.prompt", prompt, issues);
+    crate::placeholder::validate_placeholders(
+        name,
+        "omp_yolo.prompt",
+        prompt,
+        crate::placeholder::PROMPT_PLACEHOLDERS,
+        issues,
+    );
     validate_text(name, "omp_yolo.model", model, issues);
     if explicit_model_provider(model).is_none() {
         issues.push(format!(
@@ -562,6 +586,7 @@ fn validate_omp_yolo_action(name: &str, action: &OmpYoloAction, issues: &mut Vec
     }
     if let Some(schema) = output_schema {
         validate_text(name, "omp_yolo.output_schema", schema, issues);
+        crate::output_schema::validate_output_schema(name, schema, issues);
     }
     validate_artifact_paths(name, "inputs", inputs, issues);
     validate_artifact_paths(name, "outputs", outputs, issues);
@@ -600,58 +625,79 @@ fn validate_task_action(name: &str, action: &TaskAction, issues: &mut Vec<String
             validate_artifact_paths(name, "inputs", inputs, issues);
             validate_artifact_paths(name, "outputs", outputs, issues);
         }
-        TaskAction::GitPublish(GitPublishAction {
-            change_request_base,
-            change_request_title,
-            change_request_body,
-            ..
-        }) => {
-            let set = [
-                change_request_base,
-                change_request_title,
-                change_request_body,
-            ];
-            if set.iter().any(|o| o.is_some()) && set.iter().any(|o| o.is_none()) {
-                issues.push(format!(
+        TaskAction::GitPublish(action) => validate_git_publish_action(name, action, issues),
+    }
+}
+
+fn validate_git_publish_action(name: &str, action: &GitPublishAction, issues: &mut Vec<String>) {
+    let GitPublishAction {
+        change_request_base,
+        change_request_title,
+        change_request_body,
+        ..
+    } = action;
+    let set = [
+        change_request_base,
+        change_request_title,
+        change_request_body,
+    ];
+    if set.iter().any(|o| o.is_some()) && set.iter().any(|o| o.is_none()) {
+        issues.push(format!(
                     "state `{name}`: git_publish change-request fields must be set together (base, title, body)"
                 ));
-            }
-            if let Some(base) = change_request_base
-                && !is_valid_branch(base)
-            {
-                issues.push(format!(
-                    "state `{name}`: git_publish change_request_base is not a valid branch name"
-                ));
-            }
-            if let Some(title) = change_request_title
-                && !is_valid_change_request_title(title)
-            {
-                issues.push(format!(
+    }
+    if let Some(base) = change_request_base
+        && !is_valid_branch(base)
+    {
+        issues.push(format!(
+            "state `{name}`: git_publish change_request_base is not a valid branch name"
+        ));
+    }
+    if let Some(title) = change_request_title
+        && !is_valid_change_request_title(title)
+    {
+        issues.push(format!(
                     "state `{name}`: git_publish change_request_title must be 1..=200 non-whitespace chars without control characters"
                 ));
-            }
-            if let Some(body) = change_request_body
-                && !is_valid_change_request_body(body)
-            {
-                issues.push(format!(
+    }
+    if let Some(body) = change_request_body
+        && !is_valid_change_request_body(body)
+    {
+        issues.push(format!(
                     "state `{name}`: git_publish change_request_body must be non-empty, <= 16384 bytes, and free of NUL/control characters"
                 ));
-            }
-            if let Some(title) = change_request_title
-                && !has_literal_text(title)
-            {
-                issues.push(format!(
+    }
+    if let Some(title) = change_request_title {
+        crate::placeholder::validate_placeholders(
+            name,
+            "git_publish.change_request_title",
+            title,
+            crate::placeholder::WORK_ITEM_PLACEHOLDERS,
+            issues,
+        );
+    }
+    if let Some(body) = change_request_body {
+        crate::placeholder::validate_placeholders(
+            name,
+            "git_publish.change_request_body",
+            body,
+            crate::placeholder::WORK_ITEM_PLACEHOLDERS,
+            issues,
+        );
+    }
+    if let Some(title) = change_request_title
+        && !has_literal_text(title)
+    {
+        issues.push(format!(
                     "state `{name}`: git_publish change_request_title is made only of `{{{{work_item.*}}}}` placeholders and renders empty without a work item"
                 ));
-            }
-            if let Some(body) = change_request_body
-                && !has_literal_text(body)
-            {
-                issues.push(format!(
+    }
+    if let Some(body) = change_request_body
+        && !has_literal_text(body)
+    {
+        issues.push(format!(
                     "state `{name}`: git_publish change_request_body is made only of `{{{{work_item.*}}}}` placeholders and renders empty without a work item"
                 ));
-            }
-        }
     }
 }
 
@@ -705,77 +751,6 @@ fn has_literal_text(text: &str) -> bool {
         .replace("{{work_item.issue_number}}", "")
         .replace("{{work_item.close_keyword}}", "");
     !stripped.trim().is_empty()
-}
-
-/// Cross-checks artifact wiring: every `inputs` entry and every
-/// `wait_for_approval.plan_artifact` must be produced by some state
-/// (`outputs` or a catch `failure_artifact`), and a task with
-/// `require_approval_binding: true` must be the `on_approve` target of
-/// some approval gate (the only path that carries the binding).
-fn validate_artifact_wiring(def: &WorkflowDef, issues: &mut Vec<String>) {
-    let mut produced = BTreeSet::new();
-    let mut approved_targets = BTreeSet::new();
-    for state in def.states.values() {
-        match state {
-            StateDef::Task(task) => {
-                let outputs: &[String] = match &task.action {
-                    TaskAction::OmpYolo(action) => &action.outputs,
-                    TaskAction::Command(action) => &action.outputs,
-                    TaskAction::GitPublish(_) => &[],
-                };
-                produced.extend(outputs.iter().map(String::as_str));
-                for rule in &task.catch {
-                    if let Some(path) = &rule.failure_artifact {
-                        produced.insert(path.as_str());
-                    }
-                }
-            }
-            StateDef::WaitForApproval(wait) => {
-                approved_targets.insert(wait.on_approve.as_str());
-            }
-            StateDef::Choice(_) | StateDef::Pass(_) | StateDef::Succeed(_) | StateDef::Fail(_) => {}
-        }
-    }
-    for (name, state) in &def.states {
-        match state {
-            StateDef::Task(task) => {
-                let inputs: &[String] = match &task.action {
-                    TaskAction::OmpYolo(action) => &action.inputs,
-                    TaskAction::Command(action) => &action.inputs,
-                    TaskAction::GitPublish(_) => &[],
-                };
-                for path in inputs {
-                    if is_valid_relative_artifact_path(path) && !produced.contains(path.as_str()) {
-                        issues.push(format!(
-                            "state `{name}`: `inputs` entry `{path}` is never produced by any state's `outputs` or catch `failure_artifact`"
-                        ));
-                    }
-                }
-                if let TaskAction::OmpYolo(action) = &task.action
-                    && action.require_approval_binding
-                    && !approved_targets.contains(name.as_str())
-                {
-                    issues.push(format!(
-                        "state `{name}`: `require_approval_binding: true` needs an approval gate whose `on_approve` targets this state (no other path carries the binding)"
-                    ));
-                }
-            }
-            StateDef::WaitForApproval(wait)
-                if is_valid_relative_artifact_path(&wait.plan_artifact)
-                    && !produced.contains(wait.plan_artifact.as_str()) =>
-            {
-                issues.push(format!(
-                    "state `{name}`: `plan_artifact` `{}` is never produced by any state's `outputs` or catch `failure_artifact`",
-                    wait.plan_artifact
-                ));
-            }
-            StateDef::WaitForApproval(_)
-            | StateDef::Choice(_)
-            | StateDef::Pass(_)
-            | StateDef::Succeed(_)
-            | StateDef::Fail(_) => {}
-        }
-    }
 }
 
 /// Returns whether `path` is a valid relative artifact path (non-empty,

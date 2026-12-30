@@ -112,6 +112,23 @@ async fn malformed_binding_is_a_permanent_failure() {
 }
 
 #[tokio::test]
+async fn missing_input_binding_falls_back_to_latest_approved_binding() {
+    // A task reached via a non-on_approve edge (e.g. a catch loop back to
+    // an approved task) has no `binding` in its input; the store's latest
+    // approved binding is used instead of failing the run.
+    let (mut claimed, binding, artifact) = fixture();
+    claimed.task.input_json = serde_json::json!({});
+    let store = FakeStore {
+        latest_approval: Some(approved_request(&claimed, &binding)),
+    };
+    let artifacts = FakeArtifacts { artifact };
+    let verified = verify_approval_binding(&store, &artifacts, &claimed)
+        .await
+        .unwrap();
+    assert_eq!(verified.id, binding.plan_artifact_id);
+}
+
+#[tokio::test]
 async fn approved_matching_approval_is_accepted() {
     let (claimed, binding, artifact) = fixture();
     let store = FakeStore {

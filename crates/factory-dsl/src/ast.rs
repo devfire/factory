@@ -389,6 +389,13 @@ pub struct WaitForApprovalState {
 
 /// Artifact path a plan is read from unless a gate names another.
 pub const DEFAULT_PLAN_ARTIFACT: &str = "plan.md";
+
+/// Logical path of the host-injected workflow snapshot input file
+/// (`include_workflow_snapshot: true` steps).
+pub const WORKFLOW_SNAPSHOT_PATH: &str = "workflow.yaml";
+/// Logical path of the host-injected workflow review input file
+/// (`include_workflow_snapshot: true` steps).
+pub const WORKFLOW_REVIEW_PATH: &str = "workflow-review.md";
 pub(crate) const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 86_400;
 
 fn default_plan_artifact() -> String {

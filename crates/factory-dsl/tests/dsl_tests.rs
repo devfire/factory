@@ -900,3 +900,290 @@ fn publish_revision_on_a_read_only_workspace_is_rejected() {
         assert!(msg.contains("writable_worktree"), "{msg}");
     }
 }
+
+#[test]
+fn approval_binding_through_pass_state_is_accepted() {
+    // gate -> Pass (no result) -> task carries the binding: Pass forwards
+    // its input, which includes `binding` (METADATA_KEYS).
+    let yaml = r#"
+version: "1"
+name: gated-pass
+default_max_output_bytes: 1024
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      outputs: ["plan.md"]
+    next: Gate
+  Gate:
+    type: wait_for_approval
+    prompt: "ok?"
+    on_approve: Forward
+    on_reject: Done
+  Forward:
+    type: pass
+    next: Implement
+  Implement:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: p
+      require_approval_binding: true
+    end: true
+  Done:
+    type: succeed
+"#;
+    assert!(parse_and_validate(yaml).is_ok());
+}
+
+#[test]
+fn approval_binding_with_other_incoming_edge_is_rejected() {
+    // Implement is a gate's on_approve target but Verify's catch also
+    // routes to it; on that edge the input has no binding.
+    let yaml = r#"
+version: "1"
+name: gated-loop
+default_max_output_bytes: 1024
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      outputs: ["plan.md"]
+    next: Gate
+  Gate:
+    type: wait_for_approval
+    prompt: "ok?"
+    on_approve: Implement
+    on_reject: Done
+  Implement:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: p
+      require_approval_binding: true
+    next: Verify
+  Verify:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+    catch:
+      - error_equals: ["NonZeroExitCode"]
+        next: Implement
+    end: true
+  Done:
+    type: succeed
+"#;
+    let msg = parse_and_validate(yaml).unwrap_err().to_string();
+    assert!(msg.contains("require_approval_binding"), "{msg}");
+}
+
+#[test]
+fn invalid_output_schema_is_rejected() {
+    let workflow = |schema: &str| {
+        format!(
+            r#"
+version: "1"
+name: bad-schema
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: p
+      output_schema: '{schema}'
+    end: true
+"#
+        )
+    };
+    for schema in ["{\"type\":", "{\"type\":\"objekt\"}", "not json", "[]"] {
+        let msg = parse_and_validate(&workflow(schema))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("output_schema"), "{msg}");
+    }
+    assert!(parse_and_validate(&workflow("{\"type\":\"object\"}")).is_ok());
+}
+
+#[test]
+fn reserved_command_env_is_rejected() {
+    for var in ["PATH", "HOME", "HTTP_PROXY", "https_proxy"] {
+        let yaml = format!(
+            "version: \"1\"\nname: reserved-env\ndefault_max_output_bytes: 1024\nstart_at: A\nstates:\n  A:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      env:\n        {var}: /evil\n    end: true\n"
+        );
+        let msg = parse_and_validate(&yaml).unwrap_err().to_string();
+        assert!(msg.contains(var), "{msg}");
+    }
+}
+
+#[test]
+fn catch_on_unreachable_error_code_is_rejected() {
+    let yaml = r#"
+version: "1"
+name: dead-catch
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+    catch:
+      - error_equals: ["BudgetExceeded"]
+        next: Done
+    end: true
+  Done:
+    type: succeed
+"#;
+    let msg = parse_and_validate(yaml).unwrap_err().to_string();
+    assert!(msg.contains("BudgetExceeded"), "{msg}");
+}
+
+#[test]
+fn input_produced_only_by_later_state_is_rejected() {
+    let yaml = r#"
+version: "1"
+name: late-input
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      inputs: ["x.md"]
+    next: B
+  B:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      outputs: ["x.md"]
+    end: true
+"#;
+    let msg = parse_and_validate(yaml).unwrap_err().to_string();
+    assert!(msg.contains("never produced"), "{msg}");
+}
+
+#[test]
+fn host_provided_snapshot_inputs_are_accepted() {
+    let yaml = r#"
+version: "1"
+name: snapshot-inputs
+default_max_output_bytes: 1024
+start_at: Plan
+states:
+  Plan:
+    type: task
+    action:
+      kind: command
+      argv: ["true"]
+      outputs: ["plan.md"]
+    next: Review
+  Review:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: p
+      include_workflow_snapshot: true
+      inputs: ["plan.md", "workflow.yaml", "workflow-review.md"]
+    end: true
+"#;
+    assert!(parse_and_validate(yaml).is_ok());
+}
+
+#[test]
+fn unknown_placeholders_are_rejected() {
+    // omp_yolo prompt: misspelled run.* placeholder.
+    let prompt_yaml = r#"
+version: "1"
+name: bad-placeholder
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: '{{run.promt}}'
+    end: true
+"#;
+    let msg = parse_and_validate(prompt_yaml).unwrap_err().to_string();
+    assert!(msg.contains("run.promt"), "{msg}");
+
+    // git_publish title: run.* is never substituted there.
+    let title_yaml = r#"
+version: "1"
+name: bad-title-placeholder
+start_at: Publish
+states:
+  Publish:
+    type: task
+    action:
+      kind: git_publish
+      change_request_base: main
+      change_request_title: 'Factory: {{run.prompt}}'
+      change_request_body: "Body"
+    end: true
+"#;
+    let msg = parse_and_validate(title_yaml).unwrap_err().to_string();
+    assert!(msg.contains("run.prompt"), "{msg}");
+
+    // git_publish body: misspelled work_item.* placeholder.
+    let body_yaml = r#"
+version: "1"
+name: bad-body-placeholder
+start_at: Publish
+states:
+  Publish:
+    type: task
+    action:
+      kind: git_publish
+      change_request_base: main
+      change_request_title: "Title"
+      change_request_body: '{{work_item.titel}}'
+    end: true
+"#;
+    let msg = parse_and_validate(body_yaml).unwrap_err().to_string();
+    assert!(msg.contains("work_item.titel"), "{msg}");
+
+    // Known placeholders in each field validate.
+    let ok_yaml = r#"
+version: "1"
+name: good-placeholders
+default_max_output_bytes: 1024
+start_at: A
+states:
+  A:
+    type: task
+    action:
+      kind: omp_yolo
+      model: anthropic/claude-sonnet-4-5
+      prompt: '{{run.prompt}} {{work_item.title}}'
+    next: Publish
+  Publish:
+    type: task
+    action:
+      kind: git_publish
+      change_request_base: main
+      change_request_title: 'Fix {{work_item.issue_number}}'
+      change_request_body: 'See {{work_item.title}} at {{work_item.url}}'
+    end: true
+"#;
+    assert!(parse_and_validate(ok_yaml).is_ok());
+}

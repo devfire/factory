@@ -15,10 +15,7 @@ use crate::error::{DomainError, SharedStoreError};
 use crate::ids::Sha256Hex;
 use crate::model::WorkflowRun;
 
-/// Logical path of the injected workflow snapshot input file.
-pub const WORKFLOW_SNAPSHOT_PATH: &str = "workflow.yaml";
-/// Logical path of the injected host-generated review context input file.
-pub const WORKFLOW_REVIEW_PATH: &str = "workflow-review.md";
+pub use factory_dsl::{WORKFLOW_REVIEW_PATH, WORKFLOW_SNAPSHOT_PATH};
 
 /// One `command` state resolved exactly as the worker will execute it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +51,14 @@ pub fn resolve_command_argv(action: &CommandAction, run: &WorkflowRun) -> Option
 }
 
 /// Resolves the env a `command` state will execute: the run's snapshotted
-/// repository environment underlying the state's own `env`.
+/// repository environment underlying the state's own `env`, minus the
+/// Factory-reserved names the sandbox never forwards, so the resolved env
+/// is exactly what the worker will execute (and what reviewers see).
 #[must_use]
 pub fn resolve_command_env(action: &CommandAction, run: &WorkflowRun) -> BTreeMap<String, String> {
     let mut merged = run.environment.clone();
     merged.extend(action.env.clone());
+    merged.retain(|name, _| !factory_dsl::is_reserved_env_name(name));
     merged
 }
 

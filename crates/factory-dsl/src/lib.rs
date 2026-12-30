@@ -1,10 +1,13 @@
+pub mod artifact_wiring;
 pub mod ast;
 pub mod choice;
 pub mod env;
 pub mod error;
 pub mod hash;
 pub mod mcp;
+pub mod output_schema;
 pub mod parser;
+pub mod placeholder;
 pub mod serialize;
 pub mod task_error_code;
 pub mod validate;
@@ -13,12 +16,13 @@ pub use ast::{
     CatchRule, ChoiceCondition, ChoiceRule, ChoiceState, CommandAction, DEFAULT_PLAN_ARTIFACT,
     FACTORY_MAX_OUTPUT_BYTES, FailState, GitPublishAction, IdempotencyMode, MAX_SKILL_NAME_LEN,
     NetworkPolicy, OmpYoloAction, OutputByteLimit, PassState, RetryRule, SUPPORTED_VERSION,
-    StateDef, SucceedState, TaskAction, TaskState, WaitForApprovalState, WorkflowDef,
-    WorkspaceAccess, is_valid_skill_name,
+    StateDef, SucceedState, TaskAction, TaskState, WORKFLOW_REVIEW_PATH, WORKFLOW_SNAPSHOT_PATH,
+    WaitForApprovalState, WorkflowDef, WorkspaceAccess, is_valid_skill_name,
 };
 pub use choice::{eval_choice, eval_condition, resolve_path};
 pub use env::{
-    MAX_ENV_KEY_LEN, MAX_ENV_VALUE_LEN, MAX_ENV_VARS, is_valid_env_name, is_valid_env_value,
+    MAX_ENV_KEY_LEN, MAX_ENV_VALUE_LEN, MAX_ENV_VARS, is_reserved_env_name, is_valid_env_name,
+    is_valid_env_value,
 };
 pub use error::{DslError, JsonError, YamlError};
 pub use hash::{canonical_json, canonical_sha256};

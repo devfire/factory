@@ -96,6 +96,31 @@ impl TaskErrorCode {
         }
     }
 
+    /// Whether a `catch` rule naming this code can ever fire: only the
+    /// codes `route_task_failure` is called with under `allow_catch: true`
+    /// (`factory-core` worker outcome/harness-error paths) can be caught.
+    /// `PrepareFailed` is retried but never caught; the remaining codes
+    /// go through `fail_claimed` or the store and never reach `catch`.
+    #[must_use]
+    pub const fn catchable(self) -> bool {
+        matches!(
+            self,
+            TaskErrorCode::CostBudgetExceeded
+                | TaskErrorCode::HarnessError
+                | TaskErrorCode::NonZeroExitCode
+                | TaskErrorCode::OutputSchemaViolation
+                | TaskErrorCode::VerificationFailed
+        )
+    }
+
+    /// Whether a `retry` rule naming this code can ever fire: the
+    /// catchable codes plus `PrepareFailed`, which pre-flight retries
+    /// through `route_task_failure`.
+    #[must_use]
+    pub const fn retryable(self) -> bool {
+        self.catchable() || matches!(self, TaskErrorCode::PrepareFailed)
+    }
+
     /// Parses a DSL `error_equals` entry into a code.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
@@ -180,8 +205,9 @@ states:
             )
         };
         for code in TaskErrorCode::ALL {
-            assert!(
+            assert_eq!(
                 parse_and_validate(&workflow(code.name())).is_ok(),
+                code.retryable(),
                 "{}",
                 code.name()
             );

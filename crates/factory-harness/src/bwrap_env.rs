@@ -10,12 +10,9 @@ const MAX_ENV_VALUE_LEN: usize = 4_096;
 /// Workflow `command.env` entries for these variables are never forwarded so
 /// workflow configuration cannot override sandbox paths or redirect/bypass
 /// proxy controls (whether network access is enabled or disabled).
+/// Delegates to the DSL definition so validation and execution agree.
 pub(crate) fn is_factory_controlled_env(name: &str) -> bool {
-    matches!(name, "HOME" | "PATH")
-        || name.eq_ignore_ascii_case("HTTP_PROXY")
-        || name.eq_ignore_ascii_case("HTTPS_PROXY")
-        || name.eq_ignore_ascii_case("NO_PROXY")
-        || name.eq_ignore_ascii_case("ALL_PROXY")
+    factory_dsl::is_reserved_env_name(name)
 }
 
 /// Defence-in-depth validation of `HarnessCommand::Command { env }` before

@@ -23,6 +23,21 @@ pub fn is_valid_env_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Returns whether `name` is a variable Factory owns inside the sandbox:
+/// `HOME` and `PATH`, plus the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+/// `NO_PROXY`, `ALL_PROXY`, case-insensitive). The harness never forwards
+/// workflow entries for these names, so validation rejects them instead of
+/// letting authors believe they are in effect. Single source for the DSL
+/// validator, repository environment validation, and the harness.
+#[must_use]
+pub fn is_reserved_env_name(name: &str) -> bool {
+    matches!(name, "HOME" | "PATH")
+        || name.eq_ignore_ascii_case("HTTP_PROXY")
+        || name.eq_ignore_ascii_case("HTTPS_PROXY")
+        || name.eq_ignore_ascii_case("NO_PROXY")
+        || name.eq_ignore_ascii_case("ALL_PROXY")
+}
+
 /// Returns whether `value` is a valid `command.env` value:
 /// `<= MAX_ENV_VALUE_LEN` bytes and NUL-free.
 #[must_use]
@@ -42,6 +57,12 @@ pub(crate) fn validate_command_env(
         ));
     }
     for (key, value) in env {
+        if is_reserved_env_name(key) {
+            issues.push(format!(
+                "state `{state_name}`: command.env variable `{key}` is reserved by Factory \
+                 and is never forwarded to the sandbox"
+            ));
+        }
         if !is_valid_env_name(key) {
             issues.push(format!(
                 "state `{state_name}`: command.env contains invalid variable name `{key}` \

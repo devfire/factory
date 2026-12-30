@@ -358,28 +358,22 @@ async fn verify_approval_binding(
     artifacts: &dyn ArtifactStore,
     claimed: &ClaimedTask,
 ) -> Result<Artifact, RunStoreError> {
-    let binding_val = claimed
-        .task
-        .input_json
-        .get("binding")
-        .cloned()
-        .ok_or_else(|| {
-            RunStoreError::Domain(DomainError::ApprovalBindingMismatch {
-                reason: format!(
-                    "missing approval binding on task `{}`",
-                    claimed.task.state_name
-                ),
-            })
-        })?;
-    let binding: ApprovalBinding =
-        serde_json::from_value(binding_val).map_err(|e| RunStoreError::Decode {
-            entity: "approval_binding",
-            message: e.to_string(),
-            source: Some(Box::new(e)),
-        })?;
-
     // The binding carried in task input is untrusted: it must match an
-    // Approved approval recorded in the store for this run.
+    // Approved approval recorded in the store for this run. When the input
+    // carries no binding (a task reached via a path other than the
+    // `on_approve` edge, e.g. a catch loop back to an approved task), fall
+    // back to the store's latest approved binding instead of failing.
+    let input_binding: Option<ApprovalBinding> = match claimed.task.input_json.get("binding") {
+        Some(binding_val) => Some(serde_json::from_value(binding_val.clone()).map_err(|e| {
+            RunStoreError::Decode {
+                entity: "approval_binding",
+                message: e.to_string(),
+                source: Some(Box::new(e)),
+            }
+        })?),
+        None => None,
+    };
+
     let auth = AuthContext::system_for_tenant(claimed.tenant_id);
     let approval = store
         .get_latest_approval(&auth, claimed.run.id)
@@ -389,6 +383,7 @@ async fn verify_approval_binding(
                 reason: format!("no approval request found for run `{}`", claimed.run.id),
             })
         })?;
+    let binding = input_binding.unwrap_or_else(|| approval.binding.clone());
     if approval.run_id != claimed.run.id {
         return Err(RunStoreError::Domain(
             DomainError::ApprovalBindingMismatch {

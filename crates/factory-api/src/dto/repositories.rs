@@ -10,7 +10,7 @@ use factory_core::repository::{
     ForgeConnection, MAX_CONCURRENT_RUNS_CAP, Repository, RepositorySettings,
     RepositorySettingsPatch, RunAccess, WorkflowPolicy,
 };
-use factory_dsl::{MAX_ENV_VARS, is_valid_env_name, is_valid_env_value};
+use factory_dsl::{MAX_ENV_VARS, is_reserved_env_name, is_valid_env_name, is_valid_env_value};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -319,6 +319,14 @@ fn validate_environment(
     {
         return Err(ValidationError::Invalid(format!(
             "environment must hold at most {MAX_ENV_VARS} valid variable names and values"
+        )));
+    }
+    if let Some((name, _)) = environment
+        .iter()
+        .find(|(name, _)| is_reserved_env_name(name))
+    {
+        return Err(ValidationError::Invalid(format!(
+            "environment variable `{name}` is reserved by Factory and is never forwarded to the sandbox"
         )));
     }
     Ok(environment)
