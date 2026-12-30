@@ -281,11 +281,16 @@ impl OriginPolicy {
         }
         let scheme = self.request_scheme(headers, peer);
         if self.public_base_url.is_some() {
-            // Anchored: redirect only to a loopback anchor on the same port.
-            // A public anchor must not bounce the browser to 127.0.0.1.
+            // Anchored: redirect only to a different loopback anchor on the
+            // same port. A public anchor must not bounce the browser to
+            // 127.0.0.1, and an anchor that already matches the browser
+            // authority must not redirect to itself.
             let effective = self.effective_authority(headers, peer)?;
             let (effective_host, effective_port) = split_authority(&effective);
-            if port != effective_port || !authority_host_is_loopback(&effective_host) {
+            if port != effective_port
+                || !authority_host_is_loopback(&effective_host)
+                || normalize_authority(&browser, scheme) == normalize_authority(&effective, scheme)
+            {
                 return None;
             }
             return Some(format!("{scheme}://{effective}{path_and_query}"));
@@ -638,6 +643,52 @@ mod tests {
         assert_eq!(
             anchored_loopback.canonical_loopback_location(
                 &headers_with(&[("host", "localhost:9999")]),
+                None,
+                "/ui/login"
+            ),
+            None
+        );
+        // Anchored to `localhost`: do not redirect to the same authority.
+        let anchored_localhost = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("http://localhost:8888").unwrap()),
+        );
+        let localhost_host = headers_with(&[("host", "localhost:8888")]);
+        assert_eq!(
+            anchored_localhost.canonical_loopback_location(&localhost_host, None, "/ui/login"),
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_loopback_location_normalizes_localhost_anchor_variants() {
+        let anchored_localhost = OriginPolicy::new(
+            Vec::new(),
+            Some(Url::parse("http://localhost:8888").unwrap()),
+        );
+        assert_eq!(
+            anchored_localhost.canonical_loopback_location(
+                &headers_with(&[("host", "LOCALHOST.:8888")]),
+                None,
+                "/ui/login"
+            ),
+            None
+        );
+        assert_eq!(
+            anchored_localhost
+                .canonical_loopback_location(
+                    &headers_with(&[("host", "app.localhost:8888")]),
+                    None,
+                    "/ui/login"
+                )
+                .as_deref(),
+            Some("http://localhost:8888/ui/login")
+        );
+        let anchored_localhost_default_port =
+            OriginPolicy::new(Vec::new(), Some(Url::parse("http://localhost").unwrap()));
+        assert_eq!(
+            anchored_localhost_default_port.canonical_loopback_location(
+                &headers_with(&[("host", "localhost")]),
                 None,
                 "/ui/login"
             ),
