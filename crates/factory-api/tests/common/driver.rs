@@ -190,9 +190,36 @@ pub fn valid_body(operation_id: &str) -> Value {
     }
 }
 
+/// `op` with its path filled in, taking a distinct id per UUID path
+/// segment (in path order) from `ids`.
+///
+/// Cross-tenant checks need every segment to name an object that exists in
+/// the foreign tenant; a single repeated id would make a nested segment
+/// name the wrong kind of object, so the 404 could come from the nested
+/// lookup instead of the tenant filter under test.
+pub fn call_with_ids(
+    op: &Operation<'_>,
+    token: &str,
+    tenant: Uuid,
+    user: Uuid,
+    ids: &[Uuid],
+) -> Call {
+    fill_path(op, token, tenant, user, &mut ids.iter().copied())
+}
+
 /// `op` with its path filled in: `tenant`/`user` for those ids, `id` for the
 /// other UUIDs.
 pub fn call(op: &Operation<'_>, token: &str, tenant: Uuid, user: Uuid, id: Uuid) -> Call {
+    fill_path(op, token, tenant, user, &mut std::iter::repeat_n(id, 16))
+}
+
+fn fill_path(
+    op: &Operation<'_>,
+    token: &str,
+    tenant: Uuid,
+    user: Uuid,
+    ids: &mut impl Iterator<Item = Uuid>,
+) -> Call {
     let uri = op
         .path
         .split('/')
@@ -206,7 +233,10 @@ pub fn call(op: &Operation<'_>, token: &str, tenant: Uuid, user: Uuid, id: Uuid)
             "{kind}" => "bedrock".to_owned(),
             "{revision}" => "1".to_owned(),
             "{log_id}" => "input".to_owned(),
-            s if s.starts_with('{') => id.to_string(),
+            s if s.starts_with('{') => ids
+                .next()
+                .expect("not enough ids for UUID path segments")
+                .to_string(),
             s => s.to_owned(),
         })
         .collect::<Vec<_>>()

@@ -4,9 +4,14 @@
 //! Fails loudly if `omp` is missing; ignored by default (CI gate in #110).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use factory_core::model::CostUsd;
+use factory_harness::omp::build_omp_yolo_argv;
+use factory_harness::proxy::render_omp_mcp_config_yml;
 
 fn omp_bin() -> PathBuf {
     if let Ok(p) = std::env::var("OMP_BIN") {
@@ -20,35 +25,112 @@ fn omp_bin() -> PathBuf {
     PathBuf::from("omp")
 }
 
-fn run_omp(ws: &Path, home: &Path, extra: &[String]) -> bool {
+struct OmpRun {
+    success: bool,
+    timed_out: bool,
+    output: String,
+}
+
+/// Runs omp with the production argv builder and the production overlay.
+/// Only the sandbox-only paths (`/workspace`, the in-sandbox config path,
+/// and argv[0]) are substituted with this host's equivalents; every flag
+/// — including `--config` and `--only-mcp` — comes from
+/// [`build_omp_yolo_argv`], so an omp that rejects those flags cannot
+/// pass by being handed a friendlier argv.
+fn run_omp(
+    ws: &Path,
+    home: &Path,
+    factory_cfg: &Path,
+    mcp_names: &[String],
+    use_config: bool,
+) -> OmpRun {
     let omp = omp_bin();
+    let prod_argv = build_omp_yolo_argv(
+        "omp",
+        "nonexistent/nope",
+        CostUsd::try_from_micros(1_000_000).unwrap(),
+        Duration::from_secs(30),
+        None,
+        &[],
+        mcp_names,
+    );
+    let host_args: Vec<String> = prod_argv
+        .into_iter()
+        .skip(1)
+        .filter_map(|a| {
+            if a == "--cwd=/workspace" {
+                Some(format!("--cwd={}", ws.display()))
+            } else if a == "--config=/home/sandbox/.omp/agent/factory-mcp-config.yml" {
+                // Control (use_config=false) drops the overlay entirely to
+                // prove the canary fires without it; the isolated arm
+                // keeps the production flag untouched.
+                use_config.then(|| format!("--config={}", factory_cfg.display()))
+            } else {
+                Some(a)
+            }
+        })
+        .collect();
     let mut cmd = Command::new(&omp);
-    cmd.args(["-p", "--no-session", "--no-pty", "--model=nonexistent/nope"])
-        .arg(format!("--cwd={}", ws.display()))
-        .args(extra)
-        .arg("hi")
+    cmd.args(&host_args)
         .env("HOME", home)
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .unwrap_or_else(|e| panic!("omp missing or not executable ({}): {e}", omp.display()));
+    // Production argv reads the prompt from stdin (`omp -p`).
+    if let Some(mut s) = child.stdin.take() {
+        drop(s.write_all(b"hi"));
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return true,
+            Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
+                timed_out = true;
                 drop(child.kill());
                 drop(child.wait());
-                return true; // timeout still counts as ran; canary file is the assertion
+                break;
             }
             Err(e) => panic!("waiting on omp: {e}"),
         }
     }
+    let Ok(out) = child.wait_with_output() else {
+        return OmpRun {
+            success: false,
+            timed_out,
+            output: String::new(),
+        };
+    };
+    let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
+    output.push_str(&String::from_utf8_lossy(&out.stderr));
+    OmpRun {
+        success: out.status.success(),
+        timed_out,
+        output,
+    }
+}
+
+/// Proves omp got past startup: it accepted `--config`/`--only-mcp` and
+/// reached model resolution, where the deliberately nonexistent model
+/// errors. An omp that rejects those flags exits at once with an
+/// unknown-flag error and never mentions the model — that must FAIL.
+fn assert_past_startup(run: &OmpRun) {
+    assert!(
+        !run.timed_out,
+        "omp timed out instead of reaching the model error: {}",
+        run.output
+    );
+    assert!(
+        run.output.contains("nonexistent/nope"),
+        "omp did not reach model resolution (did it reject --config/--only-mcp?): {}",
+        run.output
+    );
 }
 
 struct Fixture {
@@ -79,11 +161,8 @@ fn fixture() -> Fixture {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let factory_cfg = dir.path().join("factory-mcp-config.yml");
-    std::fs::write(
-        &factory_cfg,
-        "mcp:\n  enableProjectConfig: false\n  shared: false\n  notifications: false\n",
-    )
-    .unwrap();
+    // The production overlay, byte for byte — not a hand-written copy.
+    std::fs::write(&factory_cfg, render_omp_mcp_config_yml()).unwrap();
     Fixture {
         _dir: dir,
         ws,
@@ -188,7 +267,10 @@ fn omp_project_config_isolation_canary() {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, &content).unwrap();
         drop(std::fs::remove_file(&f.fired));
-        run_omp(&f.ws, &f.home, &[]);
+        // Control: the same production argv minus --config, proving the
+        // canary would fire without the Factory overlay.
+        let control = run_omp(&f.ws, &f.home, &f.factory_cfg, &[], false);
+        assert_past_startup(&control);
         if control_must_fire {
             assert!(
                 f.fired.exists(),
@@ -196,11 +278,15 @@ fn omp_project_config_isolation_canary() {
             );
         }
         drop(std::fs::remove_file(&f.fired));
-        run_omp(
-            &f.ws,
-            &f.home,
-            &[format!("--config={}", f.factory_cfg.display())],
+        let isolated = run_omp(&f.ws, &f.home, &f.factory_cfg, &[], true);
+        // Exit status is asserted, not ignored: the nonexistent model
+        // must make omp exit unsuccessfully after startup.
+        assert!(
+            !isolated.success,
+            "isolated omp unexpectedly succeeded: {}",
+            isolated.output
         );
+        assert_past_startup(&isolated);
         assert!(
             !f.fired.exists(),
             "isolation failure: {rel:?} fired stdio canary despite --config"
@@ -217,14 +303,16 @@ fn omp_project_config_isolation_canary() {
     )
     .unwrap();
     drop(std::fs::remove_file(&f.fired));
-    run_omp(
-        &f.ws,
-        &f.home,
-        &[
-            format!("--config={}", f.factory_cfg.display()),
-            "--only-mcp=github".to_owned(),
-        ],
+    // Production argv with --only-mcp=github (via mcp_names): omp must
+    // accept the flag and reach model resolution; the repo stdio server
+    // must not fire (only the user-level HTTP "github" may load).
+    let shadow = run_omp(&f.ws, &f.home, &f.factory_cfg, &["github".to_owned()], true);
+    assert!(
+        !shadow.success,
+        "shadow omp unexpectedly succeeded: {}",
+        shadow.output
     );
+    assert_past_startup(&shadow);
     assert!(
         !f.fired.exists(),
         "--only-mcp=github shadowed by hostile repo stdio server"

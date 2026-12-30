@@ -162,7 +162,15 @@ async fn pg_phase2_lease_expiry_outcome_unknown_and_approval_timeout_race(pool: 
         ),
         store.sweep_maintenance(t_exp, 50),
     );
-    assert!(dec_res.is_err(), "expired approval must not succeed");
+    // At t_exp the gate is already expired (`expires_at <= now`), so the
+    // decision must fail in either order — and with the exact expired
+    // error, not just any error (deadlock/connection errors would also
+    // satisfy a bare `is_err`).
+    let dec_err = dec_res.unwrap_err();
+    assert!(
+        matches!(&dec_err, RunStoreError::InvalidTransition { reason } if reason.contains("has expired")),
+        "expected expired-approval InvalidTransition, got {dec_err:?}"
+    );
     assert_eq!(sweep_res.unwrap().expired_approvals, 1);
     assert_eq!(
         store.get_run(&auth, run.id).await.unwrap().status,
@@ -504,5 +512,121 @@ async fn pg_reclaimed_lease_charges_active_time_to_run(pool: PgPool) {
     assert_eq!(
         store.get_run(&auth, run.id).await.unwrap().active_seconds,
         42
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_approval_decision_just_before_expiry_beats_sweep(pool: PgPool) {
+    // Companion to the race in `pg_phase2_...`: one second BEFORE the gate
+    // expires the decision is still valid, so it must win in either order
+    // while the sweep expires nothing.
+    let store = PgStore::new(pool);
+    let auth = test_auth(&store).await;
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let run = store
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("p2-pre-expiry-run").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Inline {
+                    workflow_name: "w".to_owned(),
+                    workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml")
+                        .to_owned(),
+                },
+                target: factory_core::model::RunTarget::Url("/r".to_owned()),
+                base_commit_sha: factory_core::ids::CommitSha::parse(
+                    "abc0000000000000000000000000000000000000",
+                )
+                .unwrap(),
+                prompt: "p".to_owned(),
+                verify_command: vec!["true".to_owned()],
+                limits: RunLimits::default(),
+                llm_provider_ids: vec![],
+                mcp_server_ids: vec![],
+            },
+            t0,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let w1 = WorkerId::parse("w1").unwrap();
+    let c1 = store
+        .claim_next_task(&w1, Duration::from_secs(60), t0)
+        .await
+        .unwrap()
+        .unwrap();
+    let art = store
+        .put_artifact(
+            &auth,
+            PutArtifactRequest {
+                run_id: run.id,
+                task_id: c1.task.id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"# Plan".to_vec(),
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: c1.task.id,
+                    lease_owner: w1,
+                    lease_epoch: c1.lease_epoch,
+                },
+                output_json: serde_json::json!({}),
+                output_revision: None,
+                artifacts: Vec::new(),
+                active_seconds_delta: 1,
+                next: NextRunAction::WaitForApproval {
+                    state_name: StateName::parse("WaitForApproval").unwrap(),
+                    binding: ApprovalBinding {
+                        plan_artifact_id: art.id,
+                        plan_sha256: art.sha256,
+                        base_commit_sha: run.base_commit_sha.clone(),
+                        workflow_sha256: run.workflow_sha256.clone(),
+                    },
+                    prompt: "Approve?".to_owned(),
+                    timeout: Duration::from_secs(60),
+                    use_output_revision: false,
+                },
+            },
+            t0,
+        )
+        .await
+        .unwrap();
+
+    let t_pre = t0 + chrono::Duration::seconds(59);
+    let approval_id = store
+        .get_latest_approval(&auth, run.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let approve_key = IdempotencyKey::parse("race-pre-approve").unwrap();
+    let (dec_res, sweep_res) = tokio::join!(
+        store.decide_approval_idempotent(
+            &auth,
+            &approve_key,
+            run.id,
+            approval_id,
+            &ApprovalDecision::Approve { comment: None },
+            t_pre
+        ),
+        store.sweep_maintenance(t_pre, 50),
+    );
+    let decided = dec_res.unwrap();
+    assert_eq!(
+        decided.into_inner().status,
+        factory_core::model::ApprovalStatus::Approved
+    );
+    assert_eq!(sweep_res.unwrap().expired_approvals, 0);
+    assert_eq!(
+        store.get_run(&auth, run.id).await.unwrap().status,
+        RunStatus::Running
     );
 }

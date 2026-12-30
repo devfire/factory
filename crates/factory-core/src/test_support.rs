@@ -171,6 +171,14 @@ define_stub_trait! {
             limit: u32,
         ) -> Result<Vec<RunEvent>, RunStoreError>;
 
+        async fn list_task_output(
+            &self,
+            auth: &AuthContext,
+            run_id: RunId,
+            after_seq: i64,
+            limit: u32,
+        ) -> Result<Vec<crate::model::LiveOutputChunk>, RunStoreError>;
+
     }
 }
 

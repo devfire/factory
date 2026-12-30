@@ -271,6 +271,18 @@ impl RunQueryStore for FakeStore {
     ) -> Result<Vec<RunEvent>, RunStoreError> {
         unimplemented!()
     }
+
+    async fn list_task_output(
+        &self,
+        _: &AuthContext,
+        _: RunId,
+        _: i64,
+        _: u32,
+    ) -> Result<Vec<factory_core::model::LiveOutputChunk>, RunStoreError> {
+        // This fake records no live output; stated explicitly now that
+        // the port method is required.
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]

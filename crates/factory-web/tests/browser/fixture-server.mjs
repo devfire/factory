@@ -1,6 +1,12 @@
 // Stand-in for factory-web: serves the real templates/dashboard.js under the
-// production CSP, with page markup mirroring index.html / run.html and SSE
-// streams and failures that each test drives.
+// production CSP, with page markup mirroring the real templates and SSE
+// streams and failures that each test drives. The run page mirrors run.html:
+// the approval form posts to /ui/runs/{id}/decision with a hidden csrf_token,
+// a hidden approval_id, a comment input and both decision buttons, and steps
+// are one .step-panel per step, each holding .step-visit articles whose
+// details carry data-key="<task>:<section>". The live-region page mirrors
+// schedules.html: .live-region[data-live] holds the table plus an edit form
+// with a text input and a named select, so the swap can actually touch them.
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -52,11 +58,11 @@ const indexPage = runs => layout(`${liveIndicator}
 </tbody></table>
 <dialog class="detail-screen"></dialog>`);
 
-const runPage = (item, hideReject = false) => layout(`<div id="workflow">${pipeline(item)}</div>
+const runPage = (item, state = {}) => layout(`<div id="workflow">${pipeline(item)}</div>
 <section id="details" data-run-id="${item.id}">
   <div class="detail-header">${liveIndicator}</div>
   <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a><a class="detail-tab" href="#output">Live output</a><a class="detail-tab" href="#trace">Trace</a></nav>
-  <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form><input name="comment" aria-label="Comment"><button type="submit" name="decision" value="approve">Approve</button>${hideReject ? '' : '<button type="submit" name="decision" value="reject">Reject</button>'}</form></section><section id="output">
+  <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form method="post" action="/ui/runs/${item.id}/decision"><input type="hidden" name="csrf_token" value="t"><input type="hidden" name="approval_id" value="${state.approvalId}"><input name="comment" aria-label="Comment"><button type="submit" name="decision" value="approve">Approve</button>${state.hideReject ? '' : '<button type="submit" name="decision" value="reject">Reject</button>'}</form></section><section id="output">
     <p data-output-error hidden>Live output is unavailable. <button type="button" data-output-retry>Retry</button></p>
     <pre data-run-output></pre>
   </section><section id="trace"><p data-trace-totals><span>Cost $<span data-trace-cost>0.0000</span></span><span>Unattributed $<span data-trace-unattributed>0.0000</span></span><span><span data-trace-llm-calls>0</span> model calls</span><span><span data-trace-input-tokens>0</span> tokens in</span><span><span data-trace-output-tokens>0</span> out</span><span><span data-trace-cache-tokens>0</span> cache read</span></p><ol data-trace>
@@ -65,6 +71,8 @@ const runPage = (item, hideReject = false) => layout(`<div id="workflow">${pipel
   </ol></section><section id="step"><div class="step-panel" data-step="Implement">
   <article class="step-visit" data-task="task-1"><details class="step-section" open data-key="task-1:events"><summary>Events</summary><p>e1</p></details><details class="step-section" data-key="task-1:output"><summary>Output</summary><p>o1</p></details></article>
   <article class="step-visit" data-task="task-2"><details class="step-section" data-key="task-2:events"><summary>Events</summary><p>e2</p></details><details class="step-section" data-key="task-2:output"><summary>Output</summary><p>o2</p></details></article>
+  </div><div class="step-panel" data-step="Review">
+  <article class="step-visit" data-task="task-3"><details class="step-section" open data-key="task-3:events"><summary>Events</summary><p>e3</p></details><details class="step-section" data-key="task-3:output"><summary>Output</summary><p>o3</p></details></article>
   </div></section></div>
 </section>`);
 
@@ -82,14 +90,13 @@ const liveRegionPage = status => layout(`${liveIndicator}
 <div class="live-region" data-live="/ui/live/events"><table><tbody>
   <tr><td id="status">${status}</td></tr>
   <tr><td><details><summary>Details</summary><pre>more</pre></details></td></tr>
-</tbody></table><form action="/ui/live/action"><button type="submit">Disable</button></form></div>
-<input id="name" aria-label="Name">`);
+</tbody></table><form action="/ui/live/action"><input id="name" name="name" aria-label="Name"><select name="priority" aria-label="Priority"><option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option></select><button type="submit">Disable</button></form></div>`);
 
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);
   const streams = new Map(); // SSE path -> set of open responses
   const requests = []; // every request URL, so tests can see stream cursors
-  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false, status: 'queued', hideReject: false };
+  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false, status: 'queued', hideReject: false, approvalId: 'approval-1' };
 
   const server = createServer((request, response) => {
     requests.push(request.url);
@@ -125,7 +132,7 @@ export async function startFixtureServer(runs) {
       state.failRunFetches -= 1;
       return reply(503, 'text/plain', 'Unavailable');
     }
-    return reply(200, 'text/html', runPage(item, state.hideReject));
+    return reply(200, 'text/html', runPage(item, state));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

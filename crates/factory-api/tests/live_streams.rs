@@ -19,16 +19,24 @@ use factory_api::dto::{
 use factory_api::services::stream::{MAX_SSE_PER_SESSION, StreamHub};
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
-use factory_core::ids::{CommitSha, ExternalExecutionId, IdempotencyKey, WorkerId, WorkflowId};
+use factory_core::ids::{
+    CommitSha, ExternalExecutionId, IdempotencyKey, McpServerId, WorkerId, WorkflowId,
+};
 use factory_core::intake::{
-    DispatchCandidate, DispatchOutcome, EnqueueOutcome, NewWorkItem, WorkItemCreator,
-    WorkItemStore, WorkPriority, WorkSourceKind,
+    DispatchCandidate, DispatchOutcome, EnqueueOutcome, MisfirePolicy, NewWorkItem, OverlapPolicy,
+    ScheduleSpec, ScheduleStore, WorkItemCreator, WorkItemStore, WorkPriority, WorkSourceKind,
+};
+use factory_core::llm_provider::{LlmProviderKind, NewLlmProviderConnection};
+use factory_core::mcp::{
+    McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerName, McpTransport, NewMcpServer,
 };
 use factory_core::model::{
     AttemptKind, CostUsd, LimitCeiling, OutputChunk, ProcessStream, RunStatus,
 };
+use factory_core::ports::SkillStore;
 use factory_core::ports::{CompleteTaskTransition, LeaseFence, NextRunAction, RunWorkerStore};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
+use factory_core::skill::CreateSkillRequest;
 use factory_store_pg::PgEventBus;
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
@@ -92,20 +100,20 @@ async fn snapshot_streams_follow_the_backlog_and_runs(pool: PgPool) {
         role: TenantRole::Owner,
         login: "admin".to_owned(),
     };
-    let connection = store
-        .insert_connection(
-            &auth,
-            "github.com",
-            &VerifiedInstallation {
-                installation_id: 900,
-                account_id: 900,
-                account_login: "org900".to_owned(),
-                account_type: ForgeAccountType::Organization,
-            },
-            common::fixed_now(),
-        )
-        .await
-        .unwrap();
+    let connection = factory_core::repository::RepositoryStore::insert_connection(
+        store.as_ref(),
+        &auth,
+        "github.com",
+        &VerifiedInstallation {
+            installation_id: 900,
+            account_id: 900,
+            account_login: "org900".to_owned(),
+            account_type: ForgeAccountType::Organization,
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap();
     let repository = store
         .create_repository(
             &auth,
@@ -356,16 +364,32 @@ async fn resource_lists_follow_writes(pool: PgPool) {
     tokio::spawn(async move { axum::serve(listener, router).await });
     let client = FactoryClient::new(&base, SecretString::from(w.admin.clone())).unwrap();
 
+    let store = common::pg_store(pool.clone());
+    let auth = AuthContext {
+        user_id: w.admin_user,
+        tenant_id: w.admin_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Owner,
+        login: "admin".to_owned(),
+    };
+
     let mut workflows = client.stream_workflows(None, None).await.unwrap();
     until(&mut workflows, |list| list.workflows.is_empty()).await;
     let mut schedules = client.stream_schedules(None, None).await.unwrap();
     until(&mut schedules, |list| list.schedules.is_empty()).await;
-    client.stream_repositories(None).await.unwrap();
-    client.stream_forge_connections().await.unwrap();
-    client.stream_llm_providers().await.unwrap();
-    client.stream_mcp_servers().await.unwrap();
-    client.stream_skills().await.unwrap();
+    let mut repositories = client.stream_repositories(None).await.unwrap();
+    until(&mut repositories, |list| list.repositories.is_empty()).await;
+    let mut forge = client.stream_forge_connections().await.unwrap();
+    until(&mut forge, |list| list.connections.is_empty()).await;
+    let mut llm = client.stream_llm_providers().await.unwrap();
+    until(&mut llm, |list| list.llm_providers.is_empty()).await;
+    let mut mcp = client.stream_mcp_servers().await.unwrap();
+    until(&mut mcp, |list| list.mcp_servers.is_empty()).await;
+    let mut skills = client.stream_skills().await.unwrap();
+    until(&mut skills, |list| list.skills.is_empty()).await;
 
+    // One real write per resource, each followed by its own stream event.
+    // Previously the last five streams were opened and dropped unchecked.
     let mut create = Call::new(axum::http::Method::POST, "/v1/workflows", &w.admin);
     create.body = Some(
         json!({ "workflow_yaml": include_str!("../../../examples/walking-skeleton.yaml") })
@@ -373,7 +397,119 @@ async fn resource_lists_follow_writes(pool: PgPool) {
     );
     let (status, workflow) = create.send(&w.router).await;
     assert_eq!(status, 201, "{workflow}");
+    let workflow_id: Uuid = workflow["workflow"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     until(&mut workflows, |list| list.workflows.len() == 1).await;
+
+    let connection = factory_core::repository::RepositoryStore::insert_connection(
+        store.as_ref(),
+        &auth,
+        "github.com",
+        &VerifiedInstallation {
+            installation_id: 910,
+            account_id: 910,
+            account_login: "org910".to_owned(),
+            account_type: ForgeAccountType::Organization,
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap();
+    until(&mut forge, |list| list.connections.len() == 1).await;
+
+    let repository = store
+        .create_repository(
+            &auth,
+            &NewRepository {
+                connection_id: connection.id,
+                forge_repository_id: 91_000,
+                owner: "org910".to_owned(),
+                name: "app".to_owned(),
+                clone_url: "https://github.com/org910/app.git".to_owned(),
+                settings: RepositorySettings::default(),
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    until(&mut repositories, |list| list.repositories.len() == 1).await;
+
+    store
+        .create_schedule(
+            &auth,
+            &ScheduleSpec {
+                repository_id: repository.id,
+                name: "nightly".to_owned(),
+                enabled: true,
+                cron_expr: "0 3 * * *".to_owned(),
+                target_ref: "main".to_owned(),
+                prompt: "Do it".to_owned(),
+                workflow_id: WorkflowId::from_uuid(workflow_id),
+                verify_command: vec!["true".to_owned()],
+                limits: LimitCeiling::default(),
+                priority: WorkPriority::Normal,
+                overlap_policy: OverlapPolicy::Skip,
+                misfire_policy: MisfirePolicy::FireOnce,
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    until(&mut schedules, |list| list.schedules.len() == 1).await;
+
+    factory_core::llm_provider::LlmProviderStore::insert_connection(
+        store.as_ref(),
+        &auth,
+        &NewLlmProviderConnection {
+            id: Uuid::new_v4(),
+            kind: LlmProviderKind::openrouter(),
+            display_name: "OpenRouter".to_owned(),
+            key_label: Some("factory-live".to_owned()),
+            account_label: None,
+            config_json: serde_json::json!({}),
+            secret_encrypted: Some(b"ciphertext".to_vec()),
+            key_id: Some("v1".to_owned()),
+            provider_expires_at: None,
+        },
+        common::fixed_now(),
+    )
+    .await
+    .unwrap();
+    until(&mut llm, |list| list.llm_providers.len() == 1).await;
+
+    store
+        .create_mcp_server(
+            &auth,
+            &NewMcpServer {
+                id: McpServerId::new(),
+                name: McpServerName::parse("github").unwrap(),
+                transport: McpTransport::Http,
+                endpoint_url: McpEndpointUrl::parse("https://example.com/mcp").unwrap(),
+                auth_mode: McpAuthMode::None,
+                oauth_scopes: None,
+                oauth_client_profile: None,
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    until(&mut mcp, |list| list.mcp_servers.len() == 1).await;
+
+    store
+        .create_skill(
+            &auth,
+            &CreateSkillRequest {
+                markdown: "---\nname: live-skill\ndescription: Live\n---\n# live-skill\n\nBody.\n"
+                    .to_owned(),
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    until(&mut skills, |list| list.skills.len() == 1).await;
     cancel.cancel();
 }
 

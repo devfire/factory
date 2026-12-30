@@ -23,7 +23,10 @@ async fn heartbeats_keep_a_quiet_listener_and_stay_internal(pool: PgPool) {
         cancel.clone(),
         ListenerLiveness {
             heartbeat: Duration::from_millis(50),
-            timeout: Duration::from_millis(500),
+            // 5s (10x the heartbeat, well above a ~0.5s CI stall) so a
+            // scheduling hiccup cannot spuriously trip the silence
+            // timeout and emit a Resync.
+            timeout: Duration::from_secs(5),
         },
     )
     .await

@@ -30,7 +30,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct FixedClock;
@@ -279,8 +279,16 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
     let store = Arc::new(PgStore::new(pool));
     let alice = seed_admin(&store).await;
     let mock = MockServer::start().await;
+    // Body matcher: only a code exchange for the test code with the
+    // PKCE method matches. A request with a wrong body gets wiremock's
+    // 404, so the exchange fails and the callback cannot succeed — the
+    // old method+path-only mock answered any body.
     Mock::given(method("POST"))
         .and(path("/api/v1/auth/keys"))
+        .and(body_partial_json(serde_json::json!({
+            "code": "abc",
+            "code_challenge_method": "S256",
+        })))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({ "key": SENTINEL })),
         )

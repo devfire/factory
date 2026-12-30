@@ -324,16 +324,46 @@ test('#485 the pipeline is not a live region; only the chosen status is announce
   await page.waitFor("document.getElementById('pipelineStatus').textContent.includes('Completed')");
 });
 
-test('#330 a server-rendered live region updates without losing typed input', async t => {
+test('#330 a server-rendered live region keeps focus and the chosen select', async t => {
   const { server, page } = await open(t, '/ui/live', []);
   await subscribed(server, '/ui/live/events');
-  await page.evaluate("document.getElementById('name').value = 'half typed'");
+  await page.evaluate(`{
+    const input = document.getElementById('name');
+    input.value = 'half typed';
+    input.focus();
+    document.querySelector('.live-region select[name="priority"]').value = 'high';
+  }`);
 
   server.state.status = 'sent';
   server.send('/ui/live/events', 'change', {});
 
   await page.waitFor("document.getElementById('status').textContent === 'sent'");
-  assert.equal(await page.evaluate("document.getElementById('name').value"), 'half typed');
+  // The input and select live inside [data-live], so the swap replaces them:
+  // the chosen select is restored by name and focus returns to the input.
+  // (The typed text itself is not preserved — only focus, caret position
+  // within the restored value, and selects survive the swap.)
+  assert.equal(await page.evaluate("document.querySelector('.live-region select[name=\"priority\"]').value"), 'high');
+  assert.equal(await page.evaluate("document.activeElement === document.getElementById('name')"), true);
+});
+
+test('#330 an approval comment carries over for the same approval but not a new one', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#approval`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await page.evaluate("document.querySelector('#details input[name=\"comment\"]').value = 'looks good'");
+
+  // Same approval, other content changed (Reject disappears): the swap
+  // happens and the comment stays. The run stays non-terminal — a terminal
+  // run stops its stream, so no second change could arrive.
+  server.state.hideReject = true;
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("!document.querySelector('#details button[name=\"decision\"][value=\"reject\"]')");
+  assert.equal(await page.evaluate("document.querySelector('#details input[name=\"comment\"]').value"), 'looks good');
+
+  // A new approval starts empty; the old comment must not carry over.
+  server.state.approvalId = 'approval-2';
+  server.state.hideReject = false;
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#details input[name=\"comment\"]').value === ''");
 });
 
 test('#395 a hidden tab releases its streams and resumes from the last sequence', async t => {

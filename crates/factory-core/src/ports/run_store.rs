@@ -276,16 +276,16 @@ pub trait RunQueryStore: Send + Sync + 'static {
     ) -> Result<Vec<RunEvent>, RunStoreError>;
 
     /// Live output of a run's steps with `seq > after_seq`, oldest first.
-    /// The default has none, for stores that record no live output.
+    /// Required: every store must state explicitly how it serves live
+    /// output (the PostgreSQL store reads persisted chunks; test doubles
+    /// return an empty list) instead of silently inheriting "no output".
     async fn list_task_output(
         &self,
-        _auth: &AuthContext,
-        _run_id: RunId,
-        _after_seq: i64,
-        _limit: u32,
-    ) -> Result<Vec<LiveOutputChunk>, RunStoreError> {
-        Ok(Vec::new())
-    }
+        auth: &AuthContext,
+        run_id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<LiveOutputChunk>, RunStoreError>;
 
     /// Lists the newest `limit` events of a run, oldest first, bounded to
     /// `1..=MAX_RECENT_EVENTS_QUERY`.

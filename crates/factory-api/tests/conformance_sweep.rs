@@ -13,12 +13,14 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::Method;
 use common::conformance::Spec;
-use common::driver::{Call, call, documents, valid_body, world};
+use common::driver::{Call, call, call_with_ids, documents, valid_body, world};
 use factory_api::middleware::LoginRateLimiter;
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
 use factory_core::ids::TraceDestinationId;
-use factory_core::ids::{IdempotencyKey, McpServerId, RepositoryId, WorkflowId};
+use factory_core::ids::{
+    CommitSha, IdempotencyKey, McpServerId, RelativeArtifactPath, RepositoryId, RunId, WorkflowId,
+};
 use factory_core::intake::{
     EnqueueOutcome, IntakeRuleStore, MisfirePolicy, NewIntakeRule, NewWorkItem, OverlapPolicy,
     ScheduleSpec, ScheduleStore, TriggerFilter, WorkItemCreator, WorkItemStatus, WorkItemStore,
@@ -28,8 +30,12 @@ use factory_core::llm_provider::{LlmProviderKind, LlmProviderStore, NewLlmProvid
 use factory_core::mcp::{
     McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerName, McpTransport, NewMcpServer,
 };
-use factory_core::model::{CreateWorkflowRequest, LimitCeiling};
-use factory_core::ports::{SkillStore, WorkflowStore};
+use factory_core::model::{
+    CreateRunRequest, CreateWorkflowRequest, LimitCeiling, RunLimits, RunTarget, RunWorkflowSource,
+};
+use factory_core::ports::{
+    PutArtifactRequest, RunControlStore, RunQueryStore, SkillStore, WorkflowStore,
+};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
 use factory_core::skill::CreateSkillRequest;
 use factory_core::trace::{NewTraceDestination, OtlpEndpoint, TraceDestinationStore};
@@ -55,12 +61,14 @@ const NEEDS_A_RESOURCE: [(&str, u16); 10] = [
 /// One object of each path-addressable kind, owned by the member tenant:
 /// the 404 sweep cases address these ids as the admin tenant, so a
 /// missing `tenant_id` filter answers with the object instead of 404.
-/// Runs, artifacts, tasks and logs keep random ids here; their own
-/// suites already check them across two tenants.
+/// Every UUID path segment is covered, including nested ones (a run's
+/// task and artifact, a workflow's bound provider/server), so each
+/// segment names an object that exists in the foreign tenant.
 struct Foreign {
     connection: Uuid,
     repository: Uuid,
     workflow: Uuid,
+    workflow_sha: String,
     work_item: Uuid,
     intake_rule: Uuid,
     schedule: Uuid,
@@ -68,6 +76,9 @@ struct Foreign {
     skill: Uuid,
     llm_provider: Uuid,
     trace_destination: Uuid,
+    run: Uuid,
+    task: Uuid,
+    artifact: Uuid,
 }
 
 async fn seed_foreign(w: &common::driver::World) -> Foreign {
@@ -80,8 +91,9 @@ async fn seed_foreign(w: &common::driver::World) -> Foreign {
         login: "admin".to_owned(),
     };
     let now = common::fixed_now();
-    let workflow = seed_workflow(&store, &auth, now).await;
+    let (workflow, workflow_sha) = seed_workflow(&store, &auth, now).await;
     let (connection, repository) = seed_repository(&store, &auth, now).await;
+    let (run, task, artifact) = seed_run(&store, &auth, repository, workflow, now).await;
     let work_item = seed_work_item(w, &store, repository, workflow, now).await;
     let intake_rule = seed_intake_rule(&store, &auth, repository, workflow, now).await;
     let schedule = seed_schedule(&store, &auth, repository, workflow, now).await;
@@ -92,6 +104,7 @@ async fn seed_foreign(w: &common::driver::World) -> Foreign {
         connection,
         repository,
         workflow,
+        workflow_sha,
         work_item,
         intake_rule,
         schedule,
@@ -99,6 +112,9 @@ async fn seed_foreign(w: &common::driver::World) -> Foreign {
         skill,
         llm_provider,
         trace_destination: seed_trace_destination(&store, &auth, now).await,
+        run,
+        task,
+        artifact,
     }
 }
 
@@ -130,9 +146,9 @@ async fn seed_workflow(
     store: &factory_store_pg::PgStore,
     auth: &AuthContext,
     now: chrono::DateTime<chrono::Utc>,
-) -> Uuid {
+) -> (Uuid, String) {
     let (_, sha) = factory_core::dsl_exec::parse_workflow(common::driver::WORKFLOW).unwrap();
-    WorkflowStore::create_workflow_idempotent(
+    let workflow = WorkflowStore::create_workflow_idempotent(
         store,
         auth,
         &IdempotencyKey::parse("foreign-wf").unwrap(),
@@ -140,7 +156,7 @@ async fn seed_workflow(
             name: "foreign".to_owned(),
             description: String::new(),
             workflow_yaml: common::driver::WORKFLOW.to_owned(),
-            workflow_sha256: sha,
+            workflow_sha256: sha.clone(),
             layout: None,
         },
         now,
@@ -150,7 +166,68 @@ async fn seed_workflow(
     .into_inner()
     .workflow
     .id
-    .as_uuid()
+    .as_uuid();
+    (workflow, sha.as_str().to_owned())
+}
+
+/// A run of the foreign workflow against the foreign repository, with its
+/// first task and one artifact under that task, so run/task/artifact
+/// path segments all name objects that exist in the foreign tenant.
+async fn seed_run(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    repository: Uuid,
+    workflow: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Uuid, Uuid, Uuid) {
+    let run = store
+        .create_run_idempotent(
+            auth,
+            &IdempotencyKey::parse("foreign-run").unwrap(),
+            &CreateRunRequest {
+                workflow: RunWorkflowSource::Saved {
+                    workflow_id: WorkflowId::from_uuid(workflow),
+                    revision: None,
+                },
+                target: RunTarget::Repository(RepositoryId::from_uuid(repository)),
+                base_commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567")
+                    .unwrap(),
+                prompt: "foreign".to_owned(),
+                verify_command: Vec::new(),
+                limits: RunLimits::default(),
+                llm_provider_ids: Vec::new(),
+                mcp_server_ids: Vec::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let task = store
+        .list_tasks(auth, run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a run always seeds its first task")
+        .id;
+    let artifact = store
+        .put_artifact(
+            auth,
+            PutArtifactRequest {
+                run_id: RunId::from_uuid(run.id.as_uuid()),
+                task_id: task,
+                logical_path: RelativeArtifactPath::parse("foreign.txt").unwrap(),
+                content_type: "text/plain".to_owned(),
+                body: b"x".to_vec(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    (run.id.as_uuid(), task.as_uuid(), artifact)
 }
 
 async fn seed_repository(
@@ -378,34 +455,56 @@ async fn seed_llm_provider(
     id
 }
 
-/// The seeded foreign id a path-addressable operation should name, if its
-/// path names one of the seeded kinds. Workflows come before the nested
-/// MCP/LLM bindings, whose parent lookup is the tenant check under test.
-fn foreign_id(op: &common::conformance::Operation<'_>, foreign: &Foreign) -> Option<Uuid> {
-    let path = op.path;
-    if path.contains("/work-items/") {
-        Some(foreign.work_item)
-    } else if path.contains("/intake-rules/") {
-        Some(foreign.intake_rule)
-    } else if path.contains("/schedules/") {
-        Some(foreign.schedule)
-    } else if path.contains("/workflows/") {
-        Some(foreign.workflow)
-    } else if path.contains("/mcp-servers/") {
-        Some(foreign.mcp_server)
-    } else if path.contains("/repositories/") {
-        Some(foreign.repository)
-    } else if path.contains("/trace-destinations/") {
-        Some(foreign.trace_destination)
-    } else if path.contains("/skills/") {
-        Some(foreign.skill)
-    } else if path.contains("/llm-providers/") && path.contains("{id}") {
-        Some(foreign.llm_provider)
-    } else if path.contains("/forge/connections/") {
-        Some(foreign.connection)
-    } else {
-        None
+/// The seeded foreign ids for an operation's UUID path segments, in path
+/// order, if every such segment names one of the seeded kinds.
+///
+/// Each segment gets the id of its own kind, so a nested segment names an
+/// object that exists in the foreign tenant: for the workflow MCP/LLM
+/// binding POSTs the workflow segment is the foreign workflow and the
+/// second segment is the foreign server/provider, and the workflow lookup
+/// is the one that must 404. Non-UUID segments (`tenant_id`, `user_id`,
+/// `username`, `sha256`, `kind`, `revision`, `log_id`) are filled by
+/// `call_with_ids` itself and are not in this list.
+fn foreign_ids(op: &common::conformance::Operation<'_>, foreign: &Foreign) -> Option<Vec<Uuid>> {
+    let segments: Vec<&str> = op.path.split('/').collect();
+    let mut ids = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            continue;
+        };
+        let previous = index
+            .checked_sub(1)
+            .and_then(|i| segments.get(i))
+            .copied()
+            .unwrap_or("");
+        let id = match name {
+            "tenant_id" | "user_id" | "username" | "sha256" | "kind" | "revision" | "log_id" => {
+                continue;
+            }
+            "connection_id" => foreign.connection,
+            "rule_id" => foreign.intake_rule,
+            "workflow_id" => foreign.workflow,
+            "llm_provider_id" => foreign.llm_provider,
+            "mcp_server_id" => foreign.mcp_server,
+            "repository_id" => foreign.repository,
+            "destination_id" => foreign.trace_destination,
+            "work_item_id" => foreign.work_item,
+            "schedule_id" => foreign.schedule,
+            "run_id" => foreign.run,
+            "artifact_id" => foreign.artifact,
+            "task_id" => foreign.task,
+            // `{id}` is only used for top-level provider/server/skill paths.
+            "id" => match previous {
+                "llm-providers" => foreign.llm_provider,
+                "mcp-servers" => foreign.mcp_server,
+                "skills" => foreign.skill,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        ids.push(id);
     }
+    if ids.is_empty() { None } else { Some(ids) }
 }
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
@@ -517,8 +616,11 @@ async fn every_documented_refusal(pool: PgPool) {
                         Uuid::new_v4(),
                     );
                 }
-                404 if let Some(foreign_id) = foreign_id(&op, &foreign) => {
-                    request = call(&op, &w.admin, w.admin_tenant, w.admin_user, foreign_id);
+                404 if op.path.contains("{sha256}") => {
+                    request.uri = request.uri.replace(&"0".repeat(64), &foreign.workflow_sha);
+                }
+                404 if let Some(ids) = foreign_ids(&op, &foreign) => {
+                    request = call_with_ids(&op, &w.admin, w.admin_tenant, w.admin_user, &ids);
                 }
                 404 if op.path.contains("{kind}") => {
                     request.uri = request
@@ -666,14 +768,50 @@ async fn lock(pool: &PgPool, table: &str) -> sqlx::Transaction<'static, sqlx::Po
 
 /// Fills a pool of `slots` with requests stuck on a locked table, asserts
 /// `probe` is shed with `503`, then that the stuck ones end in `504`.
-async fn overload(router: &Router, stuck: &Call, slots: usize, probe: &Call) {
+///
+/// The pool exposes no introspection in the harness, so fullness is read
+/// from the database instead: each stuck request is blocked on the locked
+/// table, visible in `pg_stat_activity` (matched by `stuck_query`, a
+/// snippet of the query the stuck request runs). Poll until `slots` such
+/// queries are lock-blocked — every slot is then held — and only then
+/// send the probe, which must shed. Bounded overall, so a pool that
+/// never fills fails here, not by hang. (Probing first would spend the
+/// device-code rate-limit budget: its limiter runs before load-shedding.)
+async fn overload(
+    router: &Router,
+    pool: &PgPool,
+    stuck: &Call,
+    slots: usize,
+    probe: &Call,
+    stuck_query: &str,
+) {
     let held: Vec<_> = (0..slots)
         .map(|_| {
             let (router, call) = (router.clone(), stuck.clone());
             tokio::spawn(async move { call.send(&router).await })
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             AND query LIKE $1",
+        )
+        .bind(format!("%{stuck_query}%"))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= i64::try_from(slots).unwrap_or(i64::MAX) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pool never filled for {} ({blocked}/{slots} stuck)",
+            stuck.uri
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (status, body) = probe.send(router).await;
     assert_eq!(status, 503, "{}: {body}", probe.uri);
     for request in held {
@@ -700,12 +838,38 @@ async fn overload_and_timeouts(pool: PgPool) {
     let code = Call { body: None, ..code };
     let poll = anonymous("/auth/device/token", &valid_body("device_token"));
     let login = anonymous("/auth/local/token", &valid_body("local_token"));
+    // A separate pool for `pg_stat_activity`: the store pool is full of
+    // stuck requests while `overload` polls it. `DATABASE_URL` names the
+    // base database; the test database is the pool's own.
+    let test_db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let base = std::env::var("DATABASE_URL").unwrap();
+    let observer_url = format!(
+        "{}/{}",
+        base.rsplit_once('/')
+            .map_or(base.as_str(), |(head, _)| head),
+        test_db
+    );
+    let observer = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&observer_url)
+        .await
+        .unwrap();
 
     let guard = lock(&w.pool, "oauth_device_codes").await;
     tokio::join!(
         // Issuance has its own pool of four and a fixed five-second budget.
-        overload(&w.router, &code, 4, &code),
-        overload(&w.router, &poll, 1, &poll),
+        overload(
+            &w.router,
+            &observer,
+            &code,
+            4,
+            &code,
+            "INSERT INTO oauth_device_codes"
+        ),
+        overload(&w.router, &observer, &poll, 1, &poll, "device_code_sha256"),
     );
     guard.rollback().await.unwrap();
     // Those five spent the per-address budget of five a minute.
@@ -716,11 +880,11 @@ async fn overload_and_timeouts(pool: PgPool) {
     // Cross-route probe: with one slot, `/v1/mcp-servers` must be shed while
     // `/v1/skills` holds it — the pool is shared across routes, not per route.
     let probe = Call::new(Method::GET, "/v1/mcp-servers", &w.admin);
-    overload(&w.router, &skills, 1, &probe).await;
+    overload(&w.router, &observer, &skills, 1, &probe, "FROM skills").await;
     guard.rollback().await.unwrap();
 
     let guard = lock(&w.pool, "local_credentials").await;
-    overload(&w.router, &login, 4, &login).await;
+    overload(&w.router, &observer, &login, 4, &login, "local_credentials").await;
     guard.rollback().await.unwrap();
 }
 

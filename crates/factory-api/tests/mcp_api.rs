@@ -354,6 +354,10 @@ async fn mcp_create_validation_422_and_unknown_field() {
     );
 }
 
+// This test asserts the flag the fake computes for a patch; it does not
+// prove the PostgreSQL store behaves the same. The real-store coverage
+// lives in `crates/factory-store-pg/tests/mcp_pg.rs`
+// (`pg_mcp_tenant_isolation_patch_and_scopes`).
 #[tokio::test]
 async fn patch_scopes_only_does_not_reset_but_endpoint_does() {
     let fake = Arc::new(FakeMcp::default());

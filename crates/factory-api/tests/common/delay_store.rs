@@ -131,4 +131,16 @@ impl RunQueryStore for DelayStore {
     ) -> Result<Vec<RunEvent>, RunStoreError> {
         self.inner.list_recent_events(auth, run_id, limit).await
     }
+
+    async fn list_task_output(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+        after_seq: i64,
+        limit: u32,
+    ) -> Result<Vec<factory_core::model::LiveOutputChunk>, RunStoreError> {
+        self.inner
+            .list_task_output(auth, run_id, after_seq, limit)
+            .await
+    }
 }

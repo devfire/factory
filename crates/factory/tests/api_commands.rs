@@ -330,6 +330,22 @@ async fn disabled_llm_provider_supports_unbind_and_rejects_bind_by_kind() {
         stderr.contains("no enabled LLM provider connection"),
         "{stderr}"
     );
+
+    // The provider kind resolves the same disabled connection, so a bind
+    // addressed by kind (not just by display name) must also be rejected.
+    // Without this, a resolver that only matched display names would pass
+    // the test above while silently accepting the kind form.
+    let bind_by_kind = factory(
+        &api,
+        &["workflow", "bind-llm", &wf, "--provider", "openrouter"],
+    )
+    .await;
+    assert!(!bind_by_kind.status.success());
+    let stderr = String::from_utf8_lossy(&bind_by_kind.stderr);
+    assert!(
+        stderr.contains("no enabled LLM provider connection"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]

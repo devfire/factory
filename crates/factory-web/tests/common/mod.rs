@@ -202,6 +202,18 @@ impl RunQueryStore for FixtureStore {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(events.split_off(events.len().saturating_sub(limit)))
     }
+
+    async fn list_task_output(
+        &self,
+        _: &AuthContext,
+        _: RunId,
+        _: i64,
+        _: u32,
+    ) -> Result<Vec<factory_core::model::LiveOutputChunk>, RunStoreError> {
+        // This fixture records no live output; stated explicitly now that
+        // the port method is required.
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]

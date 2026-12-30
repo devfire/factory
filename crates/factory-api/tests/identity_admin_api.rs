@@ -489,20 +489,12 @@ async fn personal_tenants_are_closed_except_to_the_operator(pool: PgPool) {
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
-    // Another tenant is invisible.
-    for uri in [
-        members(admin_tenant),
-        format!("{}/{admin_id}", members(admin_tenant)),
-    ] {
-        let (status, _) = app.call(Method::DELETE, &uri, Some(&bob), None).await;
-        assert!(
-            matches!(
-                status,
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-            ),
-            "{uri}: {status}"
-        );
-    }
+    // Another tenant is invisible: deleting a member of a tenant the
+    // caller does not belong to is exactly 404 (the member URL), never
+    // 405 — accepting 405 here masked a missing route.
+    let uri = format!("{}/{admin_id}", members(admin_tenant));
+    let (status, _) = app.call(Method::DELETE, &uri, Some(&bob), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {status}");
     assert_eq!(
         app.get(&members(admin_tenant), &bob).await.0,
         StatusCode::NOT_FOUND
