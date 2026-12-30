@@ -76,13 +76,13 @@ Quite a few human-supplied decisions / constraints went into this:
 # Quickstart
 ## Setup
 
-You need only Docker:
+You only need Docker:
 
 ```sh
 docker compose up
 ```
 
-The default port is 8888. Set `FACTORY_PORT` in your shell or `.env` before
+The default port is `8888`. Set `FACTORY_PORT` in your shell or `.env` before
 running compose to change the bind address, published port, healthcheck, and
 CLI API/browser URLs together.
 
@@ -94,9 +94,9 @@ docker compose logs factory | grep -A4 "local login"
 # username: admin
 # password: <generated — save it, it is not shown again>
 ```
-## Auth
+# Auth
 
-# Github?
+## Github
 It appears on the login page whenever a GitHub OAuth app is configured, alongside (or instead of) local login.
 Under Docker, set `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`
 and an allowlist (`FACTORY_ALLOWED_GITHUB_USER_IDS=...` or
@@ -190,7 +190,7 @@ reaches the server on a different address than your browser does, set
 Everything else (database, encryption keys, the coding agent, sandboxes) is inside the Compose stack and persists in Docker volumes.
 
 # Slooooowstart (advanced)
-
+## Setup
 You need Linux, Rust 1.101.0+, Docker, Bubblewrap, a systemd (254+) user session and [`omp`](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.8) 19.8.8 at `~/.local/bin/omp`.
 
 Either use local login (`FACTORY_LOCAL_LOGIN=true`, same auto-provisioned
