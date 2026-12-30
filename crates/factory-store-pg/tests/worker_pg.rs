@@ -386,6 +386,28 @@ states:
         store.get_run(&auth, r_cost.id).await.unwrap().status,
         "max_cost_usd",
     );
+    // #468: the terminal RunCompleted carries the budget reason, not
+    // just {"status":"failed"}.
+    let cost_events = store.list_events(&auth, r_cost.id, 0, 100).await.unwrap();
+    let terminal = cost_events.last().unwrap();
+    assert_eq!(terminal.event_type, RunEventKind::RunCompleted);
+    assert_eq!(
+        terminal
+            .payload_json
+            .get("error_code")
+            .and_then(|v| v.as_str()),
+        Some("BudgetExceeded")
+    );
+    assert!(
+        terminal
+            .payload_json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .contains("max_cost_usd"),
+        "terminal payload: {}",
+        terminal.payload_json
+    );
     assert!(!worker.step_once(CancellationToken::new()).await.unwrap());
 
     // 2. max_agent_invocations cap at attempt start

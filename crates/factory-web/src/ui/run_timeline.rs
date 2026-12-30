@@ -161,7 +161,7 @@ fn summarize(
             text(event, "workflow_name").map_or_else(String::new, |name| format!("Workflow {name}"))
         }
         RunEventKind::RunCompleted => text(event, "cancelled_by")
-            .map_or_else(String::new, |who| format!("Cancelled by {who}")),
+            .map_or_else(|| failure(event), |who| format!("Cancelled by {who}")),
         RunEventKind::RunTimedOut => {
             text(event, "reason").map_or_else(String::new, |reason| reason.replace('_', " "))
         }
@@ -400,6 +400,33 @@ mod tests {
         );
         let gaps: Vec<_> = rows.iter().map(|row| row.gap.as_str()).collect();
         assert_eq!(gaps, ["", "+10 ms", "+21.6 s", "+30 ms"]);
+    }
+
+    #[test]
+    fn failed_run_completed_row_summarizes_error_code_and_message() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let events = [event(
+            1,
+            TaskId::new(),
+            RunEventKind::RunCompleted,
+            start,
+            serde_json::json!({
+                "status": "failed",
+                "error_code": "BudgetExceeded",
+                "message": "max_cost_usd exceeded ($1.10 / $1.00)",
+            }),
+        )];
+        let rows = timeline(&TimelineSources {
+            events: &events,
+            tasks: &[],
+            attempts: &[],
+            artifacts: &[],
+            run_started_at: start,
+        });
+        assert_eq!(
+            rows[0].summary,
+            "BudgetExceeded: max_cost_usd exceeded ($1.10 / $1.00)"
+        );
     }
 
     #[test]

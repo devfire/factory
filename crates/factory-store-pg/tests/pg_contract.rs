@@ -765,6 +765,24 @@ async fn pg_max_agent_invocations_counts_only_agent_attempts(pool: PgPool) {
     }
     let refused = pg_agent_limit_start(&store, &claimed, 5, AttemptKind::Agent, now).await;
     assert!(matches!(refused, Err(RunStoreError::BudgetExceeded { .. })));
+    // #469: TaskFailed precedes the terminal RunCompleted, so a
+    // consumer stopping at the terminal event already saw the reason.
+    let events = store
+        .list_events(&auth, claimed.run.id, 0, 100)
+        .await
+        .unwrap();
+    let terminal = events.last().unwrap();
+    assert!(
+        terminal.event_type.is_terminal(),
+        "last event must be terminal, got {:?}",
+        terminal.event_type
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_type == factory_core::model::RunEventKind::TaskFailed),
+        "TaskFailed must precede the terminal event"
+    );
 
     // Run B: an agent attempt that failed in pre-flight never started
     // the harness, so the next agent attempt is still within budget.

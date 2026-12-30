@@ -10,7 +10,10 @@ use factory_api::error::ApiError;
 use factory_api::handlers::artifacts::raw_artifact_response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, ArtifactId, IdempotencyKey, RunId};
-use factory_core::model::{ApprovalDecision, ApprovalRequest, ApprovalStatus, WorkflowRun};
+use factory_core::model::{
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, ArtifactSummary, RunEvent, RunStatus,
+    TaskAttempt, WorkflowRun, WorkflowTask,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -54,6 +57,10 @@ struct RunTemplate {
     csrf_token: String,
     tenant_switcher: TenantSwitcher,
     line: Pipeline,
+    /// A failed run's `RunStatus::Failed` fields, rendered beside the
+    /// status pill so a limit stop is not just "Run failed" (#468).
+    failure_error_code: String,
+    failure_message: String,
     cost_usd: String,
     created: String,
     transitions_count: u32,
@@ -184,6 +191,64 @@ fn workflow_review_view(id: RunId, run: &WorkflowRun) -> WorkflowView {
     }
 }
 
+/// A failed run's `(error_code, message)` for the banner beside the
+/// status pill; empty for every other status (#468).
+fn failure_fields(status: &RunStatus) -> (String, String) {
+    match status {
+        RunStatus::Failed {
+            error_code,
+            message,
+        } => (error_code.clone(), message.clone()),
+        RunStatus::Pending
+        | RunStatus::Running
+        | RunStatus::WaitingApproval { .. }
+        | RunStatus::Succeeded
+        | RunStatus::Cancelled
+        | RunStatus::TimedOut => (String::new(), String::new()),
+    }
+}
+
+/// Groups the run's tasks into pipeline stages, keeping stages without
+/// recorded visits and appending any unplaced steps last.
+#[allow(clippy::too_many_arguments)]
+fn group_steps(
+    pipeline: &Pipeline,
+    tasks: &[WorkflowTask],
+    attempts: &[TaskAttempt],
+    events: &[RunEvent],
+    artifacts: &[ArtifactSummary],
+    definition: Option<&factory_dsl::WorkflowDef>,
+) -> Vec<StepRow> {
+    let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
+    for task in tasks {
+        let task_attempts: Vec<_> = attempts
+            .iter()
+            .filter(|attempt| attempt.task_id == task.id)
+            .cloned()
+            .collect();
+        let row = TaskRow::new(task.clone(), events, artifacts, &task_attempts, definition);
+        grouped.entry(row.state_name.clone()).or_default().push(row);
+    }
+    let mut steps: Vec<StepRow> = pipeline
+        .stages
+        .iter()
+        .map(|stage| StepRow {
+            name: stage.name.clone(),
+            status: stage.status.clone(),
+            tasks: grouped.remove(&stage.name).unwrap_or_default(),
+        })
+        .collect();
+    steps.extend(grouped.into_iter().filter_map(|(name, tasks)| {
+        let status = tasks.first()?.status.clone();
+        Some(StepRow {
+            name,
+            status,
+            tasks,
+        })
+    }));
+    steps
+}
+
 /// # Errors
 ///
 /// Returns the store-derived `ApiError` when loading the run, its tasks,
@@ -229,39 +294,14 @@ pub async fn run_detail(
         artifacts: &artifacts,
         run_started_at: run.created_at,
     });
-    let mut grouped: BTreeMap<String, Vec<TaskRow>> = BTreeMap::new();
-    for task in tasks {
-        let task_attempts: Vec<_> = attempts
-            .iter()
-            .filter(|attempt| attempt.task_id == task.id)
-            .cloned()
-            .collect();
-        let row = TaskRow::new(
-            task,
-            &events,
-            &artifacts,
-            &task_attempts,
-            definition.as_ref(),
-        );
-        grouped.entry(row.state_name.clone()).or_default().push(row);
-    }
-    let mut steps: Vec<StepRow> = pipeline
-        .stages
-        .iter()
-        .map(|stage| StepRow {
-            name: stage.name.clone(),
-            status: stage.status.clone(),
-            tasks: grouped.remove(&stage.name).unwrap_or_default(),
-        })
-        .collect();
-    steps.extend(grouped.into_iter().filter_map(|(name, tasks)| {
-        let status = tasks.first()?.status.clone();
-        Some(StepRow {
-            name,
-            status,
-            tasks,
-        })
-    }));
+    let steps = group_steps(
+        &pipeline,
+        &tasks,
+        &attempts,
+        &events,
+        &artifacts,
+        definition.as_ref(),
+    );
 
     // The decision is enforced by the store; the form is only shown to
     // reviewers the run's repository does not exclude. A repository that
@@ -277,10 +317,13 @@ pub async fn run_detail(
     // button is only offered while the run can still be cancelled.
     let can_cancel = can_decide && !run.status.is_terminal();
     let trace = run_trace::load(&state, &auth, id).await;
+    let (failure_error_code, failure_message) = failure_fields(&run.status);
     render_html(&RunTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
         line: pipeline,
+        failure_error_code,
+        failure_message,
         cost_usd: run.cost_usd.to_string(),
         created: fmt_ts(run.created_at),
         transitions_count: run.transitions_count,
@@ -485,6 +528,80 @@ mod tests {
                 .unwrap()
                 .as_str()
         );
+    }
+
+    #[test]
+    fn run_page_shows_failure_reason_beside_status_pill() {
+        use factory_core::ids::{CommitSha, Sha256Hex};
+        use factory_core::model::{CostUsd, RunLimits};
+
+        let now = chrono::Utc::now();
+        let message = "max_cost_usd exceeded ($1.10 / $1.00)";
+        let run = WorkflowRun {
+            id: RunId::new(),
+            tenant_id: uuid::Uuid::new_v4(),
+            workflow_id: None,
+            workflow_revision: None,
+            workflow_name: "two-step".to_owned(),
+            workflow_yaml: String::new(),
+            workflow_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            repository_id: None,
+            environment: std::collections::BTreeMap::new(),
+            requested_by: "alice".to_owned(),
+            work_item_id: None,
+            origin: None,
+            change_request_url: None,
+            base_commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            prompt: "test".to_owned(),
+            verify_command: vec![],
+            status: RunStatus::Failed {
+                error_code: "BudgetExceeded".to_owned(),
+                message: message.to_owned(),
+            },
+            limits: RunLimits::default(),
+            transitions_count: 1,
+            active_seconds: 0,
+            cost_usd: CostUsd::ZERO,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now + chrono::Duration::hours(1),
+        };
+        let (failure_error_code, failure_message) = failure_fields(&run.status);
+        let html = RunTemplate {
+            csrf_token: String::new(),
+            tenant_switcher: TenantSwitcher {
+                current_slug: "t".to_owned(),
+                tenants: Vec::new(),
+            },
+            line: Pipeline::new(&run, &[], &[]),
+            failure_error_code,
+            failure_message,
+            cost_usd: run.cost_usd.to_string(),
+            created: String::new(),
+            transitions_count: run.transitions_count,
+            repo_url: run.repo_url.clone(),
+            base_commit_sha: run.base_commit_sha.to_string(),
+            plan_html: None,
+            plan_truncated: false,
+            plan_artifact_id: None,
+            approval_id: String::new(),
+            approval_status: None,
+            can_decide: false,
+            can_cancel: false,
+            approval_plan_sha256: String::new(),
+            approval_workflow_sha256: String::new(),
+            approval_workflow_revision: None,
+            approval_effective_commands: Vec::new(),
+            approval_workflow_yaml: String::new(),
+            steps: Vec::new(),
+            events: Vec::new(),
+            trace: None,
+        }
+        .render()
+        .unwrap();
+        assert!(html.contains("BudgetExceeded"), "{html}");
+        assert!(html.contains(message), "{html}");
     }
 
     #[test]

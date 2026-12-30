@@ -80,13 +80,19 @@ impl PgStore {
         .await?;
 
         // Terminal event: the run ended failed, so stream consumers must
-        // not wait for a RunCompleted that would never come.
+        // not wait for a RunCompleted that would never come. It carries
+        // the failure's error_code and message like every other failed
+        // RunCompleted (#468).
         push_event_tx(
             &mut tx,
             run_id,
             Some(failure.fence.task_id),
             RunEventKind::RunCompleted,
-            serde_json::json!({ "status": "failed" }),
+            serde_json::json!({
+                "status": "failed",
+                "error_code": failure.error_code,
+                "message": failure.message.as_str(),
+            }),
             now,
         )
         .await?;

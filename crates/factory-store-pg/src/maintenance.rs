@@ -203,13 +203,18 @@ impl PgStore {
                 now,
             )
             .await?;
-            // Terminal event: the run ended failed with the outcome unknown.
+            // Terminal event: the run ended failed with the outcome unknown,
+            // carrying its error_code and message (#468).
             push_event_tx(
                 tx,
                 rid,
                 Some(tid),
                 RunEventKind::RunCompleted,
-                serde_json::json!({ "status": "failed" }),
+                serde_json::json!({
+                    "status": "failed",
+                    "error_code": TaskErrorCode::OutcomeUnknown.name(),
+                    "message": "lease expired on non-idempotent task",
+                }),
                 now,
             )
             .await?;

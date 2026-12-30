@@ -103,9 +103,9 @@ impl PgStore {
             .await
             .map_err(map_sqlx_err)?;
 
-            crate::transitions::fail_run_budget_exceeded_tx(&mut tx, run_id, task_id, &reason, now)
-                .await?;
-
+            // TaskFailed before the terminal RunCompleted, like every
+            // other run-ending path: a consumer that stops at the
+            // terminal event must already have seen the reason (#469).
             push_event_tx(
                 &mut tx,
                 run_id,
@@ -114,11 +114,14 @@ impl PgStore {
                 serde_json::json!({
                     "task_status": TaskStatus::Failed.as_db_str(),
                     "error_code": TaskErrorCode::BudgetExceeded.name(),
-                    "message": reason,
+                    "message": reason.clone(),
                 }),
                 now,
             )
             .await?;
+
+            crate::transitions::fail_run_budget_exceeded_tx(&mut tx, run_id, task_id, &reason, now)
+                .await?;
 
             tx.commit().await.map_err(map_sqlx_err)?;
             return Err(RunStoreError::BudgetExceeded { reason });

@@ -484,12 +484,25 @@ async fn finish_run_tx(
         return Ok(());
     }
 
+    // Carry the terminal status' detail (a failed run's error_code and
+    // message) on the event too: the status alone cannot tell a budget
+    // stop from a bug (#468).
+    let (status_str, detail) = encode_run_status(status);
+    let mut payload = serde_json::json!({ "status": status_str });
+    if let Some(object) = payload.as_object_mut()
+        && let Some(detail_object) = detail.as_object()
+    {
+        for (key, value) in detail_object {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+
     push_event_tx(
         tx,
         run_id,
         Some(task_id),
         RunEventKind::RunCompleted,
-        serde_json::json!({ "status": encode_run_status(status).0 }),
+        payload,
         now,
     )
     .await?;

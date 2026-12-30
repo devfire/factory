@@ -9,6 +9,9 @@
           <h1 class="detail-title">{{ line.workflow_name }}</h1>
           <span class="status-pill status-{{ line.status.class }}"><span class="status-dot"></span>{{ line.status.label }}</span>
         </div>
+        {% if !failure_message.is_empty() %}
+        <p class="error-message">Run failed{% if !failure_error_code.is_empty() %} · {{ failure_error_code }}{% endif %}: {{ failure_message }}</p>
+        {% endif %}
         <div class="detail-sub">
           <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
           <span class="font-mono">{{ line.id }}</span>
