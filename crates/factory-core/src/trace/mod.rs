@@ -5,7 +5,13 @@
 //! existing tables by [`assemble_trace`], so they cannot disagree with them.
 
 mod assemble;
+mod batch;
+mod content;
+mod destination;
+mod export;
+mod export_loop;
 mod model;
+mod redact;
 mod sink;
 mod store;
 
@@ -14,6 +20,18 @@ pub use assemble::{
     TraceAttempt, TraceNode, TraceRevisions, TraceRun, TraceSource, TraceTask, TraceTotals,
     assemble_trace, span_id, trace_id,
 };
+pub use batch::{ExportBatch, ExportDetail, ExportSpan, build_export_batch};
+pub use content::SpanContent;
+pub use destination::{
+    EndpointError, MAX_DESTINATION_NAME_CHARS, MAX_DESTINATIONS_PER_TENANT, MAX_ENDPOINT_BYTES,
+    NewTraceDestination, OtlpEndpoint, TraceDestination, TraceDestinationError,
+    TraceDestinationPatch, TraceDestinationStore, TraceSigningKey, destination_audience,
+};
+pub use export::{
+    ClaimedExport, ExportError, ExportSource, ExportTarget, ExportUnit, TraceExportStore,
+    TraceExporter, TraceSigningKeyStore,
+};
+pub use export_loop::TraceExportLoop;
 pub use model::{
     GitCall, GitOperation, LlmCall, MAX_SPAN_ERROR_BYTES, MAX_SPAN_NAME_BYTES,
     MAX_SPANS_PER_ATTEMPT, McpCall, SpanDetail, SpanRecord, SpanSource, SpanStatus, StoredSpan,

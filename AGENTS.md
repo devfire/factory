@@ -39,6 +39,7 @@ Whenever you add or modify any user- or operator-facing capability, execute thes
 | `crates/factory-core` | Pure domain models, IDs, & abstract `*Store` port traits | No `sqlx`, no `axum`, no concrete adapters |
 | `crates/factory-store-pg` | PostgreSQL (`sqlx`) adapter + migrations | Never imported by `factory-api` prod code, `factory-web` prod code, or CLI `*_cmds.rs` |
 | `crates/factory-harness` | Sandboxed worker execution (`bwrap`, `seccompiler`, netbridge) | Worker/daemon only; never used by `/v1/*`, `factory-web`, or CLI `*_cmds.rs` |
+| `crates/factory-otel` | OTLP trace exporter: token signing, span mapping, pinned HTTPS sending | Worker/daemon only; never used by `/v1/*`, `factory-web`, or CLI `*_cmds.rs` |
 | `crates/factory-api` | `/v1/*` OpenAPI router, `services`, wire `dto`, & `FactoryClient` | Decoupled from `sqlx` / `factory-store-pg` in production dependencies |
 | `crates/factory-web` | Embedded Askama HTML UI + live HTML-fragment SSE | **Never** access raw `state.api.*_store` fields; **never** add `pub` service methods without a `/v1/*` route; **never** register non-browser JSON API routes |
 | `crates/factory` | Binary composition root (`src/ops/`) + HTTP CLI (`src/*_cmds.rs`) | `src/*_cmds.rs` must **never** touch `PgStore`, `sqlx`, `factory-harness`, `ApiState`, `factory_api::services`, or `factory_core::ports` |

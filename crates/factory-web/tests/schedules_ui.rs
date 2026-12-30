@@ -82,6 +82,7 @@ fn build_app(store: &Arc<PgStore>, clock: Arc<dyn Clock>) -> axum::Router {
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
         trace_store: store.clone(),
+        trace_destination_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
         mcp_oauth: None,

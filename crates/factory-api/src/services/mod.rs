@@ -35,6 +35,7 @@ pub mod schedules;
 pub mod skills;
 pub mod status_reporter;
 pub mod stream;
+pub mod trace_destinations;
 pub mod trace_stream;
 pub mod traces;
 pub mod work_items;
@@ -70,6 +71,16 @@ impl ApiState {
     #[must_use]
     pub fn traces(&self) -> traces::TraceService {
         traces::TraceService::new(Arc::clone(&self.trace_store), Arc::clone(&self.clock))
+    }
+
+    /// Trace export destinations and their public keys.
+    #[must_use]
+    pub fn trace_destinations(&self) -> trace_destinations::TraceDestinationService {
+        trace_destinations::TraceDestinationService::new(
+            Arc::clone(&self.trace_destination_store),
+            Arc::clone(&self.clock),
+            self.config.oidc_issuer.clone(),
+        )
     }
 
     /// Plan review and approval decisions.

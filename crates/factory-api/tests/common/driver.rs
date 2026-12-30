@@ -151,6 +151,10 @@ pub fn valid_body(operation_id: &str) -> Value {
         "convert_workflow" => json!({ "yaml": WORKFLOW }),
         "update_workflow" => json!({ "description": "sweep" }),
         "put_trace_settings" => json!({ "retention_days": 30 }),
+        "create_trace_destination" => json!({
+            "name": "sweep", "endpoint": "https://collector.example.com:4318",
+        }),
+        "update_trace_destination" => json!({ "enabled": false }),
         "replace_workflow_llm_bindings" => json!({ "llm_provider_ids": [] }),
         "replace_workflow_mcp_bindings" => json!({ "bindings": [] }),
         "bind_workflow_mcp_server" => json!({}),
@@ -250,6 +254,7 @@ pub async fn world(pool: PgPool, configure: impl FnOnce(&mut ApiState)) -> World
     let store = super::pg_store(pool.clone());
     let mut state = super::api_state_pg(store.clone(), false).await;
     state.config.local_login_enabled = true;
+    state.config.oidc_issuer = Some("https://factory.example.com".to_owned());
     state.config.local_operator = Some("admin".to_owned());
     state.config.login_limiter = LoginRateLimiter::new(1000, Vec::new());
     state.config.github_webhook_secret =

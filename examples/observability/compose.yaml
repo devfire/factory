@@ -1,0 +1,192 @@
+# Factory, an OpenTelemetry Collector and a self-hosted Langfuse, for trying
+# trace export on one machine. See README.md. Demo credentials only: do not
+# expose this stack.
+name: factory-observability
+
+x-langfuse-env: &langfuse-env
+  NEXTAUTH_URL: http://localhost:13000
+  NEXTAUTH_SECRET: demo-nextauth-secret
+  DATABASE_URL: postgresql://postgres:postgres@langfuse-db:5432/postgres
+  SALT: demo-salt
+  ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+  TELEMETRY_ENABLED: "false"
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  REDIS_HOST: redis
+  REDIS_AUTH: demo-redis-secret
+  LANGFUSE_INIT_ORG_ID: demo
+  LANGFUSE_INIT_ORG_NAME: demo
+  LANGFUSE_INIT_PROJECT_ID: factory
+  LANGFUSE_INIT_PROJECT_NAME: factory
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-demo
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-demo
+  LANGFUSE_INIT_USER_EMAIL: demo@example.com
+  LANGFUSE_INIT_USER_NAME: demo
+  LANGFUSE_INIT_USER_PASSWORD: demo-password
+
+services:
+  # A local certificate authority for the Collector: Factory exports over
+  # HTTPS only.
+  certs:
+    image: alpine/openssl:3.5.4
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        cd /certs
+        [ -s tls.crt ] && exit 0
+        openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=factory demo CA' \
+          -keyout ca.key -out ca.crt
+        openssl req -newkey rsa:2048 -nodes -subj /CN=collector -keyout tls.key -out tls.csr
+        printf 'subjectAltName=DNS:collector\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > ext
+        openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 \
+          -extfile ext -out tls.crt
+        chmod 644 ca.crt tls.crt tls.key
+    volumes:
+      - certs:/certs
+
+  factory-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: factory
+      POSTGRES_PASSWORD: factory_dev_password
+      POSTGRES_DB: factory
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factory -d factory"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  factory:
+    build:
+      context: ../..
+    command: ["dev", "--allow-local-repos"]
+    depends_on:
+      factory-db:
+        condition: service_healthy
+      certs:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://factory:factory_dev_password@factory-db:5432/factory
+      FACTORY_BIND: 0.0.0.0:8888
+      FACTORY_API_URL: http://127.0.0.1:8888
+      FACTORY_PUBLIC_BASE_URL: http://127.0.0.1:18888
+      # The Collector fetches the public keys here.
+      FACTORY_OIDC_ISSUER: http://factory:8888
+      FACTORY_OTLP_PRIVATE_ALLOWLIST: collector:4318
+      FACTORY_OTLP_CA_CERT: /certs/ca.crt
+      FACTORY_LOCAL_LOGIN: "true"
+      FACTORY_LOCAL_USERNAME: admin
+      FACTORY_LOCAL_PASSWORD: demo-password-factory
+      FACTORY_UNSAFE_DISABLE_SANDBOX_LIMITS: "true"
+      FACTORY_UNSAFE_DISABLE_SANDBOX_HARDENING: "true"
+    ports:
+      - "127.0.0.1:18888:8888"
+    volumes:
+      - certs:/certs:ro
+      - factory_data:/data
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8888/healthz"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  # Started after a destination exists: its configuration names that
+  # destination's audience.
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    profiles: [collector]
+    command: ["--config", "/etc/factory/collector.yaml"]
+    environment:
+      # base64 of "pk-lf-demo:sk-lf-demo". The key stays here, not in Factory.
+      LANGFUSE_AUTH: cGstbGYtZGVtbzpzay1sZi1kZW1v
+    volumes:
+      - ./generated/collector.yaml:/etc/factory/collector.yaml:ro
+      - certs:/etc/otelcol:ro
+
+  langfuse-web:
+    image: langfuse/langfuse:3
+    depends_on: &langfuse-depends-on
+      langfuse-db:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: *langfuse-env
+    ports:
+      - "127.0.0.1:13000:3000"
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    depends_on: *langfuse-depends-on
+    environment: *langfuse-env
+
+  langfuse-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+      TZ: UTC
+      PGTZ: UTC
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  minio:
+    image: cgr.dev/chainguard/minio
+    entrypoint: sh
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7
+    command: --requirepass demo-redis-secret --maxmemory-policy noeviction
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  certs:
+  factory_data:

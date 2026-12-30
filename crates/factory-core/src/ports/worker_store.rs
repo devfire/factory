@@ -127,6 +127,13 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Makes the trace export of an attempt due at once, now that its spans,
+    /// spend and transcript are stored. An export already sent is sent again.
+    /// Default does nothing: only durable stores queue exports.
+    async fn release_attempt_export(&self, _attempt_id: AttemptId) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
     /// Adds observed spend to the attempt, its run and each LLM connection in
     /// one transaction. Not lease-fenced (the money is spent whoever owns the
     /// task now) and idempotent per attempt: repeat calls change nothing.

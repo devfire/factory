@@ -15,6 +15,7 @@ mod schedules;
 mod schema;
 mod skills;
 mod task_logs;
+mod trace_destinations;
 mod traces;
 pub mod webhooks;
 mod work_items;
@@ -92,6 +93,11 @@ pub use schedules::{
 pub use skills::{
     CreateSkillApiRequest, ParseSkillApiRequest, ParsedSkillResponse, PatchSkillApiRequest,
     SkillListResponse, SkillResponse,
+};
+pub use trace_destinations::{
+    CreateTraceDestinationRequest, JsonWebKey, JsonWebKeySet, OpenIdConfiguration,
+    RequeueTraceExportsResponse, TraceDestinationListResponse, TraceDestinationResponse,
+    UpdateTraceDestinationRequest,
 };
 pub use traces::{
     AttemptTraceResponse, ModelTotalResponse, PromptRevisionResponse, PutTraceSettingsRequest,

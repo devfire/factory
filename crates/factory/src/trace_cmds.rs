@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::ApiClientArgs;
 use crate::client_cmds::{build_client, print_json};
 use crate::terminal::print_untrusted;
+use crate::trace_destination_cmds::{TraceDestinationCommand, cmd_trace_destinations};
 
 /// Most spans `show` reads; a longer trace is cut off and says so.
 const MAX_SHOWN_SPANS: usize = 20_000;
@@ -26,6 +27,11 @@ pub(crate) enum TraceCommand {
     },
     /// Print a run's model, tool, MCP and git spans as they are recorded.
     Follow { run_id: Uuid },
+    /// Manage the OpenTelemetry receivers traces are exported to.
+    Destinations {
+        #[command(subcommand)]
+        command: TraceDestinationCommand,
+    },
     /// Show the tenant's trace retention, or change it (tenant admin).
     Settings {
         /// Days to keep leaf spans (1..=3650). Totals are always kept.
@@ -245,8 +251,13 @@ fn render(trace: &TraceResponse, spans: &[SpanResponse]) -> String {
 }
 
 pub(crate) async fn cmd_trace(api: &ApiClientArgs, command: TraceCommand) -> Result<()> {
+    if let TraceCommand::Destinations { command } = command {
+        return cmd_trace_destinations(api, command).await;
+    }
     let client = build_client(api)?;
     match command {
+        // Handled above.
+        TraceCommand::Destinations { .. } => Ok(()),
         TraceCommand::Show { run_id, json } => {
             let trace = client
                 .get_run_trace(run_id)

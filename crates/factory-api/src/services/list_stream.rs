@@ -116,7 +116,8 @@ impl ApiState {
                 | ChangeEvent::TaskReady
                 | ChangeEvent::CapacityFreed
                 | ChangeEvent::TaskOutput { .. }
-                | ChangeEvent::TraceSpans { .. } => false,
+                | ChangeEvent::TraceSpans { .. }
+                | ChangeEvent::TraceExport => false,
             },
             move || {
                 let (service, auth) = (service.clone(), auth.clone());
@@ -176,7 +177,8 @@ fn matches_work_item(event: &ChangeEvent, tenant: uuid::Uuid, id: Option<WorkIte
         | ChangeEvent::TaskReady
         | ChangeEvent::CapacityFreed
         | ChangeEvent::TaskOutput { .. }
-        | ChangeEvent::TraceSpans { .. } => false,
+        | ChangeEvent::TraceSpans { .. }
+        | ChangeEvent::TraceExport => false,
     }
 }
 

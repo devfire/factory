@@ -189,7 +189,8 @@ pub async fn drive_run_events(mut stream: StreamLoop<RunStreamItem>, id: RunId, 
                 | ChangeEvent::TaskReady
                 | ChangeEvent::CapacityFreed
                 | ChangeEvent::TaskOutput { .. }
-                | ChangeEvent::TraceSpans { .. } => false,
+                | ChangeEvent::TraceSpans { .. }
+                | ChangeEvent::TraceExport => false,
             })
             .await
         {

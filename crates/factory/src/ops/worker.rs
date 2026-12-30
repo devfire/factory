@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::trace_export::{TraceExport, TraceExportOptions};
 use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener};
 use crate::WorkerArgs;
 use crate::sandbox_args::SandboxPolicy;
@@ -307,6 +308,14 @@ pub(crate) async fn run_worker(
     let events = PgEventBus::connect(store.pool().clone(), cancel.clone())
         .await
         .context("failed to start PostgreSQL event listener")?;
+    let trace_export = TraceExport::start(
+        &TraceExportOptions {
+            private_allowlist: opts.otlp_private_allowlist.clone(),
+            ca_cert: opts.otlp_ca_cert.clone(),
+        },
+        store.clone(),
+        events.clone(),
+    )?;
     let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, sandbox, events)?;
     spawn_shutdown_signal_listener(cancel.clone());
 
@@ -322,6 +331,7 @@ pub(crate) async fn run_worker(
         .context("worker drain deadline expired")?
         .context("worker loop failed during drain"),
     };
+    trace_export.stop().await;
     metrics_server.shutdown().await;
     res?;
     info!("worker drained cleanly");

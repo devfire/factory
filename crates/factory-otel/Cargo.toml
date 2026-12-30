@@ -1,0 +1,35 @@
+[package]
+name = "factory-otel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+factory-core.workspace = true
+factory-egress.workspace = true
+# `trace` is what generates the trace messages; only those types are used.
+opentelemetry-proto.workspace = true
+prost.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[features]
+# Test-only DNS pins; never enabled in production builds.
+test-support = ["factory-egress/test-support"]
+
+[dev-dependencies]
+factory-core = { workspace = true, features = ["test-support"] }

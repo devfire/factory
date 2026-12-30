@@ -323,6 +323,7 @@ async fn setup(pool: PgPool) -> (Arc<PgStore>, axum::Router, AuthContext, String
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
         trace_store: store.clone(),
+        trace_destination_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
         mcp_oauth: None,

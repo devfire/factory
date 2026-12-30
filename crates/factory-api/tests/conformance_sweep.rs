@@ -17,6 +17,7 @@ use common::driver::{Call, call, documents, valid_body, world};
 use factory_api::middleware::LoginRateLimiter;
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
+use factory_core::ids::TraceDestinationId;
 use factory_core::ids::{IdempotencyKey, McpServerId, RepositoryId, WorkflowId};
 use factory_core::intake::{
     EnqueueOutcome, IntakeRuleStore, MisfirePolicy, NewIntakeRule, NewWorkItem, OverlapPolicy,
@@ -31,6 +32,7 @@ use factory_core::model::{CreateWorkflowRequest, LimitCeiling};
 use factory_core::ports::{SkillStore, WorkflowStore};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore, RunAccess};
 use factory_core::skill::CreateSkillRequest;
+use factory_core::trace::{NewTraceDestination, OtlpEndpoint, TraceDestinationStore};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -65,6 +67,7 @@ struct Foreign {
     mcp_server: Uuid,
     skill: Uuid,
     llm_provider: Uuid,
+    trace_destination: Uuid,
 }
 
 async fn seed_foreign(w: &common::driver::World) -> Foreign {
@@ -95,7 +98,32 @@ async fn seed_foreign(w: &common::driver::World) -> Foreign {
         mcp_server,
         skill,
         llm_provider,
+        trace_destination: seed_trace_destination(&store, &auth, now).await,
     }
+}
+
+async fn seed_trace_destination(
+    store: &factory_store_pg::PgStore,
+    auth: &AuthContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    TraceDestinationStore::create_trace_destination(
+        store,
+        auth,
+        NewTraceDestination {
+            id: TraceDestinationId::new(),
+            name: "foreign".to_owned(),
+            endpoint: OtlpEndpoint::parse("https://collector.example.com:4318").unwrap(),
+            issuer: "https://factory.example.com".to_owned(),
+            capture_content: false,
+            enabled: true,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .id
+    .as_uuid()
 }
 
 async fn seed_workflow(
@@ -367,6 +395,8 @@ fn foreign_id(op: &common::conformance::Operation<'_>, foreign: &Foreign) -> Opt
         Some(foreign.mcp_server)
     } else if path.contains("/repositories/") {
         Some(foreign.repository)
+    } else if path.contains("/trace-destinations/") {
+        Some(foreign.trace_destination)
     } else if path.contains("/skills/") {
         Some(foreign.skill)
     } else if path.contains("/llm-providers/") && path.contains("{id}") {

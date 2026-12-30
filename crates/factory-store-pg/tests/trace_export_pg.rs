@@ -1,0 +1,348 @@
+//! OTLP trace export (#267): finished attempts and runs are queued by the
+//! database, sent per destination, retried, dead-lettered and resent when data
+//! arrives later.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeZone, Utc};
+use factory_core::error::HarnessError;
+use factory_core::events::{BroadcastEventBus, ChangeEvent};
+use factory_core::identity::AuthContext;
+use factory_core::ids::{IdempotencyKey, RunId, TraceDestinationId, WorkerId};
+use factory_core::model::{CostUsd, HarnessRequest, OutputSink, RetryPolicy, TaskOutcome};
+use factory_core::ports::{HarnessRunner, RunControlStore};
+use factory_core::trace::{
+    ExportBatch, ExportError, ExportTarget, NewTraceDestination, OtlpEndpoint,
+    TraceDestinationStore, TraceExportLoop, TraceExportStore, TraceExporter, TraceSink,
+};
+use factory_core::worker::{Worker, WorkerConfig};
+use factory_store_pg::PgStore;
+use sqlx::PgPool;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+mod common;
+#[allow(dead_code)]
+mod worker_support;
+
+use common::test_auth;
+use worker_support::{MovableClock, base_req};
+
+const LEASE: Duration = Duration::from_secs(60);
+
+fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap()
+}
+
+struct PlanningHarness;
+
+#[async_trait]
+impl HarnessRunner for PlanningHarness {
+    async fn execute(
+        &self,
+        req: HarnessRequest,
+        _deadline: Instant,
+        _cancel: CancellationToken,
+        _output: OutputSink,
+        _trace: TraceSink,
+    ) -> Result<TaskOutcome, HarnessError> {
+        Ok(TaskOutcome {
+            exit_code: 0,
+            stdout: "{\"type\":\"agent_start\"}\n".to_owned(),
+            stderr: String::new(),
+            cost_usd: Some(CostUsd::try_from_micros(100_000).unwrap()),
+            structured_output: None,
+            collected_artifacts: req
+                .expected_output_artifacts
+                .into_iter()
+                .map(|path| (path, b"# Plan".to_vec()))
+                .collect(),
+            published_revision: None,
+            change_request_url: None,
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
+        })
+    }
+}
+
+/// Answers each destination by the host of its endpoint.
+#[derive(Default)]
+struct FakeReceiver {
+    received: Mutex<Vec<(TraceDestinationId, ExportBatch)>>,
+}
+
+impl FakeReceiver {
+    fn received_by(&self, id: TraceDestinationId) -> Vec<ExportBatch> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(destination, _)| *destination == id)
+            .map(|(_, batch)| batch.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl TraceExporter for FakeReceiver {
+    async fn export(&self, target: &ExportTarget, batch: &ExportBatch) -> Result<(), ExportError> {
+        if target.endpoint.contains("failing") {
+            return Err(ExportError::Status(500));
+        }
+        if target.endpoint.contains("hanging") {
+            std::future::pending::<()>().await;
+        }
+        self.received
+            .lock()
+            .unwrap()
+            .push((target.id, batch.clone()));
+        Ok(())
+    }
+}
+
+async fn destination(store: &PgStore, auth: &AuthContext, host: &str) -> TraceDestinationId {
+    store
+        .create_trace_destination(
+            auth,
+            NewTraceDestination {
+                id: TraceDestinationId::new(),
+                name: host.to_owned(),
+                endpoint: OtlpEndpoint::parse(&format!("https://{host}.example.com")).unwrap(),
+                issuer: "https://factory.example.com".to_owned(),
+                capture_content: false,
+                enabled: true,
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// Runs the first step of a run, which then waits for approval.
+async fn run_one_step(store: &Arc<PgStore>, auth: &AuthContext) -> RunId {
+    let (clock, _) = MovableClock::at(now());
+    let worker = Worker::new(
+        WorkerConfig::default_for(WorkerId::parse("worker-1").unwrap()),
+        store.clone(),
+        store.clone(),
+        Arc::new(PlanningHarness),
+        clock,
+        Arc::new(BroadcastEventBus::default()),
+    );
+    let run_id = store
+        .create_run_idempotent(
+            auth,
+            &IdempotencyKey::parse("exported").unwrap(),
+            &base_req(
+                "walking-skeleton",
+                include_str!("../../../examples/walking-skeleton.yaml"),
+            ),
+            now(),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    assert!(worker.step_once(CancellationToken::new()).await.unwrap());
+    run_id
+}
+
+/// `(unit, status, attempts)` of a destination's rows.
+async fn rows(store: &PgStore, id: TraceDestinationId) -> Vec<(String, String, i32)> {
+    sqlx::query_as(
+        "SELECT unit, status, attempts FROM trace_exports WHERE destination_id = $1 ORDER BY unit",
+    )
+    .bind(id.as_uuid())
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+/// Runs one export loop until every row of each destination has its status.
+/// One loop, since a row a stopped loop was sending stays leased.
+async fn export_until(
+    store: &Arc<PgStore>,
+    receiver: &Arc<FakeReceiver>,
+    wanted: &[(TraceDestinationId, &str)],
+) {
+    let events = Arc::new(BroadcastEventBus::default());
+    let export = TraceExportLoop::new(store.clone(), receiver.clone(), events.clone())
+        .with_retry_policy(RetryPolicy {
+            max_attempts: 3,
+            initial_interval: Duration::from_millis(10),
+            max_interval: Duration::from_millis(10),
+            backoff_multiplier: 1.0,
+        });
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let task = tokio::spawn(async move { export.run_until_cancelled(token).await });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut reached = true;
+            for &(id, status) in wanted {
+                let held = rows(store, id).await;
+                reached &= !held.is_empty() && held.iter().all(|row| row.1 == status);
+            }
+            if reached {
+                break;
+            }
+            events.publish(ChangeEvent::TraceExport);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("rows did not reach the status");
+    cancel.cancel();
+    // A hanging send holds the drain to its deadline.
+    task.abort();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn attempts_and_runs_are_sent_and_new_data_is_sent_again(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    let run_id = run_one_step(&store, &auth).await;
+    let receiver = Arc::new(FakeReceiver::default());
+
+    // The worker released the attempt: nothing waits for the fallback delay.
+    export_until(&store, &receiver, &[(id, "delivered")]).await;
+    let first = receiver.received_by(id);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].trace_id, *run_id.as_uuid().as_bytes());
+    let destination = store.get_trace_destination(&auth, id).await.unwrap();
+    assert!(destination.last_success_at.is_some());
+
+    // Spend recorded later is a resend of the same attempt, with the same ids.
+    sqlx::query("UPDATE task_attempts SET cost_usd = cost_usd + 1")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    export_until(&store, &receiver, &[(id, "delivered")]).await;
+    let sent = receiver.received_by(id);
+    assert_eq!(sent.len(), 2);
+    let ids = |batch: &ExportBatch| batch.spans.iter().map(|s| s.span_id).collect::<Vec<_>>();
+    assert_eq!(ids(&sent[0]), ids(&sent[1]));
+
+    // A finished run queues the run unit.
+    store
+        .cancel_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("cancel").unwrap(),
+            run_id,
+            now(),
+        )
+        .await
+        .unwrap();
+    export_until(&store, &receiver, &[(id, "delivered")]).await;
+    let units: Vec<String> = rows(&store, id).await.into_iter().map(|r| r.0).collect();
+    assert_eq!(units, ["attempt", "run"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn data_arriving_during_a_send_keeps_the_row_queued(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    run_one_step(&store, &auth).await;
+
+    let claims = store.claim_exports(LEASE, &[], 10).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert!(!claims[0].sent_before);
+    // Leased: nobody else gets it.
+    assert!(
+        store
+            .claim_exports(LEASE, &[], 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store.mark_export_sending(&claims[0]).await.unwrap();
+    sqlx::query("UPDATE task_attempts SET cost_usd = cost_usd + 1")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.mark_export_delivered(&claims[0]).await.unwrap();
+
+    assert_eq!(rows(&store, id).await[0].1, "pending");
+    let again = store.claim_exports(LEASE, &[], 10).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert!(again[0].sent_before);
+    // The stale claim settles nothing.
+    store.dead_letter_export(&claims[0], "stale").await.unwrap();
+    assert_eq!(rows(&store, id).await[0].1, "pending");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn failing_and_hanging_receivers_touch_neither_runs_nor_each_other(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let failing = destination(&store, &auth, "failing").await;
+    let hanging = destination(&store, &auth, "hanging").await;
+    let working = destination(&store, &auth, "working").await;
+    let run_id = run_one_step(&store, &auth).await;
+    let receiver = Arc::new(FakeReceiver::default());
+
+    export_until(
+        &store,
+        &receiver,
+        &[(working, "delivered"), (failing, "dead_letter")],
+    )
+    .await;
+    assert_eq!(rows(&store, failing).await[0].2, 3);
+    assert_eq!(rows(&store, hanging).await[0].1, "pending");
+    let held = store.get_trace_destination(&auth, failing).await.unwrap();
+    assert_eq!(held.last_error.as_deref(), Some("HTTP status 500"));
+    assert_eq!(held.dead_letters, 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = $1")
+        .bind(run_id.as_uuid())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "waiting_approval");
+
+    let requeued = store
+        .requeue_trace_exports(&auth, failing, now())
+        .await
+        .unwrap();
+    assert_eq!(requeued, 1);
+    assert_eq!(rows(&store, failing).await[0].1, "pending");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn only_the_runs_own_tenant_receives_it(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let other_tenant = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tenants (id, kind, display_name, slug, source_provider, source_external_group_id) \
+         VALUES ($1, 'group', 'Other', 'other', 'github', '42')",
+    )
+    .bind(other_tenant)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let other = AuthContext {
+        tenant_id: other_tenant,
+        ..auth.clone()
+    };
+    let theirs = destination(&store, &other, "working").await;
+    run_one_step(&store, &auth).await;
+
+    assert_eq!(rows(&store, theirs).await, []);
+    let visible = store.list_trace_destinations(&auth).await.unwrap();
+    assert_eq!(visible, []);
+    assert!(store.get_trace_destination(&auth, theirs).await.is_err());
+    assert!(
+        store
+            .requeue_trace_exports(&auth, theirs, now())
+            .await
+            .is_err()
+    );
+}

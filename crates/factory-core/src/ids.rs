@@ -55,6 +55,7 @@ uuid_newtype!(ScheduleId);
 uuid_newtype!(IntakeSourceId);
 uuid_newtype!(SkillId);
 uuid_newtype!(McpServerId);
+uuid_newtype!(TraceDestinationId);
 
 /// Monotonically increasing lease fencing token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -1,0 +1,241 @@
+//! Tenant-scoped destination rows and the public signing keys.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use factory_core::identity::AuthContext;
+use factory_core::ids::TraceDestinationId;
+use factory_core::trace::{
+    MAX_DESTINATIONS_PER_TENANT, NewTraceDestination, TraceDestination, TraceDestinationError,
+    TraceDestinationPatch, TraceDestinationStore, TraceSigningKey,
+};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::PgStore;
+use crate::db::map_sqlx_err;
+
+#[derive(FromRow)]
+struct DestinationRow {
+    id: Uuid,
+    name: String,
+    endpoint: String,
+    issuer: String,
+    capture_content: bool,
+    enabled: bool,
+    last_success_at: Option<DateTime<Utc>>,
+    last_error_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    dead_letters: i64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+impl From<DestinationRow> for TraceDestination {
+    fn from(row: DestinationRow) -> Self {
+        Self {
+            id: TraceDestinationId::from_uuid(row.id),
+            name: row.name,
+            endpoint: row.endpoint,
+            issuer: row.issuer,
+            capture_content: row.capture_content,
+            enabled: row.enabled,
+            last_success_at: row.last_success_at,
+            last_error_at: row.last_error_at,
+            last_error: row.last_error,
+            dead_letters: u64::try_from(row.dead_letters).unwrap_or(0),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+const SELECT: &str = "SELECT d.*, (SELECT COUNT(*) FROM trace_exports e \
+     WHERE e.destination_id = d.id AND e.status = 'dead_letter') AS dead_letters \
+     FROM trace_destinations d WHERE d.tenant_id = $1";
+
+fn store_error(error: sqlx::Error) -> TraceDestinationError {
+    if error
+        .as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+    {
+        return TraceDestinationError::NameTaken;
+    }
+    TraceDestinationError::Store(map_sqlx_err(error))
+}
+
+fn require_admin(auth: &AuthContext) -> Result<(), TraceDestinationError> {
+    // Services refuse members first; this is the last line.
+    auth.require_admin("changing trace destinations")
+        .map_err(|_| TraceDestinationError::Forbidden)
+}
+
+#[async_trait]
+impl TraceDestinationStore for PgStore {
+    async fn list_trace_destinations(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<Vec<TraceDestination>, TraceDestinationError> {
+        let rows = sqlx::query_as::<_, DestinationRow>(&format!("{SELECT} ORDER BY d.name, d.id"))
+            .bind(auth.tenant_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_error)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn get_trace_destination(
+        &self,
+        auth: &AuthContext,
+        id: TraceDestinationId,
+    ) -> Result<TraceDestination, TraceDestinationError> {
+        sqlx::query_as::<_, DestinationRow>(&format!("{SELECT} AND d.id = $2"))
+            .bind(auth.tenant_id)
+            .bind(id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(store_error)?
+            .map(Into::into)
+            .ok_or(TraceDestinationError::NotFound)
+    }
+
+    async fn create_trace_destination(
+        &self,
+        auth: &AuthContext,
+        destination: NewTraceDestination,
+        now: DateTime<Utc>,
+    ) -> Result<TraceDestination, TraceDestinationError> {
+        require_admin(auth)?;
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        // Serializes the tenant's creations, so the limit holds.
+        sqlx::query("SELECT id FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(auth.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
+        let held: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM trace_destinations WHERE tenant_id = $1")
+                .bind(auth.tenant_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(store_error)?;
+        if usize::try_from(held).unwrap_or(usize::MAX) >= MAX_DESTINATIONS_PER_TENANT {
+            return Err(TraceDestinationError::TooMany);
+        }
+        sqlx::query(
+            "INSERT INTO trace_destinations \
+                 (id, tenant_id, name, endpoint, issuer, capture_content, enabled, \
+                  created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+        )
+        .bind(destination.id.as_uuid())
+        .bind(auth.tenant_id)
+        .bind(&destination.name)
+        .bind(destination.endpoint.as_str())
+        .bind(&destination.issuer)
+        .bind(destination.capture_content)
+        .bind(destination.enabled)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        self.get_trace_destination(auth, destination.id).await
+    }
+
+    async fn update_trace_destination(
+        &self,
+        auth: &AuthContext,
+        id: TraceDestinationId,
+        patch: TraceDestinationPatch,
+        now: DateTime<Utc>,
+    ) -> Result<TraceDestination, TraceDestinationError> {
+        require_admin(auth)?;
+        let updated = sqlx::query(
+            "UPDATE trace_destinations SET name = COALESCE($3, name), \
+                 capture_content = COALESCE($4, capture_content), \
+                 enabled = COALESCE($5, enabled), updated_at = $6 \
+             WHERE id = $1 AND tenant_id = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(auth.tenant_id)
+        .bind(patch.name)
+        .bind(patch.capture_content)
+        .bind(patch.enabled)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(store_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(TraceDestinationError::NotFound);
+        }
+        self.get_trace_destination(auth, id).await
+    }
+
+    async fn delete_trace_destination(
+        &self,
+        auth: &AuthContext,
+        id: TraceDestinationId,
+    ) -> Result<(), TraceDestinationError> {
+        require_admin(auth)?;
+        let deleted =
+            sqlx::query("DELETE FROM trace_destinations WHERE id = $1 AND tenant_id = $2")
+                .bind(id.as_uuid())
+                .bind(auth.tenant_id)
+                .execute(&self.pool)
+                .await
+                .map_err(store_error)?;
+        if deleted.rows_affected() == 0 {
+            return Err(TraceDestinationError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn requeue_trace_exports(
+        &self,
+        auth: &AuthContext,
+        id: TraceDestinationId,
+        now: DateTime<Utc>,
+    ) -> Result<u64, TraceDestinationError> {
+        require_admin(auth)?;
+        self.get_trace_destination(auth, id).await?;
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let requeued = sqlx::query(
+            "UPDATE trace_exports SET status = 'pending', attempts = 0, \
+                 next_attempt_at = NOW(), updated_at = NOW() \
+             WHERE destination_id = $1 AND status = 'dead_letter'",
+        )
+        .bind(id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(store_error)?;
+        // Live lists of destinations show the dead-letter count.
+        sqlx::query("UPDATE trace_destinations SET updated_at = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(requeued.rows_affected())
+    }
+
+    async fn trace_signing_keys(
+        &self,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<Vec<TraceSigningKey>, TraceDestinationError> {
+        let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT kid, public_key FROM trace_signing_keys WHERE expires_at > $1 \
+             ORDER BY created_at DESC, kid LIMIT $2",
+        )
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(kid, public_key)| TraceSigningKey { kid, public_key })
+            .collect())
+    }
+}
