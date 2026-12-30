@@ -21,6 +21,24 @@ pub(super) struct PreparedTaskOutput {
     pub(super) artifacts: Vec<NewArtifact>,
 }
 
+/// The raw `omp` transcript of one attempt as a downloadable artifact. The
+/// attempt number keeps a retry from hiding an earlier attempt's transcript.
+///
+/// # Errors
+///
+/// Returns [`DomainError`] on an invalid path or an oversized transcript.
+pub(super) fn omp_transcript(
+    state_name: &StateName,
+    task_id: TaskId,
+    attempt_number: u32,
+    stdout: String,
+) -> Result<NewArtifact, DomainError> {
+    let rel_path = RelativeArtifactPath::parse(&format!(
+        "logs/{state_name}-{task_id}-attempt-{attempt_number}-stdout.jsonl"
+    ))?;
+    NewArtifact::new(rel_path, "application/x-ndjson", stdout.into_bytes())
+}
+
 /// Converts a completed [`TaskOutcome`] into a bounded `output_json` payload and
 /// staged [`NewArtifact`]s, offloading raw `OmpYolo` JSONL transcripts and any
 /// oversized `stdout` or `structured_output` payloads.
@@ -35,6 +53,7 @@ pub(super) struct PreparedTaskOutput {
 pub(super) fn prepare_task_output(
     state_name: &StateName,
     task_id: TaskId,
+    attempt_number: u32,
     action: &TaskAction,
     outcome: TaskOutcome,
 ) -> Result<PreparedTaskOutput, DomainError> {
@@ -52,14 +71,17 @@ pub(super) fn prepare_task_output(
     let (inline_stdout, stdout_artifact_ref) = if !outcome.stdout.is_empty()
         && (is_omp || outcome.stdout.len() > MAX_INLINE_STDOUT_BYTES)
     {
-        let (suffix, content_type) = if is_omp {
-            ("stdout.jsonl", "application/x-ndjson")
+        let artifact = if is_omp {
+            omp_transcript(state_name, task_id, attempt_number, outcome.stdout)?
         } else {
-            ("stdout.log", "text/plain; charset=utf-8")
+            let rel_path =
+                RelativeArtifactPath::parse(&format!("logs/{state_name}-{task_id}-stdout.log"))?;
+            NewArtifact::new(
+                rel_path,
+                "text/plain; charset=utf-8",
+                outcome.stdout.into_bytes(),
+            )?
         };
-        let rel_path =
-            RelativeArtifactPath::parse(&format!("logs/{state_name}-{task_id}-{suffix}"))?;
-        let artifact = NewArtifact::new(rel_path, content_type, outcome.stdout.into_bytes())?;
         let ref_json = artifact_ref_json(&artifact);
         artifacts.push(artifact);
         (None, Some(ref_json))
@@ -202,6 +224,7 @@ mod tests {
         let prepared = prepare_task_output(
             &state,
             task_id,
+            1,
             &action,
             sample_outcome(
                 raw_jsonl.clone(),
@@ -220,7 +243,7 @@ mod tests {
             prepared.output_json["structured_output"],
             serde_json::json!({"verdict": "approve"})
         );
-        let expected_path = format!("logs/PlanRevise-{task_id}-stdout.jsonl");
+        let expected_path = format!("logs/PlanRevise-{task_id}-attempt-1-stdout.jsonl");
         assert_eq!(
             prepared.output_json["stdout_artifact"]["logical_path"],
             expected_path
@@ -252,6 +275,7 @@ mod tests {
         let small = prepare_task_output(
             &state,
             task_id,
+            1,
             &action,
             sample_outcome("18 passed\n".to_owned(), None),
         )
@@ -267,6 +291,7 @@ mod tests {
         let big = prepare_task_output(
             &state,
             task_id,
+            1,
             &action,
             sample_outcome(big_stdout.clone(), Some(big_structured)),
         )

@@ -15,7 +15,7 @@ fn mcp_config(upstream: &MockServer, transport: McpTransport) -> McpGrantConfig 
     }
 }
 
-fn start_mcp(
+pub(super) fn start_mcp(
     upstream: &MockServer,
     transport: McpTransport,
 ) -> (CredentialProxy, TokenGuard, TaskSocket) {

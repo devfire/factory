@@ -4347,6 +4347,179 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/runs/{run_id}/spans":
+    get:
+      tags:
+      - runs
+      summary: List a run's model, tool, MCP and git spans in the order they were stored.
+      operationId: list_run_spans
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: after_seq
+        in: query
+        description: Return spans with `seq > after_seq` (default 0).
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: limit
+        in: query
+        description: Maximum number of spans per page (1..=500, default 100).
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      responses:
+        "200":
+          description: Page of spans
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SpanListResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid cursor or limit
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/runs/{run_id}/spans/stream":
+    get:
+      tags:
+      - runs
+      summary: Follow a run's model, tool, MCP and git spans as Server-Sent Events.
+      description: |-
+        Each `span` event carries a `SpanResponse` whose `seq` is its event id. A
+        `done` event carrying a `RunStreamDoneResponse` closes the stream once the
+        run finishes.
+      operationId: stream_run_spans
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Last-Event-ID
+        in: header
+        description: Sequence number of the last span already received
+        required: false
+        schema:
+          type:
+          - integer
+          - "null"
+          format: int64
+      - name: after_seq
+        in: query
+        description: |-
+          Deliver events with `seq > after_seq` (default 0). The
+          `Last-Event-ID` header wins over this.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow run not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Invalid cursor
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/runs/{run_id}/tasks/{task_id}/logs":
     get:
       tags:
@@ -4531,6 +4704,58 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: Invalid offset or limit query parameter
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/runs/{run_id}/trace":
+    get:
+      tags:
+      - runs
+      summary: |-
+        Read a run's trace: its run, state, attempt and approval spans, cost and
+        token totals, and the revisions it ran with.
+      description: Model, tool, MCP and git spans are listed separately.
+      operationId: get_run_trace
+      parameters:
+      - name: run_id
+        in: path
+        description: Workflow run UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Trace structure and totals
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow run not found
           headers:
             X-Request-Id:
               schema:
@@ -5847,6 +6072,95 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Not the caller's tenant
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/trace-settings:
+    get:
+      tags:
+      - runs
+      summary: Read the tenant's trace retention.
+      operationId: get_trace_settings
+      responses:
+        "200":
+          description: Trace settings
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceSettingsResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    put:
+      tags:
+      - runs
+      summary: Change how long the tenant's leaf spans are kept. Tenant admins only.
+      operationId: put_trace_settings
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutTraceSettingsRequest"
+        required: true
+      responses:
+        "200":
+          description: Stored trace settings
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceSettingsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Tenant admin role required
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Retention out of range
           headers:
             X-Request-Id:
               schema:
@@ -8198,6 +8512,31 @@ components:
       - failed
       - lease_expired
       - cancelled
+    AttemptTraceResponse:
+      type: object
+      description: What an attempt ran with.
+      required:
+      - attempt_id
+      - unattributed_micros
+      - skills
+      - mcp_servers
+      properties:
+        attempt_id:
+          type: string
+          format: uuid
+        mcp_servers:
+          type: array
+          items:
+            type: string
+          description: Names of the MCP servers granted to the attempt.
+        skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/TraceSkillResponse"
+        unattributed_micros:
+          type: integer
+          format: int64
+          description: The attempt's share of the unattributed spend, in micro-USD.
     AvailableRepositoriesResponse:
       type: object
       required:
@@ -9609,6 +9948,28 @@ components:
       enum:
       - fire_once
       - skip
+    ModelTotalResponse:
+      type: object
+      required:
+      - provider
+      - model
+      - calls
+      - tokens
+      - cost_micros
+      properties:
+        calls:
+          type: integer
+          format: int64
+          minimum: 0
+        cost_micros:
+          type: integer
+          format: int64
+        model:
+          type: string
+        provider:
+          type: string
+        tokens:
+          $ref: "#/components/schemas/TokenCountsDto"
     NodePositionDto:
       type: object
       description: 2D node position in the visual workflow editor.
@@ -9832,6 +10193,28 @@ components:
       enum:
       - stdout
       - stderr
+    PromptRevisionResponse:
+      type: object
+      required:
+      - state_name
+      - sha256
+      properties:
+        sha256:
+          type: string
+          description: SHA-256 of the state's prompt template.
+        state_name:
+          type: string
+    PutTraceSettingsRequest:
+      type: object
+      required:
+      - retention_days
+      properties:
+        retention_days:
+          type: integer
+          format: int32
+          description: 1..=3650.
+          minimum: 0
+      additionalProperties: false
     RemoveTenantMemberResponse:
       type: object
       required:
@@ -10503,6 +10886,202 @@ components:
           format: uuid
         workflow_name:
           type: string
+    SpanDetailDto:
+      oneOf:
+      - type: object
+        description: A model call seen by the credential proxy.
+        required:
+        - provider
+        - tokens
+        - cost_micros
+        - estimated
+        - kind
+        properties:
+          cost_micros:
+            type: integer
+            format: int64
+          estimated:
+            type: boolean
+            description: The cost includes an estimate.
+          finish_reason:
+            type:
+            - string
+            - "null"
+          http_status:
+            type:
+            - integer
+            - "null"
+            format: int32
+            minimum: 0
+          kind:
+            type: string
+            enum:
+            - llm
+          model:
+            type:
+            - string
+            - "null"
+          provider:
+            type: string
+          response_id:
+            type:
+            - string
+            - "null"
+          response_model:
+            type:
+            - string
+            - "null"
+          time_to_first_token_ms:
+            type:
+            - integer
+            - "null"
+            format: int64
+            minimum: 0
+          tokens:
+            $ref: "#/components/schemas/TokenCountsDto"
+      - type: object
+        description: A tool call reported by the agent. Arguments are never stored.
+        required:
+        - name
+        - call_id
+        - kind
+        properties:
+          args_sha256:
+            type:
+            - string
+            - "null"
+          call_id:
+            type: string
+          kind:
+            type: string
+            enum:
+            - tool
+          name:
+            type: string
+      - type: object
+        description: One JSON-RPC request to an MCP server.
+        required:
+        - server
+        - method
+        - kind
+        properties:
+          error_code:
+            type:
+            - integer
+            - "null"
+            format: int64
+          kind:
+            type: string
+            enum:
+            - mcp
+          method:
+            type: string
+          server:
+            type: string
+          tool:
+            type:
+            - string
+            - "null"
+      - type: object
+        description: A git operation the host ran.
+        required:
+        - operation
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - git
+          operation:
+            type: string
+      description: What a leaf span did.
+    SpanListResponse:
+      type: object
+      required:
+      - spans
+      - next_after_seq
+      - has_more
+      properties:
+        has_more:
+          type: boolean
+        next_after_seq:
+          type: integer
+          format: int64
+          description: Pass as `after_seq` to read the next page.
+        spans:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpanResponse"
+        spans_pruned_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: When retention removed spans of this run.
+    SpanResponse:
+      type: object
+      description: One leaf span.
+      required:
+      - seq
+      - span_id
+      - parent_span_id
+      - task_id
+      - attempt_id
+      - started_at
+      - duration_ms
+      - status
+      - source
+      - detail
+      properties:
+        attempt_id:
+          type: string
+          format: uuid
+        detail:
+          $ref: "#/components/schemas/SpanDetailDto"
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        error:
+          type:
+          - string
+          - "null"
+        parent_span_id:
+          type: string
+          description: The attempt span.
+        seq:
+          type: integer
+          format: int64
+          description: Increases per run, in the order spans were stored.
+        source:
+          $ref: "#/components/schemas/SpanSourceDto"
+        span_id:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        status:
+          $ref: "#/components/schemas/SpanStatusDto"
+        task_id:
+          type: string
+          format: uuid
+    SpanSourceDto:
+      type: string
+      description: |-
+        Who vouches for a span. `proxy` vouches for usage, cost, model and timing
+        only; message text always comes from the agent.
+      enum:
+      - proxy
+      - host
+      - agent
+    SpanStatusDto:
+      type: string
+      enum:
+      - ok
+      - error
+      - cancelled
+      - aborted
+      - refused
     TaskAttemptResponse:
       type: object
       description: Wire representation of one persisted `TaskAttempt`.
@@ -10863,11 +11442,220 @@ components:
           type: string
         token_type:
           $ref: "#/components/schemas/TokenType"
+    TokenCountsDto:
+      type: object
+      required:
+      - input
+      - output
+      - cache_read
+      - cache_write
+      - reasoning
+      properties:
+        cache_read:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_write:
+          type: integer
+          format: int64
+          minimum: 0
+        input:
+          type: integer
+          format: int64
+          minimum: 0
+        output:
+          type: integer
+          format: int64
+          minimum: 0
+        reasoning:
+          type: integer
+          format: int64
+          minimum: 0
     TokenType:
       type: string
       description: Token type of every issued session.
       enum:
       - Bearer
+    TraceNodeKindDto:
+      type: string
+      enum:
+      - run
+      - state
+      - attempt
+      - approval
+    TraceNodeResponse:
+      type: object
+      description: A run, state, attempt or approval span.
+      required:
+      - span_id
+      - kind
+      - name
+      - status
+      - started_at
+      properties:
+        attempt_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        cost_micros:
+          type:
+          - integer
+          - "null"
+          format: int64
+          description: Recorded cost in micro-USD, on run and attempt spans.
+        ended_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        kind:
+          $ref: "#/components/schemas/TraceNodeKindDto"
+        name:
+          type: string
+        parent_span_id:
+          type:
+          - string
+          - "null"
+        span_id:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+        task_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+    TraceResponse:
+      type: object
+      description: A run's trace without its leaf spans.
+      required:
+      - trace_id
+      - run_id
+      - spans
+      - totals
+      - models
+      - attempts
+      - revisions
+      - truncated
+      properties:
+        attempts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AttemptTraceResponse"
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelTotalResponse"
+        revisions:
+          $ref: "#/components/schemas/TraceRevisionsResponse"
+        run_id:
+          type: string
+          format: uuid
+        spans:
+          type: array
+          items:
+            $ref: "#/components/schemas/TraceNodeResponse"
+        spans_pruned_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: When retention removed leaf spans of this run.
+        totals:
+          $ref: "#/components/schemas/TraceTotalsResponse"
+        trace_id:
+          type: string
+        truncated:
+          type: boolean
+          description: Some structural spans were left out.
+    TraceRevisionsResponse:
+      type: object
+      required:
+      - workflow_sha256
+      - base_commit_sha
+      - run_prompt_sha256
+      - prompts
+      properties:
+        base_commit_sha:
+          type: string
+        prompts:
+          type: array
+          items:
+            $ref: "#/components/schemas/PromptRevisionResponse"
+        run_prompt_sha256:
+          type: string
+        workflow_id:
+          type:
+          - string
+          - "null"
+          format: uuid
+        workflow_revision:
+          type:
+          - integer
+          - "null"
+          format: int32
+          minimum: 0
+        workflow_sha256:
+          type: string
+    TraceSettingsResponse:
+      type: object
+      required:
+      - retention_days
+      properties:
+        retention_days:
+          type: integer
+          format: int32
+          description: Leaf spans older than this many days are removed. Totals are kept.
+          minimum: 0
+    TraceSkillResponse:
+      type: object
+      required:
+      - name
+      - sha256
+      properties:
+        name:
+          type: string
+        sha256:
+          type: string
+    TraceTotalsResponse:
+      type: object
+      description: |-
+        Costs are micro-USD. `cost_micros` always equals
+        `attributed_micros + unattributed_micros`.
+      required:
+      - cost_micros
+      - attributed_micros
+      - unattributed_micros
+      - unrecorded_micros
+      - llm_calls
+      - tokens
+      properties:
+        attributed_micros:
+          type: integer
+          format: int64
+          description: Covered by recorded model calls.
+        cost_micros:
+          type: integer
+          format: int64
+          description: The run's recorded cost.
+        llm_calls:
+          type: integer
+          format: int64
+          minimum: 0
+        tokens:
+          $ref: "#/components/schemas/TokenCountsDto"
+        unattributed_micros:
+          type: integer
+          format: int64
+          description: "Unattributed spend: recorded cost no stored call explains."
+        unrecorded_micros:
+          type: integer
+          format: int64
+          description: Cost of calls the run has not recorded as spend (yet).
     TriggerFilterDto:
       oneOf:
       - type: object

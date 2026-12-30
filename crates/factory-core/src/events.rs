@@ -52,6 +52,8 @@ pub enum ChangeEvent {
     CapacityFreed,
     /// A running step of this run wrote output.
     TaskOutput { tenant_id: Uuid, run_id: RunId },
+    /// A step of this run stored trace spans.
+    TraceSpans { tenant_id: Uuid, run_id: RunId },
     /// The underlying listener reconnected or this subscriber lagged;
     /// consumers should resync their view from the store.
     Resync,

@@ -50,10 +50,13 @@ mod mcp_client;
 mod mcp_preflight;
 mod mcp_relay;
 pub(crate) mod mcp_sse;
+mod mcp_trace;
 mod provider;
 mod response;
+mod response_meta;
 mod send;
 mod server;
+mod trace;
 mod upstream;
 mod usage;
 

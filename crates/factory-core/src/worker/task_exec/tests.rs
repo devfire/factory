@@ -107,6 +107,7 @@ impl HarnessRunner for StubHarness {
         _: Instant,
         _: CancellationToken,
         _: crate::model::OutputSink,
+        _: crate::trace::TraceSink,
     ) -> Result<crate::model::TaskOutcome, HarnessError> {
         unimplemented!()
     }
@@ -444,6 +445,7 @@ impl HarnessRunner for CountingHarness {
         _: Instant,
         _: CancellationToken,
         _: crate::model::OutputSink,
+        _: crate::trace::TraceSink,
     ) -> Result<crate::model::TaskOutcome, HarnessError> {
         self.executions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

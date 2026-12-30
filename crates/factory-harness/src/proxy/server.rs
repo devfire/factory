@@ -8,10 +8,12 @@ use super::egress::handle_connect;
 use super::grant::{ConnectionPermitSlot, Grant, grant_for};
 use super::hosted;
 use super::provider::Provider;
-use super::response::{charge_unreported, pump_body};
-use super::send::{pre_charge_estimate, send_upstream};
+use super::response::{charge_unreported, estimate_charge_micros, pump_body};
+use super::send::send_traced;
+use super::trace::{Charged, LlmRecord, record_refusal};
 use super::upstream::{build_upstream_target, connection_header_names, is_hop_by_hop_header};
 use super::usage::{EstimateChargeGuard, InFlightGuard, try_increment_below};
+use factory_core::trace::SpanStatus;
 
 /// Maximum LLM request body the proxy buffers to inspect the `model` field.
 /// Deliberate hard cap: LLM contexts can be a few MiB, not tens of MiB.
@@ -168,8 +170,12 @@ pub(crate) async fn process_request(
         Ok(g) => g,
         Err(error_resp) => return error_resp,
     };
+    let refuse = |model, response| traced_refusal(&grant, provider, &parts.method, model, response);
     if !grant.providers.contains(&provider) {
-        return error_response(StatusCode::FORBIDDEN, "provider not allowed for this task");
+        return refuse(
+            None,
+            error_response(StatusCode::FORBIDDEN, "provider not allowed for this task"),
+        );
     }
     // Per-grant materialized credential (issue #52 Phase 2): the config
     // lives on the grant, never in worker-global proxy state.
@@ -179,7 +185,7 @@ pub(crate) async fn process_request(
 
     let in_flight = match acquire_grant_slot(&grant) {
         Ok(guard) => guard,
-        Err(err_resp) => return err_resp,
+        Err(err_resp) => return refuse(None, err_resp),
     };
 
     let (raw_body, body_json) = match read_body(body).await {
@@ -194,12 +200,12 @@ pub(crate) async fn process_request(
         body_json.as_ref(),
         &grant,
     ) {
-        return err_resp;
+        return refuse(request_model, err_resp);
     }
 
     let inspected = parts.method == Method::POST && !state.hosted_tools.contains(&provider);
     if inspected && let Err(err_resp) = hosted::enforce(provider, body_json.as_ref(), &grant) {
-        return err_resp;
+        return refuse(request_model, err_resp);
     }
 
     let (body_bytes, estimate) =
@@ -217,21 +223,17 @@ pub(crate) async fn process_request(
     let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
         return error_response(StatusCode::METHOD_NOT_ALLOWED, "unsupported method");
     };
-    // Charge the estimate as the request is handed to the HTTP client:
-    // once sent, the provider may bill even if this ends before headers
-    // (disconnect, revocation, timeout). The pump replaces it with the
-    // real usage; it is refunded only on a failed connect / error status.
-    let mut estimate_guard =
-        pre_charge_estimate(&grant, provider, request_model.as_deref(), estimate);
     let request = state
         .client
         .request(method, url)
         .headers(upstream_headers)
         .body(body_bytes);
-    let upstream = match send_upstream(&grant, provider, request, &mut estimate_guard).await {
-        Ok(upstream) => upstream,
-        Err(err_resp) => return err_resp,
-    };
+    let model = request_model.as_deref();
+    let (upstream, estimate_guard, record) =
+        match send_traced(&grant, provider, model, estimate, request).await {
+            Ok(sent) => sent,
+            Err(err_resp) => return err_resp,
+        };
 
     build_upstream_response(
         upstream,
@@ -241,7 +243,28 @@ pub(crate) async fn process_request(
         estimate,
         estimate_guard,
         in_flight,
+        record,
     )
+}
+
+/// Records a refused model call; other methods are not model calls.
+fn traced_refusal(
+    grant: &Grant,
+    provider: Provider,
+    method: &Method,
+    model: Option<String>,
+    response: Response<Body>,
+) -> Response<Body> {
+    if *method == Method::POST {
+        record_refusal(
+            &grant.usage,
+            provider,
+            model,
+            response.status().as_u16(),
+            "refused by the credential proxy",
+        );
+    }
+    response
 }
 
 /// Fail closed on a non-identity Content-Encoding (including non-UTF-8
@@ -262,6 +285,8 @@ pub(super) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
         })
 }
 
+// Each argument is a distinct input of the one response.
+#[allow(clippy::too_many_arguments)]
 fn build_upstream_response(
     upstream: reqwest::Response,
     grant: &Grant,
@@ -270,9 +295,13 @@ fn build_upstream_response(
     estimate: Option<RequestEstimate>,
     mut estimate_guard: Option<EstimateChargeGuard>,
     in_flight: InFlightGuard,
+    mut record: Option<LlmRecord>,
 ) -> Response<Body> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(record) = record.as_mut() {
+        record.http_status = Some(status.as_u16());
+    }
     // Providers bill successful generations only. An error status
     // certainly was not billed, so refund the pre-charged estimate.
     if !status.is_success()
@@ -288,15 +317,25 @@ fn build_upstream_response(
         if let Some(guard) = estimate_guard.as_mut() {
             guard.refund();
         }
-        if let Some(estimate) = estimate {
-            charge_unreported(
-                &grant.usage,
-                provider,
-                request_model.as_deref(),
-                estimate,
-                0,
-            );
-        }
+        grant.usage.settle(|| {
+            let mut charged = Charged::default();
+            if let Some(estimate) = estimate {
+                let model = request_model.as_deref();
+                charge_unreported(&grant.usage, provider, model, estimate, 0);
+                charged = Charged {
+                    tokens: estimate.unreported_usage(0).into(),
+                    micros: estimate_charge_micros(provider, model, estimate, 0),
+                    estimated: true,
+                };
+            }
+            record.take().map(|record| {
+                record.into_span(
+                    SpanStatus::Error,
+                    Some("upstream returned an unsupported content encoding"),
+                    charged,
+                )
+            })
+        });
         return error_response(
             StatusCode::BAD_GATEWAY,
             "upstream returned an unsupported content encoding",
@@ -330,6 +369,7 @@ fn build_upstream_response(
             estimate,
             estimate_guard,
             in_flight,
+            record,
         ))
         .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "failed to build response"))
 }

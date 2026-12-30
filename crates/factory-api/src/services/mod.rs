@@ -35,6 +35,8 @@ pub mod schedules;
 pub mod skills;
 pub mod status_reporter;
 pub mod stream;
+pub mod trace_stream;
+pub mod traces;
 pub mod work_items;
 pub mod workflows;
 
@@ -62,6 +64,12 @@ impl ApiState {
             Arc::clone(&self.run_store),
             Arc::clone(&self.clock),
         )
+    }
+
+    /// Run traces and trace retention.
+    #[must_use]
+    pub fn traces(&self) -> traces::TraceService {
+        traces::TraceService::new(Arc::clone(&self.trace_store), Arc::clone(&self.clock))
     }
 
     /// Plan review and approval decisions.

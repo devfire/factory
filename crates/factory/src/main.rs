@@ -23,6 +23,7 @@ mod secret_input;
 mod skill_cmds;
 #[allow(clippy::print_stdout)]
 mod terminal;
+mod trace_cmds;
 #[allow(clippy::print_stdout)]
 mod workflow_cmds;
 
@@ -484,6 +485,13 @@ enum Commands {
         #[command(subcommand)]
         command: repo_cmds::RepoCommand,
     },
+    /// Inspect what a run's model, tool, MCP and git calls did.
+    Trace {
+        #[command(flatten)]
+        api: ApiClientArgs,
+        #[command(subcommand)]
+        command: trace_cmds::TraceCommand,
+    },
     /// Manage tenant skills (tenant admin for changes).
     Skill {
         #[command(flatten)]
@@ -724,6 +732,7 @@ async fn run() -> Result<()> {
         Commands::Runs { api, args } => run_cmds::cmd_runs(&api, args).await,
         Commands::Artifacts { api, command } => run_cmds::cmd_artifacts(&api, command).await,
         Commands::Logs { api, command } => run_cmds::cmd_logs(&api, command).await,
+        Commands::Trace { api, command } => trace_cmds::cmd_trace(&api, command).await,
         Commands::Skill { api, command } => skill_cmds::cmd_skill(&api, command).await,
         Commands::Llm { api, command } => llm_cmds::cmd_llm(&api, command).await,
         Commands::Mcp { api, command } => mcp_cmds::cmd_mcp(&api, command).await,

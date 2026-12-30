@@ -8,6 +8,7 @@ use crate::proxy::{GrantUsageSnapshot, Provider, reconcile_task_cost, redact_byt
 use factory_core::error::HarnessError;
 use factory_core::forge::ForgeTaskApi;
 use factory_core::model::{CostUsd, HarnessRequest, MAX_ARTIFACT_BYTES, TaskOutcome};
+use factory_core::trace::TraceSink;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -25,6 +26,7 @@ pub(super) struct PostCapture<'a> {
     pub(super) forge: Option<&'a Arc<dyn ForgeTaskApi>>,
     pub(super) captured: CapturedOutput,
     pub(super) session: &'a ProxySession,
+    pub(super) trace: &'a TraceSink,
 }
 
 /// Post-capture finish for `execute_inner`: cost reconciliation,
@@ -44,6 +46,7 @@ pub(super) async fn finish_after_capture(
         forge,
         captured,
         session,
+        trace,
     } = params;
     let cost_usd = reconcile_and_log_cost(req, captured.usage_snapshot.as_ref(), captured.omp_cost);
     let delivered = async {
@@ -61,6 +64,7 @@ pub(super) async fn finish_after_capture(
             workspace_dir,
             forge,
             remote_guard,
+            trace,
         };
         let published = publication.run(deadline, cancel).await?;
         Ok((artifacts, published))
@@ -301,6 +305,7 @@ mod tests {
                 structured_output: None,
                 usage_snapshot: Some(anthropic_snapshot(cost)),
             },
+            trace: &factory_core::trace::TraceSink::discard(),
             session: &ProxySession {
                 token_guard: None,
                 redaction_secrets: Vec::new(),

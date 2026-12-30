@@ -11,6 +11,7 @@ mod http;
 mod limits;
 mod mcp;
 mod streaming;
+mod trace;
 mod unit;
 
 pub(super) const REAL_KEY: &str = "sk-real-canary-key-1234567890";

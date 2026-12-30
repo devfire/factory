@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use super::ProxyState;
 use super::grant::{Grant, McpGrantConfig, grant_for};
 use super::mcp_relay::{RelayContext, admit, build_mcp_response, local_response};
+use super::mcp_trace::McpRequests;
 use super::server::error_response;
 
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -366,6 +367,7 @@ pub(crate) async fn handle_mcp_request(
     let mut forward_body: Option<serde_json::Value> = None;
     let mut local_errors: Vec<serde_json::Value> = Vec::new();
     let mut request_id = serde_json::Value::Null;
+    let mut requests = McpRequests::default();
     if is_post {
         let read = tokio::select! {
             () = grant.usage.cancel.cancelled() => return error_response(StatusCode::BAD_GATEWAY, "request cancelled"),
@@ -389,6 +391,7 @@ pub(crate) async fn handle_mcp_request(
                 request_id = id.clone();
             }
             let was_batch = parsed.is_array();
+            requests = McpRequests::read(&name, &parsed);
             match evaluate_client_payload(
                 parsed,
                 config.allowed_tools.as_ref(),
@@ -396,6 +399,7 @@ pub(crate) async fn handle_mcp_request(
                 &name,
             ) {
                 PolicyAction::Local(local) => {
+                    grant.usage.mcp_refused(&mut requests, &local);
                     return local_response(local, was_batch);
                 }
                 PolicyAction::Forward { items, batch } => {
@@ -406,6 +410,7 @@ pub(crate) async fn handle_mcp_request(
                     });
                 }
                 PolicyAction::Mixed { items, local, .. } => {
+                    grant.usage.mcp_refused(&mut requests, &local);
                     local_errors = local;
                     forward_body = Some(serde_json::Value::Array(items));
                 }
@@ -430,15 +435,22 @@ pub(crate) async fn handle_mcp_request(
         rb = rb.header(axum::http::header::ACCEPT, "text/event-stream");
     }
     let deadline = Instant::now() + grant.limits.mcp.response_timeout;
+    let ids = requests.ids();
+    grant.usage.mcp_sent(&name, requests);
+    let fail = |error: &str| grant.usage.mcp_failed(&name, &ids, error);
     let upstream = tokio::select! {
         () = grant.usage.cancel.cancelled() => return error_response(StatusCode::BAD_GATEWAY, "request cancelled"),
         r = tokio::time::timeout_at(deadline, rb.send()) => match r {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 tracing::warn!(task=%grant.task_label, mcp_server=%name, is_connect=e.is_connect(), "MCP upstream request failed");
+                fail("MCP upstream request failed");
                 return error_response(StatusCode::BAD_GATEWAY, "MCP upstream request failed");
             }
-            Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out"),
+            Err(_) => {
+                fail("MCP upstream timed out");
+                return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out");
+            }
         },
     };
     let ctx = RelayContext {
@@ -447,7 +459,12 @@ pub(crate) async fn handle_mcp_request(
         permit,
         deadline,
     };
-    build_mcp_response(upstream, ctx, request_id, local_errors).await
+    let response = build_mcp_response(upstream, ctx, request_id, local_errors).await;
+    // A cancelled request is recorded when the grant closes.
+    if !response.status().is_success() && !grant.usage.cancel.is_cancelled() {
+        fail("MCP upstream returned an error");
+    }
+    response
 }
 
 #[cfg(test)]

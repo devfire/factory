@@ -1,6 +1,7 @@
 use super::capture::{StdoutMode, run_bwrap_and_capture};
 use super::command::{SandboxCommand, SandboxPaths, build_bwrap_command, resolve_sandbox_command};
 use super::config::BubblewrapConfig;
+use super::git_trace::GitSpan;
 use super::outcome::{PostCapture, finish_after_capture, with_grant_spend};
 use super::providers::push_unique_secrets;
 use super::publish::Publication;
@@ -16,6 +17,7 @@ use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::forge::TokenScope;
 use factory_core::model::{HarnessCommand, HarnessRequest, OutputSink, TaskOutcome};
 use factory_core::ports::HarnessRunner;
+use factory_core::trace::{GitOperation, TraceSink};
 use secrecy::{ExposeSecret as _, SecretString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -101,6 +103,7 @@ impl HarnessRunner for BubblewrapRunner {
         deadline: Instant,
         cancel: CancellationToken,
         output: OutputSink,
+        trace: TraceSink,
     ) -> Result<TaskOutcome, HarnessError> {
         // Fail fast before doing any work (incl. scratch creation) if the
         // task is already cancelled or past its deadline.
@@ -114,7 +117,7 @@ impl HarnessRunner for BubblewrapRunner {
             tempdir().map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
         let layout = ScratchLayout::new(scratch.path());
         let result = self
-            .execute_inner(req, &layout, deadline, cancel, &output)
+            .execute_inner(req, &layout, deadline, cancel, &output, &trace)
             .await;
         // Deleting the workspace (potentially multi-GiB incl. `target/`)
         // is offloaded to the blocking pool so a Tokio worker is never
@@ -135,12 +138,14 @@ impl BubblewrapRunner {
         deadline: Instant,
         cancel: CancellationToken,
         output: &OutputSink,
+        trace: &TraceSink,
     ) -> Result<TaskOutcome, HarnessError> {
         let workspace_dir = layout.workspace_dir.clone();
         let in_dir = layout.in_dir.clone();
         let out_dir = layout.out_dir.clone();
 
-        self.checkout(&req, layout, deadline, &cancel).await?;
+        let span = GitSpan::start(trace, GitOperation::Checkout);
+        span.finish(self.checkout(&req, layout, deadline, &cancel).await)?;
 
         let SandboxCommand {
             argv,
@@ -148,7 +153,7 @@ impl BubblewrapRunner {
             max_output_bytes,
         } = if matches!(req.command, HarnessCommand::GitPublish) {
             return self
-                .execute_git_publish(&req, &workspace_dir, deadline, cancel)
+                .execute_git_publish(&req, &workspace_dir, deadline, cancel, trace)
                 .await;
         } else {
             resolve_sandbox_command(&req)?
@@ -162,7 +167,7 @@ impl BubblewrapRunner {
             return Err(HarnessError::new(HarnessErrorKind::Timeout));
         }
         let mut session = self
-            .setup_proxy_session(&req, &layout.root, deadline, &cancel)
+            .setup_proxy_session(&req, &layout.root, deadline, &cancel, trace)
             .await?;
         let skills_dir = (!req.skills.is_empty()).then(|| layout.root.join("skills"));
         let cmd = build_bwrap_command(
@@ -202,6 +207,7 @@ impl BubblewrapRunner {
                 out_dir: &out_dir,
             },
             output,
+            trace,
         )
         .await?;
         limits
@@ -222,6 +228,7 @@ impl BubblewrapRunner {
             forge: self.config.forge.as_ref(),
             captured,
             session: &session,
+            trace,
         })
         .await
     }
@@ -272,6 +279,7 @@ impl BubblewrapRunner {
         workspace_dir: &Path,
         deadline: Instant,
         cancel: CancellationToken,
+        trace: &TraceSink,
     ) -> Result<TaskOutcome, HarnessError> {
         if req.publish_revision_ref.is_none() {
             return Err(launch_err(
@@ -284,6 +292,7 @@ impl BubblewrapRunner {
             workspace_dir,
             forge: self.config.forge.as_ref(),
             remote_guard: &self.config.remote_guard,
+            trace,
         };
         let published = publication.run(deadline, &cancel).await?;
         Ok(TaskOutcome {
@@ -509,6 +518,7 @@ mod tests {
                 deadline,
                 tokio_util::sync::CancellationToken::new(),
                 factory_core::model::OutputSink::discard(),
+                factory_core::trace::TraceSink::discard(),
             )
             .await
             .unwrap();

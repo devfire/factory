@@ -157,7 +157,8 @@ impl List {
             | ChangeEvent::Resource { .. }
             | ChangeEvent::TaskReady
             | ChangeEvent::CapacityFreed
-            | ChangeEvent::TaskOutput { .. } => false,
+            | ChangeEvent::TaskOutput { .. }
+            | ChangeEvent::TraceSpans { .. } => false,
         }
     }
 }

@@ -6,7 +6,7 @@ use super::failure_report::{
     EffectiveCommand, FailureEvidence, build_catch_output_payload, build_failure_artifact,
     exit_failure,
 };
-use super::output::prepare_task_output;
+use super::output::{omp_transcript, prepare_task_output};
 use crate::dsl_exec;
 use crate::error::StoreError;
 use crate::model::{ClaimedTask, IdempotencyPolicy, RetryPolicy, TaskOutcome, TaskStatus};
@@ -61,8 +61,9 @@ pub(super) struct TaskFailure<'a> {
     pub(super) stage: FailureStage,
     pub(super) error_code: TaskErrorCode,
     pub(super) message: FailureMessage,
-    /// Full output that `message` could only excerpt.
-    pub(super) log: Option<NewArtifact>,
+    /// Full output that `message` could only excerpt, and the failed
+    /// attempt's transcript.
+    pub(super) logs: Vec<NewArtifact>,
     pub(super) retry_policy: Option<RetryPolicy>,
     pub(super) allow_catch: bool,
     pub(super) terminal_status: TaskStatus,
@@ -97,7 +98,7 @@ pub(super) async fn route_task_failure(
                 next_run_at,
                 error_code: failure.error_code.name().to_owned(),
                 message: failure.message,
-                artifacts: failure.log.into_iter().collect(),
+                artifacts: failure.logs,
                 active_seconds_delta: ctx.active_delta,
             };
             return retry_transient_commit(
@@ -121,7 +122,7 @@ pub(super) async fn route_task_failure(
                 failure_artifact: catch_rule.failure_artifact.as_deref(),
                 error_code: failure.error_code,
                 message: failure.message,
-                log: failure.log,
+                logs: failure.logs,
                 evidence: failure.evidence,
             },
         )
@@ -132,7 +133,7 @@ pub(super) async fn route_task_failure(
         task_status: failure.terminal_status,
         error_code: failure.error_code.name().to_owned(),
         message: failure.message,
-        artifacts: failure.log.into_iter().collect(),
+        artifacts: failure.logs,
         active_seconds_delta: ctx.active_delta,
     };
     retry_transient_commit(&deps.config.commit_retry_policy, "fail_task_fenced", || {
@@ -149,7 +150,7 @@ pub(super) struct CatchTransition<'a> {
     pub(super) failure_artifact: Option<&'a str>,
     pub(super) error_code: TaskErrorCode,
     pub(super) message: FailureMessage,
-    pub(super) log: Option<NewArtifact>,
+    pub(super) logs: Vec<NewArtifact>,
     pub(super) evidence: Option<FailureEvidence<'a>>,
 }
 
@@ -208,6 +209,25 @@ pub(super) async fn handle_task_outcome(
             stderr: &outcome.stderr,
             command: ctx.effective_command.as_ref(),
         };
+        // A failed agent step keeps its transcript too: one that is not
+        // stored now cannot be recovered later.
+        let mut logs: Vec<NewArtifact> = log.into_iter().collect();
+        let is_omp = match ctx.task_state.action {
+            TaskAction::OmpYolo(_) => true,
+            TaskAction::Command(_) | TaskAction::GitPublish(_) => false,
+        };
+        if is_omp && !outcome.stdout.is_empty() {
+            match omp_transcript(
+                &claimed.task.state_name,
+                claimed.task.id,
+                ctx.attempt_number,
+                outcome.stdout.clone(),
+            ) {
+                Ok(transcript) => logs.push(transcript),
+                // The step already failed; its failure still has to commit.
+                Err(err) => tracing::warn!(error = %err, "failed to keep the transcript"),
+            }
+        }
         // Honor DSL retry rules before catch/fail, mirroring the harness
         // error path: only SafeToRepeat tasks, within the attempt budget,
         // and only if the retry time stays within the wall-clock deadline.
@@ -219,7 +239,7 @@ pub(super) async fn handle_task_outcome(
                 stage: FailureStage::Execution,
                 error_code,
                 message,
-                log,
+                logs,
                 retry_policy: dsl_exec::matching_retry_policy(&ctx.task_state.retry, error_code),
                 allow_catch: true,
                 terminal_status: TaskStatus::Failed,
@@ -245,6 +265,7 @@ pub(super) async fn handle_task_outcome(
     let prepared = match prepare_task_output(
         &claimed.task.state_name,
         claimed.task.id,
+        ctx.attempt_number,
         &ctx.task_state.action,
         outcome,
     ) {
@@ -319,7 +340,7 @@ pub(super) async fn transition_to_catch(
             }
         }
     }
-    artifacts.extend(catch.log);
+    artifacts.extend(catch.logs);
     let payload = build_catch_output_payload(
         claimed.task.state_name.as_str(),
         catch.error_code,

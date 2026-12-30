@@ -13,6 +13,7 @@ mod client_resource_streams;
 mod client_schedules;
 mod client_skills;
 mod client_stream;
+pub mod client_traces;
 mod client_workflows;
 mod device_auth;
 pub mod dto;
@@ -270,6 +271,13 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(runs::list_events))
         .routes(routes!(runs::stream_events))
         .routes(routes!(runs::stream_output))
+        .routes(routes!(handlers::traces::get_run_trace))
+        .routes(routes!(handlers::traces::list_run_spans))
+        .routes(routes!(handlers::traces::stream_run_spans))
+        .routes(routes!(
+            handlers::traces::get_trace_settings,
+            handlers::traces::put_trace_settings
+        ))
         .routes(routes!(handlers::streams::stream_runs))
         .routes(routes!(handlers::resource_streams::stream_workflows))
         .routes(routes!(handlers::resource_streams::stream_repositories))

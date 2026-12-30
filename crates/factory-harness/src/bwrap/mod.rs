@@ -1,11 +1,13 @@
 mod capture;
 mod command;
 mod config;
+mod git_trace;
 mod hardening;
 mod limits;
 mod live;
 mod live_omp;
 mod nul;
+mod omp_trace;
 mod outcome;
 mod providers;
 mod publish;

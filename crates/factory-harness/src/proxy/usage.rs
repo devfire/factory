@@ -86,6 +86,8 @@ pub(crate) struct GrantUsage {
     pub(crate) mcp_requests: AtomicU64,
     pub(crate) mcp_auth_failures: AtomicU64,
     pub(crate) cancel: CancellationToken,
+    /// Trace records, closed with the grant.
+    pub(crate) ledger: std::sync::Mutex<super::trace::Ledger>,
     /// Slots for live task-socket connections and `CONNECT` tunnels
     /// (sized by `GrantLimits::max_connections`). Acquired with
     /// `try_acquire_owned`: excess connections are refused immediately
@@ -113,6 +115,7 @@ impl GrantUsage {
             mcp_requests: AtomicU64::new(0),
             mcp_auth_failures: AtomicU64::new(0),
             cancel: CancellationToken::new(),
+            ledger: super::trace::Ledger::new(),
             connection_slots: Arc::new(tokio::sync::Semaphore::new(
                 usize::try_from(limits.max_connections.max(1)).unwrap_or(usize::MAX),
             )),
@@ -322,6 +325,11 @@ impl EstimateChargeGuard {
                 armed: true,
             }
         })
+    }
+
+    /// What is still charged for this request.
+    pub(crate) const fn standing_micros(&self) -> u64 {
+        if self.armed { self.micros } else { 0 }
     }
 
     pub(crate) fn refund(&mut self) {

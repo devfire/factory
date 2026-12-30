@@ -159,6 +159,7 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
+        trace_store: store.clone(),
         llm_provider_store: store.clone(),
         mcp_store: store.clone(),
         mcp_oauth: None,

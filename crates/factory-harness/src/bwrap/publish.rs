@@ -1,6 +1,7 @@
 //! Host-side publication: push, then open the change request, with a
 //! single-repository write token that exists only for this step.
 
+use super::git_trace::GitSpan;
 use super::launch_err;
 use super::repo_token::with_repository_token;
 use crate::forge::GitAuth;
@@ -10,6 +11,7 @@ use factory_core::forge::{
     CommitAuthor, ForgeError, ForgeTaskApi, TokenScope, attribution_trailer,
 };
 use factory_core::model::{HarnessRequest, PublishedRevision, WorkspaceMode};
+use factory_core::trace::{GitOperation, TraceSink};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -62,6 +64,7 @@ pub(super) struct Publication<'a> {
     pub(super) workspace_dir: &'a Path,
     pub(super) forge: Option<&'a Arc<dyn ForgeTaskApi>>,
     pub(super) remote_guard: &'a RemoteGuard,
+    pub(super) trace: &'a TraceSink,
 }
 
 impl Publication<'_> {
@@ -115,6 +118,7 @@ impl Publication<'_> {
                 "factory: run {} task {}\n\n{trailer}",
                 req.run_id, req.task_id
             );
+            let span = GitSpan::start(self.trace, GitOperation::Push);
             // From here on a push may happen: mark failures as
             // side-effect-started so the worker does not blindly retry (#296).
             let commit = git::publish_revision(
@@ -128,7 +132,8 @@ impl Publication<'_> {
                 req.change_request.is_some(),
             )
             .await
-            .map_err(HarnessError::with_side_effect_started)?;
+            .map_err(HarnessError::with_side_effect_started);
+            let commit = span.finish(commit)?;
             published.revision = Some(PublishedRevision {
                 revision_ref: target_ref.clone(),
                 commit,
@@ -145,11 +150,12 @@ impl Publication<'_> {
                 Some(link) if !input.body().contains(&link) => format!("{link}\n\n{trailer}"),
                 _ => trailer.clone(),
             };
+            let span = GitSpan::start(self.trace, GitOperation::ChangeRequest);
             let created = retry_forge(|| {
                 forge.create_change_request(auth.forge_token(), grant, input, &pr_trailer)
             })
-            .await
-            .map_err(|e| {
+            .await;
+            let created = span.finish(created).map_err(|e| {
                 forge_err("pull request creation failed", &e).with_side_effect_started()
             })?;
             published.change_request_url = Some(created.url);

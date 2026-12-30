@@ -193,6 +193,7 @@ fn mounted_test_app(
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: pg.clone(),
+        trace_store: pg.clone(),
         llm_provider_store: pg.clone(),
         mcp_store: pg,
         mcp_oauth: None,

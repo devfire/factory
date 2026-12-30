@@ -94,7 +94,7 @@ pub(super) async fn handle_harness_error(
             stage,
             error_code: TaskErrorCode::HarnessError,
             message: herr.to_string().into(),
-            log,
+            logs: log.into_iter().collect(),
             retry_policy,
             allow_catch: repeatable,
             terminal_status,

@@ -7,6 +7,7 @@ use crate::proxy::{
 };
 use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::model::{CostUsd, HarnessCommand, HarnessRequest, NetworkAccess};
+use factory_core::trace::TraceSink;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -38,6 +39,7 @@ impl BubblewrapRunner {
         scratch_dir: &Path,
         deadline: Instant,
         cancel: &CancellationToken,
+        trace: &TraceSink,
     ) -> Result<ProxySession, HarnessError> {
         let mut token_guard: Option<TokenGuard> = None;
         let mut redaction_secrets: Vec<String> = Vec::new();
@@ -90,6 +92,7 @@ impl BubblewrapRunner {
                     .map_err(|e| {
                         launch_err(format!("failed to mint LLM proxy token: {e}"), true)
                     })?;
+                guard.set_trace(trace.clone());
                 let socket_path = scratch_dir.join("proxy.sock");
                 guard.serve_task_socket(&socket_path).map_err(|e| {
                     launch_err(format!("failed to serve task proxy socket: {e}"), true)
@@ -248,5 +251,7 @@ pub(super) async fn revoke_and_snapshot(guard: Option<TokenGuard>) -> Option<Gra
     while usage.in_flight.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
+    // A call still in flight now is left out of both the spend and the trace.
+    usage.close_ledger();
     Some(usage.snapshot())
 }

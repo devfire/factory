@@ -115,6 +115,18 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Stores trace spans of an attempt and adds their model calls to its
+    /// usage totals. Not lease-fenced, so a cancelled or reclaimed attempt
+    /// keeps its last spans, and idempotent per span id: a resent batch
+    /// changes nothing. Default drops them; durable stores override.
+    async fn append_trace_spans(
+        &self,
+        _attempt_id: AttemptId,
+        _spans: &[crate::trace::SpanRecord],
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
     /// Adds observed spend to the attempt, its run and each LLM connection in
     /// one transaction. Not lease-fenced (the money is spent whoever owns the
     /// task now) and idempotent per attempt: repeat calls change nothing.

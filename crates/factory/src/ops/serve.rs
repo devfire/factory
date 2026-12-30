@@ -368,6 +368,7 @@ fn build_http_router(
         forge_issues: forge_issues.clone(),
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
+        trace_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
         config,

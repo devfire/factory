@@ -197,6 +197,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             deadline,
             CancellationToken::new(),
             factory_core::model::OutputSink::discard(),
+            factory_core::trace::TraceSink::discard(),
         )
         .await
         .expect("sandboxed omp execution");
@@ -236,6 +237,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             deadline,
             CancellationToken::new(),
             factory_core::model::OutputSink::discard(),
+            factory_core::trace::TraceSink::discard(),
         )
         .await
         .expect("command execution");
@@ -299,6 +301,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
             deadline,
             CancellationToken::new(),
             factory_core::model::OutputSink::discard(),
+            factory_core::trace::TraceSink::discard(),
         )
         .await
         .expect("loopback egress execution");
@@ -336,6 +339,7 @@ async fn sandboxed_omp_uses_proxy_and_command_state_gets_no_credentials() {
                 deadline,
                 CancellationToken::new(),
                 factory_core::model::OutputSink::discard(),
+                factory_core::trace::TraceSink::discard(),
             )
             .await
             .expect("denied egress execution");
@@ -382,6 +386,7 @@ async fn orphans_are_reaped_by_the_sandbox_init_not_the_bridge() {
             Instant::now() + Duration::from_secs(60),
             CancellationToken::new(),
             factory_core::model::OutputSink::discard(),
+            factory_core::trace::TraceSink::discard(),
         )
         .await
         .expect("command execution");
@@ -414,6 +419,7 @@ async fn command_output_is_delivered_while_the_step_runs() {
         Instant::now() + Duration::from_secs(60),
         CancellationToken::new(),
         sink,
+        factory_core::trace::TraceSink::discard(),
     );
     tokio::pin!(execution);
 

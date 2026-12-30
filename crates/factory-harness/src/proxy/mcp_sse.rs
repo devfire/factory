@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use url::Url;
 
 use super::grant::McpGrantConfig;
+use super::usage::GrantUsage;
 
 pub const MAX_SSE_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SSE_ENDPOINTS: usize = 64;
@@ -186,6 +187,8 @@ pub struct SseFrameTransformer {
     scanner: EventScanner,
     /// The stream-leading BOM has been settled (stripped or ruled out).
     bom_checked: bool,
+    /// Told of each answer, for the trace.
+    observer: Option<Arc<GrantUsage>>,
 }
 
 impl SseFrameTransformer {
@@ -200,7 +203,15 @@ impl SseFrameTransformer {
                 after_cr: false,
             },
             bom_checked: false,
+            observer: None,
         }
+    }
+
+    /// Matches each answer on the stream against `usage`'s waiting requests.
+    #[must_use]
+    pub(super) fn observing(mut self, usage: Arc<GrantUsage>) -> Self {
+        self.observer = Some(usage);
+        self
     }
 
     /// Feed a chunk; returns transformed bytes for complete events.
@@ -278,7 +289,11 @@ impl SseFrameTransformer {
         if event_type == Some("endpoint") {
             return self.transform_endpoint(&data, &other_lines);
         }
-        let transformed = match serde_json::from_str::<serde_json::Value>(&data) {
+        let parsed = serde_json::from_str::<serde_json::Value>(&data);
+        if let (Some(usage), Ok(v)) = (&self.observer, &parsed) {
+            usage.mcp_answered(&self.config.server_name, v);
+        }
+        let transformed = match parsed {
             Ok(v) => match transform_jsonrpc_payload(&v, self.config.allowed_tools.as_ref()) {
                 Some(v) => serde_json::to_string(&v).unwrap_or(data),
                 None => return Ok(Vec::new()), // dropped server->client request

@@ -164,6 +164,14 @@ impl RunWorkerStore for PgStore {
             .await
     }
 
+    async fn append_trace_spans(
+        &self,
+        attempt_id: AttemptId,
+        spans: &[factory_core::trace::SpanRecord],
+    ) -> Result<(), RunStoreError> {
+        self.append_trace_spans_inner(attempt_id, spans).await
+    }
+
     async fn next_maintenance_due(
         &self,
         now: DateTime<Utc>,

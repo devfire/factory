@@ -13,6 +13,7 @@ use factory_core::ports::{
     ArtifactStore, Clock, RunControlStore, RunQueryStore, SkillStore, WorkflowStore,
 };
 use factory_core::repository::RepositoryStore;
+use factory_core::trace::TraceStore;
 
 use crate::auth::LoginAllowlist;
 use crate::auth_service::AuthService;
@@ -29,6 +30,8 @@ pub struct ApiStateDeps {
     /// Tenant-scoped run reads.
     pub run_store: Arc<dyn RunQueryStore>,
     pub artifact_store: Arc<dyn ArtifactStore>,
+    /// Tenant-scoped trace reads and retention.
+    pub trace_store: Arc<dyn TraceStore>,
     pub identity_store: Arc<dyn IdentityStore>,
     pub identity_provider: Arc<dyn IdentityProvider>,
     pub allowlist: Arc<LoginAllowlist>,

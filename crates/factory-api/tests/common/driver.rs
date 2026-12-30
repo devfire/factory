@@ -150,6 +150,7 @@ pub fn valid_body(operation_id: &str) -> Value {
         }
         "convert_workflow" => json!({ "yaml": WORKFLOW }),
         "update_workflow" => json!({ "description": "sweep" }),
+        "put_trace_settings" => json!({ "retention_days": 30 }),
         "replace_workflow_llm_bindings" => json!({ "llm_provider_ids": [] }),
         "replace_workflow_mcp_bindings" => json!({ "bindings": [] }),
         "bind_workflow_mcp_server" => json!({}),

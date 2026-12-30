@@ -131,6 +131,7 @@ fn changes_output(event: &ChangeEvent, tenant: uuid::Uuid, id: RunId) -> bool {
         | ChangeEvent::WorkItem { .. }
         | ChangeEvent::Resource { .. }
         | ChangeEvent::TaskReady
-        | ChangeEvent::CapacityFreed => false,
+        | ChangeEvent::CapacityFreed
+        | ChangeEvent::TraceSpans { .. } => false,
     }
 }

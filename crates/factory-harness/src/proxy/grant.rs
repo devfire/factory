@@ -134,6 +134,12 @@ impl TokenGuard {
         &self.token
     }
 
+    /// Sends a trace record of each model and MCP call to `sink`. Set it
+    /// before the task socket is served.
+    pub(crate) fn set_trace(&self, sink: factory_core::trace::TraceSink) {
+        self.usage.set_trace(sink);
+    }
+
     /// Live counters for this grant (requests, token usage, proxy-known
     /// USD cost). The harness reconciles this into `TaskOutcome.cost_usd`
     /// via [`reconcile_task_cost`].

@@ -44,7 +44,7 @@ pub(super) async fn retry_transient_preflight(
             stage: FailureStage::PreFlight,
             error_code,
             message: err.to_string().into(),
-            log: None,
+            logs: Vec::new(),
             retry_policy: Some(retry_policy),
             allow_catch: false,
             terminal_status: TaskStatus::Failed,
