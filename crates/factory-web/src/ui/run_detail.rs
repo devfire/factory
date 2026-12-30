@@ -645,6 +645,89 @@ mod tests {
         );
     }
 
+    /// A truncated plan preview must link to the full bytes (`?download=1`),
+    /// not to the same bounded preview page the reviewer is already on (#486).
+    #[test]
+    fn truncated_plan_links_to_full_download() {
+        use factory_core::ids::{CommitSha, Sha256Hex};
+        use factory_core::model::{CostUsd, RunLimits};
+
+        let now = chrono::Utc::now();
+        let run = WorkflowRun {
+            id: RunId::new(),
+            tenant_id: uuid::Uuid::new_v4(),
+            workflow_id: None,
+            workflow_revision: None,
+            workflow_name: "two-step".to_owned(),
+            workflow_yaml: String::new(),
+            workflow_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            repository_id: None,
+            environment: std::collections::BTreeMap::new(),
+            requested_by: "alice".to_owned(),
+            work_item_id: None,
+            origin: None,
+            change_request_url: None,
+            base_commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            prompt: "test".to_owned(),
+            verify_command: vec![],
+            status: RunStatus::WaitingApproval {
+                approval_id: ApprovalId::new(),
+            },
+            limits: RunLimits::default(),
+            transitions_count: 1,
+            active_seconds: 0,
+            cost_usd: CostUsd::ZERO,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now + chrono::Duration::hours(1),
+        };
+        let artifact_id = ArtifactId::new();
+        let html = RunTemplate {
+            csrf_token: String::new(),
+            tenant_switcher: TenantSwitcher {
+                current_slug: "t".to_owned(),
+                tenants: Vec::new(),
+            },
+            line: Pipeline::new(&run, &[], &[]),
+            failure_error_code: String::new(),
+            failure_message: String::new(),
+            cost_usd: run.cost_usd.to_string(),
+            created: String::new(),
+            transitions_count: run.transitions_count,
+            repo_url: run.repo_url.clone(),
+            change_request_url: None,
+            base_commit_sha: run.base_commit_sha.to_string(),
+            plan_html: Some(SanitizedHtml::from_markdown("# Big plan")),
+            plan_truncated: true,
+            plan_artifact_id: Some(artifact_id.to_string()),
+            plan_unavailable: false,
+            approval_id: ApprovalId::new().to_string(),
+            approval_status: None,
+            can_decide: false,
+            decision_reason: String::new(),
+            can_cancel: false,
+            approval_plan_sha256: String::new(),
+            approval_workflow_sha256: String::new(),
+            approval_workflow_revision: None,
+            approval_effective_commands: Vec::new(),
+            approval_workflow_yaml: String::new(),
+            steps: Vec::new(),
+            events: Vec::new(),
+            trace: None,
+        }
+        .render()
+        .unwrap();
+        assert!(
+            html.contains(&format!(
+                "href=\"/ui/runs/{}/artifacts/{artifact_id}?download=1\" download",
+                run.id.as_uuid()
+            )) && html.contains("Download full plan artifact"),
+            "{html}"
+        );
+        assert!(!html.contains("View full plan artifact"), "{html}");
+    }
+
     #[test]
     fn run_page_shows_failure_reason_beside_status_pill() {
         use factory_core::ids::{CommitSha, Sha256Hex};

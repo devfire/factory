@@ -126,6 +126,9 @@
     let parsed;
     try { parsed = JSON.parse(raw); } catch { return; }
     const messages = outputMessages(parsed);
+    // Repeated summaries ('Thinking', tool calls) are told apart by position
+    // within this one visit's output; detailsKey adds the visit itself.
+    let blockIndex = 0;
     const transcript = element('div', 'llm-transcript');
     if (!Array.isArray(messages) || !messages.length) {
       appendJson(transcript, '', parsed);
@@ -146,11 +149,12 @@
           const text = String(item?.thinking ?? item?.text ?? '');
           if (type === 'thinking' && !text) continue;
           const block = element(type === 'thinking' ? 'details' : 'div', type === 'thinking' ? 'llm-thinking' : 'llm-text');
-          if (type === 'thinking') block.append(element('summary', '', 'Thinking'));
+          if (type === 'thinking') { block.dataset.key = `llm:${blockIndex++}`; block.append(element('summary', '', 'Thinking')); }
           block.append(element('div', 'llm-text', text));
           article.append(block);
         } else {
           const details = element('details', 'llm-tool');
+          details.dataset.key = `llm:${blockIndex++}`;
           const label = type === 'toolCall' ? `Tool call · ${item?.name || 'unknown'}` : type;
           details.append(element('summary', '', label));
           const value = type === 'toolCall' ? item?.arguments ?? item : item;
@@ -161,6 +165,7 @@
       transcript.append(article);
     }
     const rawToggle = element('details', 'llm-raw');
+    rawToggle.dataset.key = `llm:${blockIndex++}`;
     rawToggle.append(element('summary', '', 'Raw output JSON'));
     rawToggle.append(element('pre', 'json-block', raw));
     output.replaceChildren(transcript, rawToggle);
@@ -249,9 +254,10 @@
   // so the fresh nodes can be found and restored afterwards.
   function detailsKey(node) {
     const panel = node.closest('.step-panel');
+    const visit = node.closest('.step-visit');
     // A summary whose text changes with a live update names itself instead.
     const summary = node.dataset.key ?? (node.querySelector('summary')?.textContent.trim().replace(/\s+/g, ' ') || '');
-    return `${panel?.dataset.step ?? ''}::${summary}`;
+    return `${panel?.dataset.step ?? ''}::${visit?.dataset.task ?? ''}::${summary}`;
   }
   function needsValueMatch(el) {
     if (!el) return false;
@@ -269,8 +275,10 @@
       || (el.tagName === 'INPUT' && (type === 'submit' || type === 'image'));
   }
   function captureSwapState(roots) {
-    const open = new Set();
-    for (const root of roots) if (root) for (const node of root.querySelectorAll('details[open]')) open.add(detailsKey(node));
+    // Every section seen, open or closed: a section the user closed must
+    // stay closed, not come back open from the server render (#481).
+    const details = new Map();
+    for (const root of roots) if (root) for (const node of root.querySelectorAll('details')) details.set(detailsKey(node), node.open);
     const active = document.activeElement;
     let focus = null;
     if (active && roots.some(root => root?.contains(active))) {
@@ -281,17 +289,22 @@
         name: active.name || null,
         value: needsValueMatch(active) ? (active.value ?? '') : null,
         href: active.getAttribute?.('href') || null,
+        // Most form buttons have no id/name: the form's action plus the
+        // button's own label is what tells them apart (#483).
+        formAction: active.closest?.('form')?.getAttribute('action') || null,
+        label: (active.getAttribute?.('aria-label') || active.textContent || '').trim().replace(/\s+/g, ' ') || null,
         details: active.closest?.('details') ? detailsKey(active.closest('details')) : null,
         summary: active.tagName === 'SUMMARY',
         start: active.selectionStart ?? null, end: active.selectionEnd ?? null,
       };
     }
-    return { open, focus };
+    return { details, focus };
   }
   function restoreSwapState(roots, state) {
     if (!state) return;
     for (const root of roots) if (root) for (const node of root.querySelectorAll('details')) {
-      if (state.open.has(detailsKey(node))) node.open = true;
+      const key = detailsKey(node);
+      if (state.details.has(key)) node.open = state.details.get(key);
     }
     const { focus } = state;
     if (!focus) return;
@@ -311,13 +324,24 @@
       }
     }
     if (!el && focus.href) el = find(`[href="${CSS.escape(focus.href)}"]`);
+    let matchedByLabel = false;
+    if (!el && focus.formAction && focus.label) {
+      const matches = findAll('button, input').filter(candidate => {
+        if (focus.tag && candidate.tagName !== focus.tag) return false;
+        if (focus.type && (candidate.type || '').toLowerCase() !== focus.type) return false;
+        if ((candidate.closest?.('form')?.getAttribute('action') || null) !== focus.formAction) return false;
+        const label = (candidate.getAttribute?.('aria-label') || candidate.textContent || '').trim().replace(/\s+/g, ' ');
+        return label === focus.label;
+      });
+      if (matches.length === 1) { el = matches[0]; matchedByLabel = true; }
+    }
     if (!el && focus.details) {
       const node = liveRoots.flatMap(root => [...root.querySelectorAll('details')]).find(n => detailsKey(n) === focus.details);
       el = focus.summary ? node?.querySelector('summary') : node;
     }
     if (!el) return;
     // Never move focus onto a submit control without an exact match (#375).
-    if (isSubmitControl(el) && (!focus.id || el.id !== focus.id) && (focus.value === null || (el.value ?? '') !== focus.value)) {
+    if (isSubmitControl(el) && !matchedByLabel && (!focus.id || el.id !== focus.id) && (focus.value === null || (el.value ?? '') !== focus.value)) {
       return;
     }
     el.focus({ preventScroll: true });
@@ -720,6 +744,10 @@
               setTimeout(() => { delete node.dataset.justDragged; }, 80);
               const nextSaved = { ...(loadSavedLayout(key) || {}), [name]: { x: rect.x, y: rect.y } };
               saveLayout(key, nextSaved);
+              // A live swap mid-drag replaced this node with a fresh one
+              // showing the previously saved position; re-applying the
+              // layout puts the just-dropped position on the live node (#484).
+              enhanceFsmCanvases(document);
               if (resetBtn) resetBtn.hidden = false;
               updateCanvasBounds(wrap, vp, nodeMap);
             };
@@ -1134,41 +1162,53 @@
     setText('kpiSaved', String(snapshot.total));
     setText('kpiSnapshots', String(snapshot.snapshots_total));
 
+    // Reconcile by workflow id, as renderRuns does, so a focused link
+    // inside a surviving row is not destroyed by the rebuild (#483).
+    const stale = new Map(Array.from(tbody.querySelectorAll('tr[data-workflow-id]'), tr => [tr.dataset.workflowId, tr]));
     const rows = snapshot.saved.map(w => {
-      const tr = document.createElement('tr');
-      const nameCell = document.createElement('td');
+      const tr = stale.get(w.id) ?? document.createElement('tr');
+      stale.delete(w.id);
+      tr.dataset.workflowId = w.id;
+      if (!tr.cells.length) {
+        for (let i = 0; i < 5; i++) tr.append(document.createElement('td'));
+      }
+      const [nameCell, revCell, descCell, byCell, updatedCell] = tr.cells;
       nameCell.className = 'workflow-cell';
-      const link = document.createElement('a');
+      let link = nameCell.querySelector('a');
+      if (!link) { link = document.createElement('a'); nameCell.append(link); }
       link.href = `/ui/workflows/${w.id}`;
       link.textContent = w.name;
-      nameCell.append(link);
-      const revCell = document.createElement('td');
       revCell.className = 'font-mono';
       revCell.textContent = `r${w.latest_revision}`;
-      const descCell = document.createElement('td');
       descCell.textContent = w.description || '—';
-      const byCell = document.createElement('td');
       byCell.textContent = w.created_by;
-      const updatedCell = document.createElement('td');
       updatedCell.className = 'created-cell';
       updatedCell.textContent = w.updated;
-      tr.append(nameCell, revCell, descCell, byCell, updatedCell);
       return tr;
     });
     if (!rows.length) {
-      const tr = document.createElement('tr');
-      const emptyCell = document.createElement('td');
-      emptyCell.colSpan = 5;
-      emptyCell.className = 'empty-state';
-      emptyCell.append(document.createTextNode('No saved workflows yet. '));
-      const link = document.createElement('a');
-      link.href = '/ui/workflows/new';
-      link.textContent = 'Create one';
-      emptyCell.append(link, document.createTextNode('.'));
-      tr.append(emptyCell);
+      let tr = tbody.querySelector('tr[data-empty]');
+      if (!tr) {
+        tr = document.createElement('tr');
+        tr.dataset.empty = '1';
+        const emptyCell = document.createElement('td');
+        emptyCell.colSpan = 5;
+        emptyCell.className = 'empty-state';
+        emptyCell.append(document.createTextNode('No saved workflows yet. '));
+        const link = document.createElement('a');
+        link.href = '/ui/workflows/new';
+        link.textContent = 'Create one';
+        emptyCell.append(link, document.createTextNode('.'));
+        tr.append(emptyCell);
+      }
       rows.push(tr);
     }
-    tbody.replaceChildren(...rows);
+    for (const tr of stale.values()) tr.remove();
+    let next = tbody.firstElementChild;
+    for (const tr of rows) {
+      if (tr === next) next = next.nextElementSibling;
+      else tbody.insertBefore(tr, next);
+    }
   }
 
   if (document.getElementById('savedWorkflowsBody')) {
@@ -1391,9 +1431,20 @@
         prevWatched.cost_usd !== nextWatched.cost_usd)) {
       scheduleRefresh(watchedRunId);
     }
+    // Announce only the chosen run's status; the pipeline container is not
+    // a live region, or screen readers would be read the whole graph
+    // on every update (#485).
+    const announcer = document.getElementById('pipelineStatus');
+    const chosen = snapshot.runs.find(run => run.id === chosenId);
+    if (announcer && chosen) {
+      const text = `${chosen.display_id} ${chosen.status_label}`;
+      if (announcer.textContent !== text) announcer.textContent = text;
+    }
     // The pipeline still shows an older run (the page opened with none, or
     // the shown run left the window): load and watch the chosen one (#330 §9).
-    if (chosenId && chosenId !== workflow?.querySelector('[data-line]')?.dataset.line) {
+    // While the inspector is open its run keeps its own stream; switching
+    // the pipeline here would close that stream, so defer to its close (#482).
+    if (!drawer?.open && chosenId && chosenId !== workflow?.querySelector('[data-line]')?.dataset.line) {
       watchRun(chosenId);
       scheduleRefresh(chosenId, 0);
     }
@@ -1420,7 +1471,17 @@
     drawer.replaceChildren();
     queueMicrotask(syncOutput);
     queueMicrotask(syncTrace);
-    watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
+    // A snapshot that arrived while the inspector was open was deferred
+    // (#482): switch the pipeline to the chosen run now.
+    const pipelineId = workflow?.querySelector('[data-line]')?.dataset.line;
+    const chosenId = lastSnapshotRuns?.some(run => run.id === pipelineId)
+      ? pipelineId : lastSnapshotRuns?.[0]?.id;
+    if (chosenId && chosenId !== pipelineId) {
+      watchRun(chosenId);
+      scheduleRefresh(chosenId, 0);
+    } else {
+      watchRun(pipelineId);
+    }
   });
   // Select one run at a time. A slower, earlier response must never replace a newer selection.
   let request;

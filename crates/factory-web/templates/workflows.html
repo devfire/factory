@@ -34,7 +34,7 @@
             <thead><tr><th>Workflow</th><th>Revision</th><th>Description</th><th>Created By</th><th>Updated</th></tr></thead>
             <tbody id="savedWorkflowsBody">
               {% for w in saved %}
-              <tr>
+              <tr data-workflow-id="{{ w.id }}">
                 <td class="workflow-cell"><a href="/ui/workflows/{{ w.id }}">{{ w.name }}</a></td>
                 <td class="font-mono">r{{ w.latest_revision }}</td>
                 <td>{% if w.description.is_empty() %}—{% else %}{{ w.description }}{% endif %}</td>
@@ -42,7 +42,7 @@
                 <td class="created-cell">{{ w.updated }}</td>
               </tr>
               {% else %}
-              <tr><td colspan="5" class="empty-state">No saved workflows yet. <a href="/ui/workflows/new">Create one</a>.</td></tr>
+              <tr data-empty="1"><td colspan="5" class="empty-state">No saved workflows yet. <a href="/ui/workflows/new">Create one</a>.</td></tr>
               {% endfor %}
             </tbody>
           </table>

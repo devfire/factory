@@ -35,13 +35,14 @@
         </div>
       </section>
 
-      <div id="workflow" aria-live="polite">
+      <div id="workflow">
         {% if let Some(line) = selected %}
           {% include "pipeline.html" %}
         {% else %}
           <p class="pipeline-stage empty-state">No runs yet. Start a workflow to see its production line here.</p>
         {% endif %}
       </div>
+      <p id="pipelineStatus" class="visually-hidden" role="status"></p>
 
       <!-- Searchable, Status-Filterable Runs Table -->
       <section class="table-card" aria-label="Workflow runs">

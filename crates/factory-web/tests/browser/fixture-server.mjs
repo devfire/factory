@@ -28,6 +28,7 @@ const liveIndicator =
 
 const pipeline = item =>
   `<div data-line="${item.id}"><div class="pipeline-header">${pill(item.status_class)}</div>
+<div data-fsm-fit data-fsm-key="fixture"><div class="fsm-viewport" data-width="400" data-height="300"><a class="fsm-node" data-node="Plan" data-x="10" data-y="10" data-w="80" data-h="40" style="left:10px;top:10px;width:80px;height:40px;" href="/ui/runs/${item.id}#stage-Plan">Plan</a></div></div>
 <div data-wheel data-stage="Plan"><div class="wheel-row is-latest">Started</div></div></div>`;
 
 const layout = main => `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
@@ -37,6 +38,7 @@ const layout = main => `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-
 
 const indexPage = runs => layout(`${liveIndicator}
 <div id="workflow">${runs[0] ? pipeline(runs[0]) : ''}</div>
+<p id="pipelineStatus" role="status"></p>
 <input type="search" id="searchInput">
 <table><tbody id="runsTableBody">${runs.map((item, index) => `
   <tr data-run-id="${item.id}" data-status="${item.status_class}"${index ? '' : ' class="is-selected"'}>
@@ -60,7 +62,10 @@ const runPage = (item, hideReject = false) => layout(`<div id="workflow">${pipel
   </section><section id="trace"><ol data-trace>
     <li data-span-id="run" data-depth="0" data-start="1000" data-end="3000"><span class="trace-label">run</span><span class="trace-bar"></span></li>
     <li data-span-id="attempt" data-depth="1" data-start="1000" data-end="3000"><span class="trace-label">attempt</span><span class="trace-bar"></span></li>
-  </ol></section></div>
+  </ol></section><section id="step"><div class="step-panel" data-step="Implement">
+  <article class="step-visit" data-task="task-1"><details class="step-section" open data-key="task-1:events"><summary>Events</summary><p>e1</p></details><details class="step-section" data-key="task-1:output"><summary>Output</summary><p>o1</p></details></article>
+  <article class="step-visit" data-task="task-2"><details class="step-section" data-key="task-2:events"><summary>Events</summary><p>e2</p></details><details class="step-section" data-key="task-2:output"><summary>Output</summary><p>o2</p></details></article>
+  </div></section></div>
 </section>`);
 
 const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
@@ -77,7 +82,7 @@ const liveRegionPage = status => layout(`${liveIndicator}
 <div class="live-region" data-live="/ui/live/events"><table><tbody>
   <tr><td id="status">${status}</td></tr>
   <tr><td><details><summary>Details</summary><pre>more</pre></details></td></tr>
-</tbody></table></div>
+</tbody></table><form action="/ui/live/action"><button type="submit">Disable</button></form></div>
 <input id="name" aria-label="Name">`);
 
 export async function startFixtureServer(runs) {

@@ -236,6 +236,94 @@ test('#330 §9 a page opened with no runs loads the first run when it appears', 
   await subscribed(server, `/ui/runs/${FIRST}/events`);
 });
 
+test('#481 a live update keeps a closed section closed and opens only its own visit', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#approval`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  const section = (visit, key) =>
+    `document.querySelector('.step-visit[data-task="${visit}"] [data-key="${key}"]')`;
+  await page.evaluate(`{
+    ${section('task-1', 'task-1:events')}.open = false;
+    ${section('task-2', 'task-2:output')}.open = true;
+  }`);
+
+  server.state.runs = [run(FIRST, 'completed')];
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#workflow .status-pill.status-completed')");
+
+  assert.equal(await page.evaluate(`${section('task-1', 'task-1:events')}.open`), false);
+  assert.equal(await page.evaluate(`${section('task-2', 'task-2:output')}.open`), true);
+  assert.equal(await page.evaluate(`${section('task-2', 'task-2:events')}.open`), false);
+  assert.equal(await page.evaluate(`${section('task-1', 'task-1:output')}.open`), false);
+});
+
+test('#482 the open inspector keeps its stream when its run leaves the list', async t => {
+  const { server, page } = await open(t, '/ui', [run(FIRST, 'running'), run(SECOND, 'running')]);
+  await subscribed(server, '/ui/events');
+  await page.evaluate(`document.querySelector('tr[data-run-id="${FIRST}"] [data-inspect]').click()`);
+  await page.waitFor("document.querySelector('dialog.detail-screen[open]')");
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+
+  server.send('/ui/events', 'runs', {
+    total: 1, success_rate: '100%', total_cost: '0.00', running: 1, runs: [run(SECOND, 'running')],
+  });
+  await page.waitFor("[...document.querySelectorAll('tr[data-run-id]')].length === 1");
+
+  assert.equal(server.subscribers(`/ui/runs/${FIRST}/events`), 1);
+  assert.equal(server.subscribers(`/ui/runs/${SECOND}/events`), 0);
+});
+
+test('#483 focus on a plain form button survives a live-region swap', async t => {
+  const { server, page } = await open(t, '/ui/live', []);
+  await subscribed(server, '/ui/live/events');
+  const button = "document.querySelector('.live-region form button')";
+  await page.evaluate(`${button}.focus()`);
+  assert.equal(await page.evaluate(`document.activeElement === ${button}`), true);
+
+  server.state.status = 'sent';
+  server.send('/ui/live/events', 'change', {});
+  await page.waitFor("document.getElementById('status').textContent === 'sent'");
+
+  assert.equal(await page.evaluate(`document.activeElement === ${button}`), true);
+  assert.equal(await page.evaluate("document.activeElement.textContent"), 'Disable');
+});
+
+test('#484 a node dropped after a mid-drag live update shows the dropped position', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await page.evaluate(`{
+    const fire = type => document.querySelector('#workflow .fsm-node')
+      .dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: 20, clientY: 20, pointerType: 'mouse', button: 0, pointerId: 1 }));
+    fire('pointerdown');
+  }`);
+
+  server.state.runs = [run(FIRST, 'completed')];
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#workflow .status-pill.status-completed')");
+
+  await page.evaluate(`{
+    const fire = type => document.querySelector('#workflow .fsm-node')
+      .dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: 70, clientY: 20, pointerType: 'mouse', button: 0, pointerId: 1 }));
+    fire('pointermove');
+    fire('pointerup');
+  }`);
+
+  const saved = await page.evaluate("JSON.parse(sessionStorage.getItem('factory:fsm-pos:fixture')).Plan.x");
+  assert.equal(await page.evaluate("document.querySelector('#workflow .fsm-node').style.left"), `${saved}px`);
+});
+
+test('#485 the pipeline is not a live region; only the chosen status is announced', async t => {
+  const { server, page } = await open(t, '/ui', [run(FIRST, 'running')]);
+  await subscribed(server, '/ui/events');
+
+  assert.equal(await page.evaluate("document.getElementById('workflow').getAttribute('aria-live')"), null);
+  assert.equal(await page.evaluate("document.querySelector('#pipelineStatus[role=\"status\"]')?.tagName"), 'P');
+
+  server.send('/ui/events', 'runs', {
+    total: 1, success_rate: '50%', total_cost: '0.00', running: 0, runs: [run(FIRST, 'completed')],
+  });
+  await page.waitFor("document.getElementById('pipelineStatus').textContent.includes('Completed')");
+});
+
 test('#330 a server-rendered live region updates without losing typed input', async t => {
   const { server, page } = await open(t, '/ui/live', []);
   await subscribed(server, '/ui/live/events');
