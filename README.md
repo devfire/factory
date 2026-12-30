@@ -340,6 +340,63 @@ event was ignored, so check `outcome` in the response body:
 | `ignored_unauthorized` | Step 4 |
 | `ignored_unmatched` | No rule matches the label or mention |
 
+## Trace export
+
+Factory sends each finished attempt and run to OpenTelemetry receivers over
+OTLP/HTTP, one trace per run. PostgreSQL stays the source of truth: a receiver
+that is slow or down never blocks or fails a run, and what could not be sent is
+retried, then kept as a dead letter you can requeue.
+
+Add a destination on the **Trace Export** page, with
+`factory trace destinations create --name collector --endpoint https://collector.example.com:4318`,
+or with `POST /v1/trace-destinations` (tenant admin).
+
+### Authentication
+
+Factory stores no export credential. Each request carries a token valid for five
+minutes, signed with a key that exists only in the worker's memory. Receivers
+verify it with the public keys at `/.well-known/jwks.json`.
+
+- `FACTORY_OIDC_ISSUER` (on `serve`) is the token's `iss` and where receivers
+  fetch the keys. It defaults to `FACTORY_PUBLIC_BASE_URL` and is copied onto a
+  destination when it is created.
+- Use an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/)
+  (contrib) v0.166.0 or later with its `oidc` extension. Each destination shows
+  the configuration to paste. Older Collectors discover keys at startup, so
+  Factory must be running when they start.
+- A Collector accepts one audience per issuer. Replacing a destination (the
+  endpoint cannot be edited) means updating the audience in its Collector.
+  Sharing one Collector between destinations takes one `oidc/<name>` extension
+  and one receiver for each.
+
+### What is sent
+
+By default only metadata: names, timing, status, error types, tokens and cost.
+With **capture content** on, messages and tool input and output are sent too,
+after recognised secrets (provider keys, forge tokens, JWTs, bearer headers,
+private keys) are removed. No pattern list catches every secret.
+
+Delivery is at least once. A resent span keeps its id; a backend that does not
+merge repeated span ids may show duplicates.
+
+### Network
+
+The endpoint must be HTTPS. Redirects and proxies are not followed. On the
+worker:
+
+- `FACTORY_OTLP_PRIVATE_ALLOWLIST` lists private-network receivers
+  (`host[:port]`, comma separated). Loopback and cloud metadata addresses stay
+  blocked.
+- `FACTORY_OTLP_CA_CERT` adds a PEM file of certificate authorities.
+
+### Langfuse
+
+The Collector holds the Langfuse key and forwards to
+`https://cloud.langfuse.com/api/public/otel` (or your own instance). Create an
+API key that expires, with the **Application** preset, which can ingest without
+reading your project. [`examples/observability`](examples/observability) runs
+Factory, a Collector and Langfuse together.
+
 ## Run
 
 In a second terminal, connect the App to your tenant (tenant admin only):

@@ -1,0 +1,188 @@
+//! Trace export destinations and the public keys (#267): who may change them,
+//! what they accept, and what receivers can read without a credential.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+mod common;
+
+use axum::http::Method;
+use common::driver::{Call, world};
+use factory_core::trace::{TraceSigningKey, TraceSigningKeyStore};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const ISSUER: &str = "https://factory.example.com";
+
+async fn send(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut call = Call::new(method, uri, token.unwrap_or_default());
+    call.token = token.map(str::to_owned);
+    call.body = body.map(|body| body.to_string());
+    call.send(router).await
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn admins_manage_destinations_whose_endpoint_never_changes(pool: PgPool) {
+    let w = world(pool, |_| {}).await;
+    let admin = Some(w.admin.as_str());
+    let body = json!({ "name": "collector", "endpoint": "https://otel.example.com:4318/" });
+
+    let (status, _) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        Some(&w.member),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, 403);
+    for endpoint in [
+        "http://otel.example.com",
+        "https://user:secret@otel.example.com",
+        "https://otel.example.com/?key=secret",
+    ] {
+        let (status, refused) = send(
+            &w.router,
+            Method::POST,
+            "/v1/trace-destinations",
+            admin,
+            Some(json!({ "name": "bad", "endpoint": endpoint })),
+        )
+        .await;
+        assert_eq!(status, 422, "{endpoint}: {refused}");
+    }
+
+    let (status, created) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        admin,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["issuer"], ISSUER);
+    assert_eq!(created["capture_content"], false);
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(
+        created["audience"],
+        format!("urn:factory:trace-destination:{id}")
+    );
+    let config = created["collector_config"].as_str().unwrap();
+    assert!(config.contains(created["audience"].as_str().unwrap()));
+    assert!(config.contains(&format!("{ISSUER}/.well-known/jwks.json")));
+
+    let (status, _) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        admin,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    let uri = format!("/v1/trace-destinations/{id}");
+    let (status, _) = send(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        admin,
+        Some(json!({ "endpoint": "https://elsewhere.example.com" })),
+    )
+    .await;
+    assert_eq!(status, 422);
+    let (status, updated) = send(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        admin,
+        Some(json!({ "capture_content": true, "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["capture_content"], true);
+    assert_eq!(updated["enabled"], false);
+
+    let (status, _) = send(&w.router, Method::DELETE, &uri, admin, None).await;
+    assert_eq!(status, 204);
+    let (status, _) = send(&w.router, Method::GET, &uri, admin, None).await;
+    assert_eq!(status, 404);
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn receivers_read_the_unexpired_keys_without_a_credential(pool: PgPool) {
+    let w = world(pool, |_| {}).await;
+    let store = common::pg_store(w.pool.clone());
+    let now = common::fixed_now();
+    let current = Uuid::new_v4();
+    for (kid, expires_at) in [
+        (current, now + chrono::Duration::minutes(75)),
+        (Uuid::new_v4(), now - chrono::Duration::seconds(1)),
+    ] {
+        store
+            .publish_signing_key(
+                &TraceSigningKey {
+                    kid,
+                    public_key: vec![7; 32],
+                },
+                expires_at,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, keys) = send(&w.router, Method::GET, "/.well-known/jwks.json", None, None).await;
+    assert_eq!(status, 200, "{keys}");
+    let keys = keys["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["kid"], current.to_string());
+    assert_eq!(keys[0]["crv"], "Ed25519");
+    assert_eq!(keys[0]["use"], "sig");
+
+    let (status, discovery) = send(
+        &w.router,
+        Method::GET,
+        "/.well-known/openid-configuration",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{discovery}");
+    assert_eq!(discovery["issuer"], ISSUER);
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn without_an_issuer_nothing_can_be_exported_to(pool: PgPool) {
+    let w = world(pool, |state| state.config.oidc_issuer = None).await;
+    let (status, refused) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        Some(&w.admin),
+        Some(json!({ "name": "collector", "endpoint": "https://otel.example.com" })),
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("FACTORY_OIDC_ISSUER")
+    );
+    let (status, _) = send(
+        &w.router,
+        Method::GET,
+        "/.well-known/openid-configuration",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 503);
+}

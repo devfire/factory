@@ -154,6 +154,7 @@ fn changes_spans(event: &ChangeEvent, tenant: uuid::Uuid, id: RunId) -> bool {
         | ChangeEvent::Resource { .. }
         | ChangeEvent::TaskReady
         | ChangeEvent::TaskOutput { .. }
+        | ChangeEvent::TraceExport
         | ChangeEvent::CapacityFreed => false,
     }
 }

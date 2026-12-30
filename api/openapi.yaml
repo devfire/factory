@@ -7,6 +7,101 @@ info:
     identifier: LicenseRef-MITNC-1.0
   version: "1.0.0"
 paths:
+  /.well-known/jwks.json:
+    get:
+      tags:
+      - traces
+      summary: The public keys that verify trace export tokens.
+      operationId: json_web_key_set
+      responses:
+        "200":
+          description: Key set
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonWebKeySet"
+        "500":
+          description: Keys could not be read
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "503":
+          description: Overloaded or storage unavailable
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          description: Timed out
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - {}
+  /.well-known/openid-configuration:
+    get:
+      tags:
+      - traces
+      summary: "`OpenID` Connect discovery for trace export tokens."
+      operationId: openid_configuration
+      responses:
+        "200":
+          description: Discovery document
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OpenIdConfiguration"
+        "503":
+          description: No token issuer is configured, or overloaded
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          description: Timed out
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+      security:
+      - {}
   /auth/device/code:
     post:
       tags:
@@ -6089,6 +6184,422 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  /v1/trace-destinations:
+    get:
+      tags:
+      - traces
+      summary: List the trace export destinations and how delivery to each is going.
+      operationId: list_trace_destinations
+      responses:
+        "200":
+          description: Destinations
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceDestinationListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    post:
+      tags:
+      - traces
+      summary: Add a destination that traces are exported to. Tenant admins only.
+      operationId: create_trace_destination
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTraceDestinationRequest"
+        required: true
+      responses:
+        "201":
+          description: Created
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceDestinationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not a tenant admin
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Name taken, or too many destinations
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid name or endpoint
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: No token issuer is configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  /v1/trace-destinations/events/stream:
+    get:
+      tags:
+      - traces
+      summary: |-
+        Follow the destinations and their delivery health live as Server-Sent
+        Events.
+      description: |-
+        A `snapshot` event carries a `TraceDestinationListResponse`: one on
+        connecting, then one each time that list changes.
+      operationId: stream_trace_destinations
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/trace-destinations/{destination_id}":
+    get:
+      tags:
+      - traces
+      summary: Read one destination.
+      operationId: get_trace_destination
+      parameters:
+      - name: destination_id
+        in: path
+        description: Destination UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Destination
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceDestinationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Destination not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    delete:
+      tags:
+      - traces
+      summary: Delete a destination and its queued exports. Tenant admins only.
+      operationId: delete_trace_destination
+      parameters:
+      - name: destination_id
+        in: path
+        description: Destination UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "204":
+          description: Deleted
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not a tenant admin
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Destination not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+    patch:
+      tags:
+      - traces
+      summary: |-
+        Change a destination's name, content capture or whether it is enabled.
+        Tenant admins only.
+      operationId: update_trace_destination
+      parameters:
+      - name: destination_id
+        in: path
+        description: Destination UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTraceDestinationRequest"
+        required: true
+      responses:
+        "200":
+          description: Updated
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceDestinationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not a tenant admin
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Destination not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Name taken
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          description: Invalid change
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
+  "/v1/trace-destinations/{destination_id}/requeue":
+    post:
+      tags:
+      - traces
+      summary: Queue the dead letters of a destination again. Tenant admins only.
+      operationId: requeue_trace_exports
+      parameters:
+      - name: destination_id
+        in: path
+        description: Destination UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Queued again
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequeueTraceExportsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Not a tenant admin
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "404":
+          description: Destination not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   /v1/trace-settings:
     get:
       tags:
@@ -9011,6 +9522,27 @@ components:
           maxLength: 131072
           minLength: 1
       additionalProperties: false
+    CreateTraceDestinationRequest:
+      type: object
+      description: A new destination. Its endpoint cannot be changed later.
+      required:
+      - name
+      - endpoint
+      properties:
+        capture_content:
+          type: boolean
+          description: Also send messages and tool input and output, redacted.
+        enabled:
+          type: boolean
+        endpoint:
+          type: string
+          description: Base `https` URL of an OTLP/HTTP receiver.
+          maxLength: 2048
+        name:
+          type: string
+          maxLength: 64
+          minLength: 1
+      additionalProperties: false
     CreateWorkItemRequest:
       type: object
       description: Request body for `POST /v1/work-items`.
@@ -9523,6 +10055,38 @@ components:
         truncated:
           type: boolean
           description: "`true` when `preview` was truncated to stay within the byte budget."
+    JsonWebKey:
+      type: object
+      description: One Ed25519 public key as a JSON Web Key.
+      required:
+      - kty
+      - crv
+      - x
+      - kid
+      - use
+      - alg
+      properties:
+        alg:
+          type: string
+        crv:
+          type: string
+        kid:
+          type: string
+        kty:
+          type: string
+        use:
+          type: string
+        x:
+          type: string
+    JsonWebKeySet:
+      type: object
+      required:
+      - keys
+      properties:
+        keys:
+          type: array
+          items:
+            $ref: "#/components/schemas/JsonWebKey"
     LlmProviderBindingResponse:
       type: object
       description: One workflow LLM provider binding on the wire.
@@ -10002,6 +10566,32 @@ components:
           type: string
           format: date-time
           description: When the link stops working.
+    OpenIdConfiguration:
+      type: object
+      description: "`OpenID` Connect discovery, only as much as token verification needs."
+      required:
+      - issuer
+      - jwks_uri
+      - id_token_signing_alg_values_supported
+      - response_types_supported
+      - subject_types_supported
+      properties:
+        id_token_signing_alg_values_supported:
+          type: array
+          items:
+            type: string
+        issuer:
+          type: string
+        jwks_uri:
+          type: string
+        response_types_supported:
+          type: array
+          items:
+            type: string
+        subject_types_supported:
+          type: array
+          items:
+            type: string
     OverlapPolicyDto:
       type: string
       enum:
@@ -10313,6 +10903,15 @@ components:
           format: date-time
         workflow_policy:
           $ref: "#/components/schemas/WorkflowPolicyDto"
+    RequeueTraceExportsResponse:
+      type: object
+      required:
+      - requeued
+      properties:
+        requeued:
+          type: integer
+          format: int64
+          minimum: 0
     ResolvedRefResponse:
       type: object
       description: Response body for `GET /v1/repositories/{repository_id}/commit`.
@@ -11476,6 +12075,76 @@ components:
       description: Token type of every issued session.
       enum:
       - Bearer
+    TraceDestinationListResponse:
+      type: object
+      required:
+      - trace_destinations
+      properties:
+        trace_destinations:
+          type: array
+          items:
+            $ref: "#/components/schemas/TraceDestinationResponse"
+    TraceDestinationResponse:
+      type: object
+      required:
+      - id
+      - name
+      - endpoint
+      - issuer
+      - audience
+      - capture_content
+      - enabled
+      - dead_letters
+      - collector_config
+      - created_at
+      - updated_at
+      properties:
+        audience:
+          type: string
+          description: The `aud` claim the receiver must require.
+        capture_content:
+          type: boolean
+        collector_config:
+          type: string
+          description: OpenTelemetry Collector configuration that accepts these tokens.
+        created_at:
+          type: string
+          format: date-time
+        dead_letters:
+          type: integer
+          format: int64
+          description: Exports given up on until requeued.
+          minimum: 0
+        enabled:
+          type: boolean
+        endpoint:
+          type: string
+        id:
+          type: string
+          format: uuid
+        issuer:
+          type: string
+          description: The `iss` claim of tokens sent to this destination.
+        last_error:
+          type:
+          - string
+          - "null"
+          description: A status code or category of the last failure.
+        last_error_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        last_success_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+        name:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
     TraceNodeKindDto:
       type: string
       enum:
@@ -11889,6 +12558,23 @@ components:
       properties:
         role:
           $ref: "#/components/schemas/TenantRoleDto"
+      additionalProperties: false
+    UpdateTraceDestinationRequest:
+      type: object
+      description: Changes to a destination. To move one, create another and delete this one.
+      properties:
+        capture_content:
+          type:
+          - boolean
+          - "null"
+        enabled:
+          type:
+          - boolean
+          - "null"
+        name:
+          type:
+          - string
+          - "null"
       additionalProperties: false
     UpdateWorkItemRequest:
       type: object
@@ -12451,6 +13137,8 @@ tags:
   description: Device authorization flow (RFC 8628) and Bearer session operations
 - name: health
   description: Liveness/readiness probes and API specification
+- name: traces
+  description: Trace export destinations and the keys their receivers verify tokens with
 - name: runs
   description: Workflow run submission, inspection, and event pagination
 - name: repositories

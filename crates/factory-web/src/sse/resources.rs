@@ -40,6 +40,23 @@ pub async fn stream_workflow_runs(
     Ok(signal(items))
 }
 
+/// Signals changes to the trace export page, including delivery health.
+///
+/// # Errors
+///
+/// As [`stream_workflow_runs`].
+pub async fn stream_trace_destinations(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let items = state
+        .api
+        .follow_trace_destinations(auth, session_ref(&headers)?)
+        .await?;
+    Ok(signal(items))
+}
+
 /// Signals changes to the schedules page.
 ///
 /// # Errors

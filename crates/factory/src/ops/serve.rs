@@ -301,7 +301,12 @@ fn build_http_router(
             Ok(url)
         })
         .transpose()?;
+    let oidc_issuer = super::trace_export::resolve_oidc_issuer(
+        opts.oidc_issuer.as_deref(),
+        public_base_url.as_ref(),
+    )?;
     let config = ApiConfig {
+        oidc_issuer,
         allow_local_repos: opts.allow_local_repos,
         max_concurrency: opts.max_concurrency.get(),
         drain_timeout: Duration::from_secs(opts.drain_timeout_secs.get()),
@@ -369,6 +374,7 @@ fn build_http_router(
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: store.clone(),
         trace_store: store.clone(),
+        trace_destination_store: store.clone(),
         clock,
         readiness: Arc::new(PgStoreReadiness(store)),
         config,

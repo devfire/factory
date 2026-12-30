@@ -54,6 +54,9 @@ pub enum ChangeEvent {
     TaskOutput { tenant_id: Uuid, run_id: RunId },
     /// A step of this run stored trace spans.
     TraceSpans { tenant_id: Uuid, run_id: RunId },
+    /// A trace export was queued or became due. Wakes exporters; carries no
+    /// identity because claiming is tenant-agnostic.
+    TraceExport,
     /// The underlying listener reconnected or this subscriber lagged;
     /// consumers should resync their view from the store.
     Resync,
@@ -71,6 +74,7 @@ pub enum ResourceKind {
     LlmProvider,
     McpServer,
     Skill,
+    TraceDestination,
 }
 
 /// Non-blocking receive outcome for [`ChangeSubscription::try_recv`].
@@ -213,6 +217,7 @@ mod tests {
             ("llm_provider", ResourceKind::LlmProvider),
             ("mcp_server", ResourceKind::McpServer),
             ("skill", ResourceKind::Skill),
+            ("trace_destination", ResourceKind::TraceDestination),
         ] {
             let json =
                 format!(r#"{{"kind":"resource","tenant_id":"{tenant_id}","resource":"{name}"}}"#);

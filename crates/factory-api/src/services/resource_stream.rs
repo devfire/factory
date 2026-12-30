@@ -12,6 +12,7 @@ use factory_core::mcp::McpServerRecord;
 use factory_core::model::Workflow;
 use factory_core::repository::{ForgeConnection, Repository};
 use factory_core::skill::Skill;
+use factory_core::trace::TraceDestination;
 
 use crate::ApiState;
 use crate::error::ApiError;
@@ -156,6 +157,28 @@ impl ApiState {
         .await
     }
 
+    /// Follows the trace export destinations and their delivery health.
+    ///
+    /// `503` when a stream cap is reached.
+    pub async fn follow_trace_destinations(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+    ) -> Result<SnapshotStream<Vec<TraceDestination>>, ApiError> {
+        let service = self.trace_destinations();
+        let tenant = auth.tenant_id;
+        self.follow_snapshots(
+            auth.clone(),
+            session,
+            move |event| matches_resource(event, tenant, ResourceKind::TraceDestination),
+            move || {
+                let (service, auth) = (service.clone(), auth.clone());
+                async move { service.list(&auth).await }
+            },
+        )
+        .await
+    }
+
     /// Follows the tenant's skills.
     ///
     /// `503` when a stream cap is reached.
@@ -193,7 +216,8 @@ fn matches_workflow(event: &ChangeEvent, tenant: uuid::Uuid) -> bool {
         | ChangeEvent::TaskReady
         | ChangeEvent::CapacityFreed
         | ChangeEvent::TaskOutput { .. }
-        | ChangeEvent::TraceSpans { .. } => false,
+        | ChangeEvent::TraceSpans { .. }
+        | ChangeEvent::TraceExport => false,
     }
 }
 
@@ -210,7 +234,8 @@ fn matches_resource(event: &ChangeEvent, tenant: uuid::Uuid, kind: ResourceKind)
         | ChangeEvent::TaskReady
         | ChangeEvent::CapacityFreed
         | ChangeEvent::TaskOutput { .. }
-        | ChangeEvent::TraceSpans { .. } => false,
+        | ChangeEvent::TraceSpans { .. }
+        | ChangeEvent::TraceExport => false,
     }
 }
 

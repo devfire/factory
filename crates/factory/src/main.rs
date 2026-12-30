@@ -24,6 +24,7 @@ mod skill_cmds;
 #[allow(clippy::print_stdout)]
 mod terminal;
 mod trace_cmds;
+mod trace_destination_cmds;
 #[allow(clippy::print_stdout)]
 mod workflow_cmds;
 
@@ -164,6 +165,11 @@ pub(crate) struct ServeArgs {
         hide_env_values = true
     )]
     pub github_app_webhook_secret: Option<SecretString>,
+    /// The `iss` of trace export tokens, at which receivers find the public
+    /// keys. Defaults to the public base URL. With neither set, trace
+    /// destinations cannot be created.
+    #[arg(long, env = "FACTORY_OIDC_ISSUER")]
+    pub oidc_issuer: Option<String>,
     #[command(flatten)]
     pub metrics: ops::ServeMetricsArgs,
 }
@@ -180,6 +186,15 @@ pub(crate) struct WorkerArgs {
     /// `dev` subcommand can flatten both `ServeArgs` and `WorkerArgs`.
     #[arg(long = "worker-drain-timeout-secs", default_value = "30")]
     pub worker_drain_timeout_secs: NonZeroU64,
+    /// Comma-separated private-network OpenTelemetry receivers (host[:port],
+    /// default port 443) that trace export may reach. Loopback and cloud
+    /// metadata addresses stay blocked.
+    #[arg(long, env = "FACTORY_OTLP_PRIVATE_ALLOWLIST", hide_env_values = true)]
+    pub otlp_private_allowlist: Option<String>,
+    /// PEM file of certificate authorities trace export trusts besides the
+    /// public ones; the system store is not read.
+    #[arg(long, env = "FACTORY_OTLP_CA_CERT")]
+    pub otlp_ca_cert: Option<PathBuf>,
     #[arg(long)]
     pub omp_bin: Option<PathBuf>,
     #[arg(long, default_value = "/usr/bin/bwrap")]

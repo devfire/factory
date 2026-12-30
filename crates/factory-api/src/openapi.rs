@@ -8,10 +8,12 @@ use utoipa::openapi::{
 use utoipa::{Modify, OpenApi, PartialSchema, ToSchema};
 
 use crate::dto::{
-    AddTenantMemberRequest, ChangePasswordRequest, CreateLocalUserRequest, IdentityProviderDto,
-    LocalTokenRequest, LocalUserListResponse, LocalUserResponse, RemoveTenantMemberResponse,
-    SetLocalPasswordRequest, TenantMemberListResponse, TenantMemberResponse,
-    UpdateTenantMemberRequest,
+    AddTenantMemberRequest, ChangePasswordRequest, CreateLocalUserRequest,
+    CreateTraceDestinationRequest, IdentityProviderDto, JsonWebKey, JsonWebKeySet,
+    LocalTokenRequest, LocalUserListResponse, LocalUserResponse, OpenIdConfiguration,
+    RemoveTenantMemberResponse, RequeueTraceExportsResponse, SetLocalPasswordRequest,
+    TenantMemberListResponse, TenantMemberResponse, TraceDestinationListResponse,
+    TraceDestinationResponse, UpdateTenantMemberRequest, UpdateTraceDestinationRequest,
 };
 use crate::dto::{
     ApprovalBindingResponse, ApprovalResponse, ArtifactListResponse, ArtifactSummaryResponse,
@@ -447,6 +449,14 @@ fn add_retry_after(response: &mut Response, description: &str) {
         TraceSettingsResponse,
         TraceSkillResponse,
         TraceTotalsResponse,
+        CreateTraceDestinationRequest,
+        JsonWebKey,
+        JsonWebKeySet,
+        OpenIdConfiguration,
+        RequeueTraceExportsResponse,
+        TraceDestinationListResponse,
+        TraceDestinationResponse,
+        UpdateTraceDestinationRequest,
         ConvertWorkflowApiRequest,
         ConvertWorkflowApiResponse,
         ParseSkillApiRequest,
@@ -535,6 +545,7 @@ fn add_retry_after(response: &mut Response, description: &str) {
     tags(
         (name = "auth", description = "Device authorization flow (RFC 8628) and Bearer session operations"),
         (name = "health", description = "Liveness/readiness probes and API specification"),
+        (name = "traces", description = "Trace export destinations and the keys their receivers verify tokens with"),
         (name = "runs", description = "Workflow run submission, inspection, and event pagination"),
         (name = "repositories", description = "GitHub App connections and registered repositories"),
         (name = "work-items", description = "Prioritised work backlog feeding automated and manual workflow runs"),

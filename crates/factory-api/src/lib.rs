@@ -13,6 +13,7 @@ mod client_resource_streams;
 mod client_schedules;
 mod client_skills;
 mod client_stream;
+mod client_trace_destinations;
 pub mod client_traces;
 mod client_workflows;
 mod device_auth;
@@ -205,6 +206,9 @@ pub struct ApiConfig {
     /// (`FACTORY_GITHUB_APP_WEBHOOK_SECRET`). Lives strictly on `serve`, never
     /// on workers. `None` causes `/webhooks/github` to fail closed with `401`.
     pub github_webhook_secret: Option<secrecy::SecretString>,
+    /// The `iss` of trace export tokens (`FACTORY_OIDC_ISSUER`, defaulting to
+    /// the public base URL). `None`: destinations cannot be created.
+    pub oidc_issuer: Option<String>,
 }
 
 impl ApiConfig {
@@ -231,6 +235,7 @@ impl Default for ApiConfig {
             local_operator: None,
             login_limiter: LoginRateLimiter::new(LOGIN_ATTEMPTS_PER_MINUTE, Vec::new()),
             github_webhook_secret: None,
+            oidc_issuer: None,
         }
     }
 }
@@ -287,6 +292,19 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         .routes(routes!(handlers::resource_streams::stream_llm_providers))
         .routes(routes!(handlers::resource_streams::stream_mcp_servers))
         .routes(routes!(handlers::resource_streams::stream_skills))
+        .routes(routes!(
+            handlers::trace_destinations::list_trace_destinations,
+            handlers::trace_destinations::create_trace_destination
+        ))
+        .routes(routes!(
+            handlers::trace_destinations::stream_trace_destinations
+        ))
+        .routes(routes!(
+            handlers::trace_destinations::get_trace_destination,
+            handlers::trace_destinations::update_trace_destination,
+            handlers::trace_destinations::delete_trace_destination
+        ))
+        .routes(routes!(handlers::trace_destinations::requeue_trace_exports))
         .routes(routes!(workflows::convert_workflow))
         .routes(routes!(workflows::get_workflow_snapshot))
         .routes(routes!(skills::parse_skill))
@@ -406,6 +424,8 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     openapi.merge(intake_openapi);
     openapi.merge(local_token_openapi);
     openapi.merge(webhook_openapi);
+    let (well_known_router, well_known_openapi) = handlers::well_known::router(&state);
+    openapi.merge(well_known_openapi);
     document_shared_responses(&mut openapi);
 
     openapi.openapi = utoipa::openapi::OpenApiVersion::Version31;
@@ -413,6 +433,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
     let device_router = device_auth::router(&state, code_router, token_router)
         .merge(local_auth_routes::token_router(&state, local_token_router));
     let webhook_router = webhook_router.with_state(state.clone());
+    let webhook_router = webhook_router.merge(well_known_router);
     let router = assemble_router(
         state,
         auth_state,

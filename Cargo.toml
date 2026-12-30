@@ -4,6 +4,7 @@ members = [
     "crates/factory-dsl",
     "crates/factory-core",
     "crates/factory-egress",
+    "crates/factory-otel",
     "crates/factory-store-pg",
     "crates/factory-harness",
     "crates/factory-api",
@@ -66,9 +67,12 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 proptest = "1.6"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
 percent-encoding = "2"
+prost = "0.14"
 ring = "0.17"
 rustls-pki-types = { version = "1", features = ["std"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 seccompiler = "0.5.0"
 futures-util = "0.3"
@@ -101,6 +105,7 @@ wiremock = "0.6"
 factory-dsl = { path = "crates/factory-dsl" }
 factory-core = { path = "crates/factory-core" }
 factory-egress = { path = "crates/factory-egress" }
+factory-otel = { path = "crates/factory-otel" }
 factory-store-pg = { path = "crates/factory-store-pg" }
 factory-harness = { path = "crates/factory-harness" }
 factory-api = { path = "crates/factory-api" }

@@ -379,6 +379,7 @@ pub(super) async fn execute_dsl_task_state(
             "lease lost during execution; aborting commit"
         );
         let _ = heartbeater.stop_and_check_lost().await;
+        release_export(deps, attempt.id).await;
         return Ok(());
     }
 
@@ -449,12 +450,21 @@ pub(super) async fn execute_dsl_task_state(
             .await
         }
     };
+    // Spans, spend and transcript are stored: export the attempt now.
+    release_export(deps, attempt.id).await;
     // The commit (including its transient retries) is done; only now
     // stop renewing the lease. If it was lost in the meantime the
     // fenced commit already failed safely.
     let _ = heartbeater.stop_and_check_lost().await;
     result
 }
+/// Best effort: a queued export is otherwise sent after a delay.
+async fn release_export(deps: &WorkerDeps, attempt_id: crate::ids::AttemptId) {
+    if let Err(err) = deps.store.release_attempt_export(attempt_id).await {
+        warn!(error = %err, "failed to release the trace export");
+    }
+}
+
 /// Persists whatever spend the harness observed, on success or failure.
 async fn record_spend(
     deps: &WorkerDeps,

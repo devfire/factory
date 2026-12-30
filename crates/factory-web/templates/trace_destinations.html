@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block title %}Trace export{% endblock %}
+{% block main %}
+      <header class="topbar">
+        <div class="page-title-group">
+          <h1 class="page-title">Trace export</h1>
+        </div>
+        <div class="topbar-actions">
+          <span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>
+        </div>
+      </header>
+
+      {% if let Some(reason) = unavailable %}
+      <section class="table-card" aria-label="Unavailable"><div class="table-toolbar"><p class="detail-sub">{{ reason }}</p></div></section>
+      {% endif %}
+
+      <div class="live-region" data-live="/ui/trace-destinations/events">
+      <section class="table-card" aria-label="Trace destinations">
+        <div class="table-toolbar"><p class="detail-sub">Each finished attempt and run is sent to every enabled destination over OTLP. Factory signs each request with a short-lived token and stores no export credential. To move a destination, add a new one and update the audience in its Collector.</p></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Endpoint</th><th>Content</th><th>State</th><th>Last sent</th><th>Dead letters</th><th>Actions</th></tr></thead>
+            <tbody>
+              {% for d in destinations %}
+              <tr>
+                <td>{{ d.name }}{% if let Some(err) = d.failing %}<div class="detail-sub">{{ err }}</div>{% endif %}</td>
+                <td class="font-mono">{{ d.endpoint }}</td>
+                <td>{% if d.capture_content %}captured{% else %}metadata only{% endif %}</td>
+                <td>{% if d.enabled %}enabled{% else %}disabled{% endif %}</td>
+                <td class="created-cell">{% if let Some(at) = d.last_success %}{{ at }}{% else %}—{% endif %}</td>
+                <td>{{ d.dead_letters }}</td>
+                <td>
+                  {% if is_admin %}
+                  <form method="post" action="/ui/trace-destinations/{{ d.id }}/update" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="enabled" value="{% if d.enabled %}false{% else %}true{% endif %}" />
+                    <button class="btn btn-ghost" type="submit">{% if d.enabled %}Disable{% else %}Enable{% endif %}</button>
+                  </form>
+                  <form method="post" action="/ui/trace-destinations/{{ d.id }}/update" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <input type="hidden" name="capture_content" value="{% if d.capture_content %}false{% else %}true{% endif %}" />
+                    <button class="btn btn-ghost" type="submit">{% if d.capture_content %}Stop capturing content{% else %}Capture content{% endif %}</button>
+                  </form>
+                  {% if d.dead_letters > 0 %}
+                  <form method="post" action="/ui/trace-destinations/{{ d.id }}/requeue" style="display:inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Requeue</button>
+                  </form>
+                  {% endif %}
+                  <form method="post" action="/ui/trace-destinations/{{ d.id }}/delete" style="display:inline" data-confirm="Delete {{ d.name }} and its queued exports?">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                    <button class="btn btn-ghost" type="submit">Delete</button>
+                  </form>
+                  {% endif %}
+                </td>
+              </tr>
+              <tr>
+                <td colspan="7">
+                  <details><summary>Collector configuration for {{ d.name }}</summary><pre class="json-block">{{ d.collector_config }}</pre></details>
+                </td>
+              </tr>
+              {% endfor %}
+              {% if destinations.is_empty() %}
+              <tr><td colspan="7" class="empty-state">No destinations yet.</td></tr>
+              {% endif %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      </div>
+
+      {% if is_admin && unavailable.is_none() %}
+      <section class="table-card" aria-label="New destination">
+        <form method="post" action="/ui/trace-destinations">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <div class="form-section">
+            <div class="form-section-head">
+              <div>
+                <h2 class="form-title">New destination</h2>
+                <p class="form-sub">An OpenTelemetry Collector or any OTLP/HTTP receiver that verifies the token.</p>
+              </div>
+            </div>
+            <div class="form-section-body">
+              <div class="form-row">
+                <div class="form-field">
+                  <label class="form-label" for="name">Name</label>
+                  <input class="form-input" id="name" name="name" type="text" maxlength="64" required />
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="endpoint">Endpoint <span class="form-optional">(https, cannot be changed later)</span></label>
+                  <input class="form-input font-mono" id="endpoint" name="endpoint" type="url" maxlength="2048" placeholder="https://collector.example.com:4318" required />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="capture_content"><input id="capture_content" name="capture_content" type="checkbox" /> Capture content</label>
+                <span class="form-note">Sends messages and tool input and output, with recognised secrets redacted. Off sends names, timing, tokens and cost.</span>
+              </div>
+            </div>
+          </div>
+          <div class="form-foot">
+            <button class="btn btn-primary" type="submit">Add destination</button>
+          </div>
+        </form>
+      </section>
+      {% endif %}
+{% endblock %}

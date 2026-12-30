@@ -164,6 +164,10 @@ impl RunWorkerStore for PgStore {
             .await
     }
 
+    async fn release_attempt_export(&self, attempt_id: AttemptId) -> Result<(), RunStoreError> {
+        self.release_attempt_export_inner(attempt_id).await
+    }
+
     async fn append_trace_spans(
         &self,
         attempt_id: AttemptId,

@@ -2,6 +2,7 @@
 
 mod metrics;
 mod serve;
+mod trace_export;
 mod worker;
 
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use worker::build_worker;
 
 pub(crate) use metrics::{ServeMetricsArgs, WorkerMetricsArgs};
 pub(crate) use serve::run_serve;
+use trace_export::{TraceExport, TraceExportOptions};
 pub(crate) use worker::{parse_provider, run_worker};
 
 pub(super) async fn connect_pg_store(
@@ -139,6 +141,14 @@ pub(crate) async fn run_dev(
     let dev_loopback = serve_opts.bind.ip().is_loopback();
     let mut bg_loops = srv.spawn_background_loops();
     let metrics_server = srv.metrics.start(srv.store.clone(), srv.clock.clone())?;
+    let trace_export = TraceExport::start(
+        &TraceExportOptions {
+            private_allowlist: worker_opts.otlp_private_allowlist.clone(),
+            ca_cert: worker_opts.otlp_ca_cert.clone(),
+        },
+        srv.store.clone(),
+        srv.event_bus.clone(),
+    )?;
     let (worker, wid) = build_worker(
         worker_opts,
         srv.store,
@@ -184,6 +194,7 @@ pub(crate) async fn run_dev(
     };
 
     let (srv_res, wrk_res) = tokio::join!(srv_fut, wrk_fut);
+    trace_export.stop().await;
     let mut bg_loop_failed = false;
     let joined = tokio::time::timeout(worker_drain_timeout + Duration::from_secs(10), async {
         while let Some(res) = bg_loops.join_next().await {

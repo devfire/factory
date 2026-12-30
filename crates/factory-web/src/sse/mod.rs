@@ -27,7 +27,7 @@ pub use lists::{stream_runs, stream_workflows};
 pub use output::stream_run_output;
 pub use resources::{
     stream_llm_providers, stream_mcp_servers, stream_repositories, stream_schedules, stream_skills,
-    stream_workflow_runs,
+    stream_trace_destinations, stream_workflow_runs,
 };
 pub use run_events::{SseEventsQuery, stream_run_events};
 pub use spans::stream_run_spans;

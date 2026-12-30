@@ -8,7 +8,7 @@ use factory_core::error::RunStoreError;
 use factory_core::ports::SweepReport;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, purge_expired_rows};
 
 /// Rows one delete statement removes.
 pub(crate) const PRUNE_BATCH: i64 = 500;
@@ -29,6 +29,7 @@ impl PgStore {
     ) -> Result<(), RunStoreError> {
         let batch = u32::try_from(PRUNE_BATCH).unwrap_or(u32::MAX);
         report.expired_sessions = self.purge_identity_transients_inner(now, batch).await?;
+        purge_expired_rows(&self.pool, "trace_signing_keys", "kid", now, batch).await?;
         self.purge_expired_llm_auth_requests_inner(now, batch)
             .await?;
         self.purge_expired_mcp_oauth_requests_inner(now, batch)

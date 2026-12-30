@@ -188,14 +188,23 @@ pub fn trace_id(run_id: RunId) -> String {
     hex::encode(run_id.as_uuid().as_bytes())
 }
 
+/// The first 8 bytes of SHA-256 of `bytes`.
+pub(super) fn span_id_of(bytes: &[u8]) -> [u8; 8] {
+    let digest = Sha256::digest(bytes);
+    let mut id = [0; 8];
+    for (to, from) in id.iter_mut().zip(digest) {
+        *to = from;
+    }
+    id
+}
+
 /// The first 8 bytes of SHA-256 of a row's UUID, in hex.
 #[must_use]
 pub fn span_id(row: Uuid) -> String {
-    let digest = Sha256::digest(row.as_bytes());
-    hex::encode(digest.iter().take(8).copied().collect::<Vec<u8>>())
+    hex::encode(span_id_of(row.as_bytes()))
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(super) fn sha256_hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
@@ -209,7 +218,7 @@ fn sub(a: CostUsd, b: CostUsd) -> CostUsd {
         .unwrap_or(CostUsd::ZERO)
 }
 
-fn prompt_revisions(yaml: &str) -> Vec<PromptRevision> {
+pub(super) fn prompt_revisions(yaml: &str) -> Vec<PromptRevision> {
     // A snapshot this build cannot parse still has a readable trace.
     let Ok(workflow) = factory_dsl::parse_str(yaml) else {
         return Vec::new();
@@ -286,6 +295,14 @@ fn costs(run_cost: CostUsd, attempts: &[TraceAttempt], usage: &[UsageTotal]) -> 
 }
 
 fn nodes(source: &TraceSource) -> (Vec<TraceNode>, bool) {
+    let mut nodes = all_nodes(source);
+    let truncated = nodes.len() > MAX_TRACE_NODES;
+    nodes.truncate(MAX_TRACE_NODES);
+    (nodes, truncated)
+}
+
+/// Every structural span: the run first, then states, attempts, approvals.
+pub(super) fn all_nodes(source: &TraceSource) -> Vec<TraceNode> {
     let run = &source.run;
     let root = span_id(run.id.as_uuid());
     let mut nodes = vec![TraceNode {
@@ -343,9 +360,7 @@ fn nodes(source: &TraceSource) -> (Vec<TraceNode>, bool) {
             cost: None,
         });
     }
-    let truncated = nodes.len() > MAX_TRACE_NODES;
-    nodes.truncate(MAX_TRACE_NODES);
-    (nodes, truncated)
+    nodes
 }
 
 #[must_use]

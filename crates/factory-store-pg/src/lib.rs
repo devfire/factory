@@ -27,6 +27,7 @@ mod runs;
 mod skills;
 mod spend;
 mod task_output;
+mod trace_export;
 mod traces;
 mod transitions;
 mod workflow_rows;

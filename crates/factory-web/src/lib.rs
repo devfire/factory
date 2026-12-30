@@ -282,6 +282,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                 get(sse::stream_workflow_runs),
             )
             .ui_route("/ui/schedules/events", get(sse::stream_schedules))
+            .ui_route(
+                "/ui/trace-destinations/events",
+                get(sse::stream_trace_destinations),
+            )
             .ui_route("/ui/repositories/events", get(sse::stream_repositories))
             .ui_route("/ui/llm-providers/events", get(sse::stream_llm_providers))
             .ui_route("/ui/mcp-servers/events", get(sse::stream_mcp_servers))
@@ -342,6 +346,22 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                 .ui_route(
                     "/ui/schedules/{schedule_id}/delete",
                     post(ui::delete_schedule),
+                )
+                .ui_route(
+                    "/ui/trace-destinations",
+                    get(ui::list_trace_destinations).post(ui::create_trace_destination),
+                )
+                .ui_route(
+                    "/ui/trace-destinations/{destination_id}/update",
+                    post(ui::update_trace_destination),
+                )
+                .ui_route(
+                    "/ui/trace-destinations/{destination_id}/delete",
+                    post(ui::delete_trace_destination),
+                )
+                .ui_route(
+                    "/ui/trace-destinations/{destination_id}/requeue",
+                    post(ui::requeue_trace_exports),
                 )
                 .ui_route("/ui/csrf", get(auth::csrf_endpoint))
                 .ui_route(
