@@ -209,3 +209,51 @@ fn change_request_body_is_not_truncated_below_the_validated_cap() {
     let prepared = prepare_git_publish_action(&claimed, &action).unwrap();
     assert_eq!(prepared.change_request.unwrap().body(), body);
 }
+
+#[tokio::test]
+async fn build_task_harness_request_preserves_run_base_commit_distinct_from_input_commit() {
+    let (mut claimed, _, artifact) = fixture();
+    let base_sha = claimed.run.base_commit_sha.clone();
+    let ahead_sha = crate::ids::CommitSha::parse(&"b".repeat(40)).unwrap();
+    assert_ne!(base_sha, ahead_sha);
+    claimed.input_revision = Some(crate::model::WorkspaceRevision {
+        id: crate::ids::RevisionId::new(),
+        run_id: claimed.run.id,
+        repo_url: claimed.run.repo_url.clone(),
+        base_commit_sha: ahead_sha.clone(),
+        revision_ref: format!("refs/factory/runs/{}/prev", claimed.run.id),
+        parent_revision_id: None,
+        created_by_task_id: None,
+        created_at: Utc::now(),
+    });
+    let store = FakeStore {
+        latest_approval: None,
+    };
+    let artifacts = FakeArtifacts { artifact };
+    let task_state = TaskState {
+        action: TaskAction::GitPublish(GitPublishAction {
+            network: NetworkPolicy::Enabled,
+            change_request_base: Some("main".to_owned()),
+            change_request_title: Some("title".to_owned()),
+            change_request_body: Some("body".to_owned()),
+        }),
+        idempotency: None,
+        retry: Vec::new(),
+        catch: Vec::new(),
+        next: None,
+        end: true,
+    };
+    let req = build_task_harness_request(
+        Duration::from_secs(60),
+        &store,
+        &artifacts,
+        &claimed,
+        None,
+        &task_state,
+        &ExternalExecutionId::fresh(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(req.base_commit, base_sha);
+    assert_eq!(req.input_commit, ahead_sha);
+}

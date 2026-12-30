@@ -275,6 +275,7 @@ mod tests {
             }),
             requested_by: "alice".to_owned(),
             work_origin: None,
+            base_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
             input_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,

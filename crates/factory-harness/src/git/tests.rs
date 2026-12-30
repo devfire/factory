@@ -148,7 +148,7 @@ async fn tampered_worktree_git_cannot_hijack_publish() {
         &factory_core::forge::CommitAuthor::default(),
         None,
         &RemoteGuard::default(),
-        false,
+        None,
     )
     .await
     .unwrap();
@@ -210,7 +210,7 @@ async fn publish_refuses_populated_gitlink_without_running_its_config() {
         &factory_core::forge::CommitAuthor::default(),
         None,
         &RemoteGuard::default(),
-        false,
+        None,
     )
     .await;
     assert!(!marker.exists(), "nested repository config was executed");
@@ -293,4 +293,152 @@ async fn transient_clone_failure_is_retried_but_permanent_ones_are_not() {
     ] {
         assert!(!transport::is_transient(stderr), "{stderr}");
     }
+}
+
+#[tokio::test]
+async fn publish_with_required_changes_allows_clean_checkout_ahead_of_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    sh_git(&src, &["init", "-q", "-b", "main", "."]);
+    sh_git(&src, &["config", "user.email", "a@b"]);
+    sh_git(&src, &["config", "user.name", "t"]);
+    std::fs::write(src.join("f.txt"), "base\n").unwrap();
+    sh_git(&src, &["add", "."]);
+    sh_git(&src, &["commit", "-qm", "base"]);
+    let base = commit(&sh_git(&src, &["rev-parse", "HEAD"]));
+
+    std::fs::write(src.join("f.txt"), "ahead\n").unwrap();
+    sh_git(&src, &["add", "."]);
+    sh_git(&src, &["commit", "-qm", "step commit"]);
+    let ahead = commit(&sh_git(&src, &["rev-parse", "HEAD"]));
+    let url = src.to_string_lossy().into_owned();
+
+    let ws = tmp.path().join("ahead").join("workspace");
+    checkout_revision(
+        &url,
+        &ahead,
+        None,
+        &ws,
+        None,
+        &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
+    )
+    .await
+    .unwrap();
+
+    let pushed = publish_revision(
+        &ws,
+        &url,
+        "refs/heads/factory/ahead",
+        "msg",
+        &factory_core::forge::CommitAuthor::default(),
+        None,
+        &RemoteGuard::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pushed, ahead);
+    assert_eq!(
+        commit(&sh_git(&src, &["rev-parse", "refs/heads/factory/ahead"])),
+        ahead
+    );
+}
+
+#[tokio::test]
+async fn publish_with_required_changes_refuses_clean_checkout_at_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    sh_git(&src, &["init", "-q", "-b", "main", "."]);
+    sh_git(&src, &["config", "user.email", "a@b"]);
+    sh_git(&src, &["config", "user.name", "t"]);
+    std::fs::write(src.join("f.txt"), "base\n").unwrap();
+    sh_git(&src, &["add", "."]);
+    sh_git(&src, &["commit", "-qm", "base"]);
+    let base = commit(&sh_git(&src, &["rev-parse", "HEAD"]));
+    let url = src.to_string_lossy().into_owned();
+
+    let ws = tmp.path().join("at-base").join("workspace");
+    checkout_revision(
+        &url,
+        &base,
+        None,
+        &ws,
+        None,
+        &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
+    )
+    .await
+    .unwrap();
+
+    let err = publish_revision(
+        &ws,
+        &url,
+        "refs/heads/factory/at-base",
+        "msg",
+        &factory_core::forge::CommitAuthor::default(),
+        None,
+        &RemoteGuard::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is_retryable(), "{err}");
+    assert!(err.to_string().contains("no changes to publish"), "{err}");
+    // Ref must not have been pushed.
+    let ref_check = std::process::Command::new("git")
+        .current_dir(&src)
+        .args(["rev-parse", "--verify", "refs/heads/factory/at-base"])
+        .output()
+        .unwrap();
+    assert!(!ref_check.status.success());
+}
+
+#[tokio::test]
+async fn publish_with_required_changes_commits_dirty_checkout_at_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    sh_git(&src, &["init", "-q", "-b", "main", "."]);
+    sh_git(&src, &["config", "user.email", "a@b"]);
+    sh_git(&src, &["config", "user.name", "t"]);
+    std::fs::write(src.join("f.txt"), "base\n").unwrap();
+    sh_git(&src, &["add", "."]);
+    sh_git(&src, &["commit", "-qm", "base"]);
+    let base = commit(&sh_git(&src, &["rev-parse", "HEAD"]));
+    let url = src.to_string_lossy().into_owned();
+
+    let ws = tmp.path().join("dirty").join("workspace");
+    checkout_revision(
+        &url,
+        &base,
+        None,
+        &ws,
+        None,
+        &RemoteGuard::default(),
+        &CheckoutPolicy::unbounded(),
+    )
+    .await
+    .unwrap();
+    std::fs::write(ws.join("f.txt"), "dirty\n").unwrap();
+
+    let pushed = publish_revision(
+        &ws,
+        &url,
+        "refs/heads/factory/dirty",
+        "msg",
+        &factory_core::forge::CommitAuthor::default(),
+        None,
+        &RemoteGuard::default(),
+        Some(&base),
+    )
+    .await
+    .unwrap();
+    assert_ne!(pushed, base);
+    assert_eq!(
+        commit(&sh_git(&src, &["rev-parse", "refs/heads/factory/dirty"])),
+        pushed
+    );
 }

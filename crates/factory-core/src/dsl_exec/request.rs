@@ -105,6 +105,7 @@ pub async fn build_task_harness_request(
         repository: None,
         requested_by: claimed.run.requested_by.clone(),
         work_origin: claimed.run.origin.clone(),
+        base_commit: claimed.run.base_commit_sha.clone(),
         input_commit,
         input_ref,
         workspace_mode: prepared.workspace_mode,

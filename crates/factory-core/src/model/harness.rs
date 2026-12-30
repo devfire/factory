@@ -69,6 +69,9 @@ pub struct HarnessRequest {
     pub requested_by: String,
     /// Originating work item metadata, if the run came from the intake backlog.
     pub work_origin: Option<RunWorkOrigin>,
+    /// Run's base commit SHA; used to detect whether the workspace has commits
+    /// ahead of the base when publishing a change request.
+    pub base_commit: CommitSha,
     /// Commit the workspace is checked out at.
     pub input_commit: CommitSha,
     /// Ref to fetch so `input_commit` is present; never checked out itself.

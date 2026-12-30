@@ -498,6 +498,7 @@ mod tests {
             repository: None,
             requested_by: "alice".to_owned(),
             work_origin: None,
+            base_commit: CommitSha::parse(&head_sha).unwrap(),
             input_commit: CommitSha::parse(&head_sha).unwrap(),
             input_ref: None,
             workspace_mode: WorkspaceMode::WritableWorktree,

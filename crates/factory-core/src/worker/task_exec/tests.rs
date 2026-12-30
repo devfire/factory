@@ -133,6 +133,8 @@ fn omp_request(skills: Option<Vec<String>>) -> crate::model::HarnessRequest {
         repository: None,
         requested_by: "alice".to_owned(),
         work_origin: None,
+        base_commit: crate::ids::CommitSha::parse("abc1234000000000000000000000000000000000")
+            .unwrap(),
         input_commit: crate::ids::CommitSha::parse("abc1234000000000000000000000000000000000")
             .unwrap(),
         input_ref: None,

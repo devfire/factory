@@ -52,7 +52,7 @@ where
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Published {
     pub(super) revision: Option<PublishedRevision>,
     pub(super) change_request_url: Option<String>,
@@ -129,7 +129,7 @@ impl Publication<'_> {
                 &author,
                 auth,
                 self.remote_guard,
-                req.change_request.is_some(),
+                req.change_request.is_some().then_some(&req.base_commit),
             )
             .await
             .map_err(HarnessError::with_side_effect_started);
@@ -161,5 +161,142 @@ impl Publication<'_> {
             published.change_request_url = Some(created.url);
         }
         Ok(published)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::CheckoutPolicy;
+    use factory_core::forge::ChangeRequestInput;
+    use factory_core::ids::{CommitSha, ExternalExecutionId, RunId, TaskId};
+    use factory_core::model::{HarnessCommand, NetworkAccess};
+
+    fn sh_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn make_publish_request(
+        repo_url: &str,
+        base_commit: CommitSha,
+        input_commit: CommitSha,
+        target_ref: String,
+    ) -> HarnessRequest {
+        let run_id = RunId::new();
+        HarnessRequest {
+            run_id,
+            task_id: TaskId::new(),
+            tenant_id: uuid::Uuid::nil(),
+            external_id: ExternalExecutionId::parse("publish-pr").unwrap(),
+            repo_url: repo_url.to_owned(),
+            repository: None,
+            requested_by: "alice".to_owned(),
+            work_origin: None,
+            base_commit,
+            input_commit,
+            input_ref: None,
+            workspace_mode: WorkspaceMode::WritableWorktree,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::GitPublish,
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: Some(target_ref),
+            change_request: Some(
+                ChangeRequestInput::new(
+                    format!("factory/{run_id}"),
+                    "main".to_owned(),
+                    "PR title".to_owned(),
+                    "PR body".to_owned(),
+                )
+                .unwrap(),
+            ),
+            llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
+            skills: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn change_request_publish_pushes_clean_ahead_commit_and_refuses_base_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        sh_git(&src, &["init", "-q", "-b", "main", "."]);
+        sh_git(&src, &["config", "user.email", "a@b"]);
+        sh_git(&src, &["config", "user.name", "t"]);
+        std::fs::write(src.join("f.txt"), "base\n").unwrap();
+        sh_git(&src, &["add", "."]);
+        sh_git(&src, &["commit", "-qm", "base"]);
+        let base_sha = CommitSha::parse(sh_git(&src, &["rev-parse", "HEAD"]).trim()).unwrap();
+
+        std::fs::write(src.join("f.txt"), "ahead\n").unwrap();
+        sh_git(&src, &["add", "."]);
+        sh_git(&src, &["commit", "-qm", "step commit"]);
+        let ahead_sha = CommitSha::parse(sh_git(&src, &["rev-parse", "HEAD"]).trim()).unwrap();
+
+        let url = src.to_string_lossy().into_owned();
+        let guard = RemoteGuard::default();
+        let trace = TraceSink::discard();
+
+        let policy = CheckoutPolicy {
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            max_bytes: 100 * 1024 * 1024,
+            mirror: None,
+        };
+
+        // Clean checkout ahead of base: pushes successfully.
+        let ahead_ws = tmp.path().join("ahead").join("workspace");
+        git::checkout_revision(&url, &ahead_sha, None, &ahead_ws, None, &guard, &policy)
+            .await
+            .unwrap();
+        let ahead_ref = "refs/heads/factory/pr-ahead".to_owned();
+        let req =
+            make_publish_request(&url, base_sha.clone(), ahead_sha.clone(), ahead_ref.clone());
+        let publication = Publication {
+            req: &req,
+            workspace_dir: &ahead_ws,
+            forge: None,
+            remote_guard: &guard,
+            trace: &trace,
+        };
+        let published = publication.publish(None, true).await.unwrap();
+        assert_eq!(published.revision.unwrap().commit, ahead_sha);
+        assert_eq!(
+            sh_git(&src, &["rev-parse", &ahead_ref]).trim(),
+            ahead_sha.as_str()
+        );
+
+        // Clean checkout equal to base: refused with `no changes to publish`.
+        let base_ws = tmp.path().join("base").join("workspace");
+        git::checkout_revision(&url, &base_sha, None, &base_ws, None, &guard, &policy)
+            .await
+            .unwrap();
+        let base_ref = "refs/heads/factory/pr-at-base".to_owned();
+        let req = make_publish_request(&url, base_sha.clone(), base_sha, base_ref.clone());
+        let publication = Publication {
+            req: &req,
+            workspace_dir: &base_ws,
+            forge: None,
+            remote_guard: &guard,
+            trace: &trace,
+        };
+        let err = publication.publish(None, true).await.unwrap_err();
+        assert!(err.to_string().contains("no changes to publish"), "{err}");
+        let ref_check = std::process::Command::new("git")
+            .current_dir(&src)
+            .args(["rev-parse", "--verify", &base_ref])
+            .output()
+            .unwrap();
+        assert!(!ref_check.status.success());
     }
 }

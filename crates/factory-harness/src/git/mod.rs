@@ -272,7 +272,7 @@ pub async fn publish_revision(
     author: &CommitAuthor,
     auth: Option<&GitAuth>,
     guard: &RemoteGuard,
-    require_changes: bool,
+    require_changes_from: Option<&CommitSha>,
 ) -> Result<CommitSha, HarnessError> {
     if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
     {
@@ -289,12 +289,15 @@ pub async fn publish_revision(
         &["status", "--porcelain", "--ignore-submodules=all"],
     )
     .await?;
-    // For a change request, pushing the untouched base commit as the head
-    // would make GitHub reject the PR (422); say so before pushing.
-    if require_changes && status.trim().is_empty() {
-        return Err(ws_err("no changes to publish", false));
-    }
-    if !status.trim().is_empty() {
+    let head_sha = if status.trim().is_empty() {
+        let head = head_commit(worktree).await?;
+        // For a change request, pushing the untouched base commit as the head
+        // would make GitHub reject the PR (422); say so before pushing.
+        if require_changes_from.is_some_and(|base| head == base.as_str()) {
+            return Err(ws_err("no changes to publish", false));
+        }
+        head
+    } else {
         run_git(Some(worktree), &["add", "-A"]).await?;
         let user_name = format!("user.name={}", author.name);
         let user_email = format!("user.email={}", author.email);
@@ -313,9 +316,9 @@ pub async fn publish_revision(
             ],
         )
         .await?;
-    }
+        head_commit(worktree).await?
+    };
 
-    let head_sha = head_commit(worktree).await?;
     let commit = CommitSha::parse(&head_sha)
         .map_err(|_| ws_err("git returned an invalid commit ID", false))?;
 
