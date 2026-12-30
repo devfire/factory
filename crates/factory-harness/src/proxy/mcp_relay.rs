@@ -135,6 +135,7 @@ pub(super) async fn build_mcp_response(
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) else {
             return dropped_response(status, &request_id);
         };
+        grant.usage.mcp_answered(&config.name, &v);
         let Some(v) = merge_json(&v, config, local_errors) else {
             return dropped_response(status, &request_id);
         };
@@ -213,7 +214,7 @@ fn sse_body(
     let preamble = (!preamble.is_empty()).then(|| Ok::<_, std::io::Error>(Bytes::from(preamble)));
     let state = (
         upstream.bytes_stream(),
-        SseFrameTransformer::new(cfg),
+        SseFrameTransformer::new(cfg).observing(Arc::clone(&grant.usage)),
         grant.usage.cancel.clone(),
         permit,
     );

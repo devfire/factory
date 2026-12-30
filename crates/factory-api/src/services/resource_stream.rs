@@ -192,7 +192,8 @@ fn matches_workflow(event: &ChangeEvent, tenant: uuid::Uuid) -> bool {
         | ChangeEvent::Resource { .. }
         | ChangeEvent::TaskReady
         | ChangeEvent::CapacityFreed
-        | ChangeEvent::TaskOutput { .. } => false,
+        | ChangeEvent::TaskOutput { .. }
+        | ChangeEvent::TraceSpans { .. } => false,
     }
 }
 
@@ -208,7 +209,8 @@ fn matches_resource(event: &ChangeEvent, tenant: uuid::Uuid, kind: ResourceKind)
         | ChangeEvent::WorkItem { .. }
         | ChangeEvent::TaskReady
         | ChangeEvent::CapacityFreed
-        | ChangeEvent::TaskOutput { .. } => false,
+        | ChangeEvent::TaskOutput { .. }
+        | ChangeEvent::TraceSpans { .. } => false,
     }
 }
 

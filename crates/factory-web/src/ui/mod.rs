@@ -10,6 +10,7 @@ mod repositories;
 mod rows;
 mod run_detail;
 mod run_start;
+mod run_trace;
 mod runs;
 mod schedules;
 mod skills;

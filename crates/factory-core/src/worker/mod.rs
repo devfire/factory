@@ -11,6 +11,7 @@ mod outcome;
 mod output;
 mod sweeper;
 mod task_exec;
+mod trace_writer;
 #[cfg(test)]
 mod verify_fix_loop_tests;
 

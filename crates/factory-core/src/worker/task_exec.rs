@@ -13,6 +13,7 @@ use super::failure_report::EffectiveCommand;
 use super::lease::LeaseHeartbeater;
 use super::live_output::LiveOutput;
 use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
+use super::trace_writer::TraceWriter;
 use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, RunStoreError, StoreError};
 use crate::ids::ExternalExecutionId;
@@ -336,12 +337,14 @@ pub(super) async fn execute_dsl_task_state(
         (FailureStage::PreFlight, Err(herr))
     } else {
         let live = LiveOutput::start(deps, claimed, attempt.id, &req.command);
+        let trace = TraceWriter::start(deps, attempt.id);
         let executed = deps
             .harness
-            .execute(req, deadline, exec_cancel, live.sink())
+            .execute(req, deadline, exec_cancel, live.sink(), trace.sink())
             .await;
         // Flushed while the attempt still holds the lease.
         live.finish().await;
+        trace.finish().await;
         // A launch/workspace failure before any side effect (e.g. a
         // transient forge error minting the publish token, #296) is
         // pre-flight: a `RequiresReconciliation` step may retry/catch it

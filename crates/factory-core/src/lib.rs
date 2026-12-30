@@ -80,4 +80,5 @@ pub mod store_error;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text;
+pub mod trace;
 pub mod worker;

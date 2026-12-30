@@ -1014,6 +1014,7 @@ fn web_state(s: &Setup) -> WebState {
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: pg.clone(),
+        trace_store: pg.clone(),
         llm_provider_store: Arc::new(FakeLlmStore),
         mcp_store: s.fake.clone(),
         mcp_oauth: Some(s.mcp_oauth.clone()),

@@ -290,7 +290,8 @@ fn queues_update(event: &ChangeEvent) -> bool {
         | ChangeEvent::Resource { .. }
         | ChangeEvent::TaskReady
         | ChangeEvent::CapacityFreed
-        | ChangeEvent::TaskOutput { .. } => false,
+        | ChangeEvent::TaskOutput { .. }
+        | ChangeEvent::TraceSpans { .. } => false,
     }
 }
 

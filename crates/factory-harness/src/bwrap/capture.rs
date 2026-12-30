@@ -1,5 +1,6 @@
 use super::live::LiveTap;
 use super::nul::{strip_nul, strip_nul_json};
+use super::omp_trace::ToolTracer;
 use super::outcome::with_grant_spend;
 use super::quota::{DiskQuotaDirs, next_check_delay, over_disk_quota, workspace_size};
 use super::session::{ProxySession, revoke_and_snapshot};
@@ -11,6 +12,7 @@ use crate::path::{TailReadOutput, read_tail_async};
 use crate::proxy::{redact_json_value, redact_secrets};
 use factory_core::error::{HarnessError, HarnessErrorKind};
 use factory_core::model::{CostUsd, HarnessCommand, MAX_ARTIFACT_BYTES, OutputSink, ProcessStream};
+use factory_core::trace::TraceSink;
 use tokio::io::AsyncRead;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -149,6 +151,7 @@ fn spawn_output_readers(
     stdout_mode: StdoutMode,
     secrets: &[String],
     output: &OutputSink,
+    trace: &TraceSink,
 ) -> (TailReaderTask, TailReaderTask) {
     let holdback = redaction_holdback(secrets);
     let tap = LiveTap::new(output, ProcessStream::Stdout, secrets);
@@ -156,13 +159,28 @@ fn spawn_output_readers(
         StdoutMode::OmpJsonStream => tap.decoding_omp(),
         StdoutMode::Raw => tap,
     };
-    let stdout = spawn_tail_reader(child.stdout.take(), max_bytes, holdback, stdout_mode, tap);
+    let tools = (stdout_mode == StdoutMode::OmpJsonStream).then(|| {
+        ToolTracer::new(
+            trace.clone(),
+            secrets,
+            MAX_OMP_LINE_PARSE_BYTES.max(max_bytes),
+        )
+    });
+    let stdout = spawn_tail_reader(
+        child.stdout.take(),
+        max_bytes,
+        holdback,
+        stdout_mode,
+        tap,
+        tools,
+    );
     let stderr = spawn_tail_reader(
         child.stderr.take(),
         max_bytes,
         holdback,
         StdoutMode::Raw,
         LiveTap::new(output, ProcessStream::Stderr, secrets),
+        None,
     );
     (stdout, stderr)
 }
@@ -179,6 +197,7 @@ pub(super) async fn run_bwrap_and_capture(
     cancel: CancellationToken,
     quota_dirs: DiskQuotaDirs<'_>,
     output: &OutputSink,
+    trace: &TraceSink,
 ) -> Result<CapturedOutput, HarnessError> {
     let workspace_dir = quota_dirs.workspace_dir;
     let out_dir = quota_dirs.out_dir;
@@ -218,6 +237,7 @@ pub(super) async fn run_bwrap_and_capture(
         stdout_mode,
         &session.redaction_secrets,
         output,
+        trace,
     );
 
     // Proxy-observed spend is carried on every failure path too, so a
@@ -237,8 +257,7 @@ pub(super) async fn run_bwrap_and_capture(
                 if let Some(task) = quota_task.take() {
                             task.abort();
                         }
-                stdout_task.abort();
-                stderr_task.abort();
+                stop_readers(stdout_task, stderr_task).await;
                 return Err(
                     revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Cancelled)).await,
                 );
@@ -248,8 +267,7 @@ pub(super) async fn run_bwrap_and_capture(
                 if let Some(task) = quota_task.take() {
                             task.abort();
                         }
-                stdout_task.abort();
-                stderr_task.abort();
+                stop_readers(stdout_task, stderr_task).await;
                 return Err(
                     revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Timeout)).await,
                 );
@@ -289,8 +307,7 @@ pub(super) async fn run_bwrap_and_capture(
                     Ok(false) => {}
                     Ok(true) => {
                         kill_and_reap(&mut child).await;
-                        stdout_task.abort();
-                        stderr_task.abort();
+                        stop_readers(stdout_task, stderr_task).await;
                         let quota_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
                             message: format!(
                                 "sandbox exceeded writable disk quota of {SANDBOX_WRITABLE_QUOTA_BYTES} bytes on /workspace or /out"
@@ -304,8 +321,7 @@ pub(super) async fn run_bwrap_and_capture(
                         // directory (a normal permission-error test) must
                         // not be reported, or retried, as a quota breach.
                         kill_and_reap(&mut child).await;
-                        stdout_task.abort();
-                        stderr_task.abort();
+                        stop_readers(stdout_task, stderr_task).await;
                         let measure_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
                             message: format!(
                                 "sandbox disk usage could not be measured: {error}"
@@ -326,8 +342,7 @@ pub(super) async fn run_bwrap_and_capture(
     let status = match status {
         Ok(status) => status,
         Err(e) => {
-            stdout_task.abort();
-            stderr_task.abort();
+            stop_readers(stdout_task, stderr_task).await;
             let wait_error = launch_err(format!("failed waiting for bwrap child: {e}"), true);
             return Err(revoked_spend_error(session, wait_error).await);
         }
@@ -374,6 +389,7 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
     holdback: usize,
     mode: StdoutMode,
     mut live: LiveTap,
+    mut tools: Option<ToolTracer>,
 ) -> TailReaderTask {
     tokio::spawn(async move {
         let Some(r) = handle else {
@@ -407,6 +423,9 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
                 let tail = read_tail_async(r, max_bytes, holdback, |chunk| {
                     parser.push(chunk);
                     live.push(chunk);
+                    if let Some(tools) = tools.as_mut() {
+                        tools.push(chunk);
+                    }
                 })
                 .await
                 .map_err(|e| launch_err(format!("failed reading harness stream: {e}"), false))?;
@@ -421,6 +440,22 @@ pub(super) fn spawn_tail_reader<R: AsyncRead + Unpin + Send + 'static>(
 }
 
 type TailReaderTask = tokio::task::JoinHandle<Result<StreamCapture, HarnessError>>;
+
+/// How long the readers of a killed child get to reach end of stream.
+const READER_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Lets the readers of a killed child finish, so the last events are seen,
+/// then aborts them. Returns once both are gone: a dropped stdout reader
+/// records its open tool calls.
+async fn stop_readers(mut stdout_task: TailReaderTask, mut stderr_task: TailReaderTask) {
+    let drain = Instant::now() + READER_DRAIN;
+    for task in [&mut stdout_task, &mut stderr_task] {
+        if tokio::time::timeout_at(drain, &mut *task).await.is_err() {
+            task.abort();
+            drop(task.await);
+        }
+    }
+}
 
 async fn join_tail_readers(
     stdout_task: TailReaderTask,
@@ -489,6 +524,7 @@ mod tests {
                 out_dir: root.path(),
             },
             &factory_core::model::OutputSink::discard(),
+            &factory_core::trace::TraceSink::discard(),
         )
         .await;
 
@@ -500,6 +536,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tool_hanging_until_the_timeout_leaves_an_aborted_span() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = super::ProxySession {
+            token_guard: None,
+            redaction_secrets: Vec::new(),
+            models_yml_path: None,
+            mcp_json_path: None,
+            mcp_config_yml_path: None,
+            proxy_socket_host_path: None,
+            scoped_providers: Vec::new(),
+            scoped_connections: Vec::new(),
+        };
+        let (trace, mut spans) = factory_core::trace::TraceSink::channel(4);
+        // The child `sleep` keeps stdout open after the kill, so the reader
+        // has to be aborted.
+        let script = r#"echo '{"type":"tool_execution_start","toolCallId":"a","toolName":"bash"}'; sleep 5; true"#;
+
+        let result = super::run_bwrap_and_capture(
+            tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .stdout(std::process::Stdio::piped()),
+            factory_core::model::OutputByteLimit::try_new(1024).unwrap(),
+            super::StdoutMode::OmpJsonStream,
+            &mut session,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+            tokio_util::sync::CancellationToken::new(),
+            super::DiskQuotaDirs {
+                workspace_dir: root.path(),
+                out_dir: root.path(),
+            },
+            &factory_core::model::OutputSink::discard(),
+            &trace,
+        )
+        .await;
+
+        assert!(matches!(
+            result.err().unwrap().kind,
+            factory_core::error::HarnessErrorKind::Timeout
+        ));
+        let span = spans.try_recv().unwrap();
+        assert_eq!(span.status, factory_core::trace::SpanStatus::Aborted);
+    }
+
+    #[tokio::test]
     async fn spawn_tail_reader_retains_bounded_tail_and_extracts_omp_summary() {
         let ok = super::spawn_tail_reader(
             Some(std::io::Cursor::new(b"hello".to_vec())),
@@ -507,6 +587,7 @@ mod tests {
             0,
             super::StdoutMode::Raw,
             no_tap(),
+            None,
         )
         .await
         .unwrap()
@@ -520,6 +601,7 @@ mod tests {
             0,
             super::StdoutMode::Raw,
             no_tap(),
+            None,
         )
         .await
         .unwrap()
@@ -557,6 +639,7 @@ mod tests {
             0,
             super::StdoutMode::OmpJsonStream,
             no_tap(),
+            None,
         )
         .await
         .unwrap()
@@ -586,6 +669,7 @@ mod tests {
             holdback,
             super::StdoutMode::Raw,
             no_tap(),
+            None,
         )
         .await
         .unwrap()

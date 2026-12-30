@@ -53,11 +53,14 @@ const indexPage = runs => layout(`${liveIndicator}
 const runPage = item => layout(`<div id="workflow">${pipeline(item)}</div>
 <section id="details" data-run-id="${item.id}">
   <div class="detail-header">${liveIndicator}</div>
-  <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a><a class="detail-tab" href="#output">Live output</a></nav>
+  <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a><a class="detail-tab" href="#output">Live output</a><a class="detail-tab" href="#trace">Trace</a></nav>
   <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form><input name="comment" aria-label="Comment"></form></section><section id="output">
     <p data-output-error hidden>Live output is unavailable. <button type="button" data-output-retry>Retry</button></p>
     <pre data-run-output></pre>
-  </section></div>
+  </section><section id="trace"><ol data-trace>
+    <li data-span-id="run" data-depth="0" data-start="1000" data-end="3000"><span class="trace-label">run</span><span class="trace-bar"></span></li>
+    <li data-span-id="attempt" data-depth="1" data-start="1000" data-end="3000"><span class="trace-label">attempt</span><span class="trace-bar"></span></li>
+  </ol></section></div>
 </section>`);
 
 const repositoriesPage = layout(`<form method="post" action="/ui/repositories">
@@ -91,7 +94,7 @@ export async function startFixtureServer(runs) {
     if (pathname.endsWith('/output') && state.refuseOutput) {
       return reply(503, 'text/plain', 'Too many open streams');
     }
-    if (pathname.endsWith('/events') || pathname.endsWith('/output')) {
+    if (pathname.endsWith('/events') || pathname.endsWith('/output') || pathname.endsWith('/spans')) {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.write('retry: 50\n\n');
       const open = streams.get(pathname) ?? new Set();

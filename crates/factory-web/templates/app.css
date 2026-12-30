@@ -1774,3 +1774,18 @@ select.form-input { appearance: none; -webkit-appearance: none; padding-right: 3
 @media (max-width: 1100px) { .form-section { grid-template-columns: 1fr; gap: 16px; } }
 @media (max-width: 640px) { .form-row { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { .form-switch input::before { transition: none; } }
+
+/* Trace waterfall */
+.trace-list { list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.trace-row { display: grid; grid-template-columns: minmax(160px, 32%) 1fr minmax(120px, 22%); gap: 10px; align-items: center; font-size: 12px; }
+.trace-label, .trace-meta { overflow-wrap: anywhere; color: var(--ink-secondary); }
+.trace-meta { color: var(--ink-muted); }
+.trace-row[data-depth="1"] .trace-label { padding-left: 12px; }
+.trace-row[data-depth="2"] .trace-label { padding-left: 24px; }
+.trace-row[data-depth="3"] .trace-label { padding-left: 36px; }
+.trace-row[data-depth="4"] .trace-label { padding-left: 48px; }
+.trace-track { position: relative; height: 10px; border-radius: var(--r-pill); background: var(--bg-bay); overflow: hidden; }
+.trace-bar { position: absolute; top: 0; bottom: 0; border-radius: var(--r-pill); background: var(--cobalt); }
+.trace-row.is-leaf .trace-bar { background: var(--violet-soft); }
+.trace-row .trace-bar.is-error, .trace-row .trace-bar.is-failed, .trace-row .trace-bar.is-aborted, .trace-row .trace-bar.is-refused, .trace-row .trace-bar.is-rejected { background: var(--rose); }
+.trace-row .trace-bar.is-cancelled { background: var(--amber); }

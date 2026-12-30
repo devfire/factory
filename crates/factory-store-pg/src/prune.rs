@@ -37,6 +37,7 @@ impl PgStore {
         in_batches(|| self.prune_webhook_deliveries(now)).await?;
         in_batches(|| self.prune_schedule_firings(now)).await?;
         in_batches(|| self.prune_task_output(now)).await?;
+        in_batches(|| self.prune_trace_spans(now)).await?;
         report.pruned_skill_blobs = self.prune_skill_blobs(batch).await?;
         Ok(())
     }

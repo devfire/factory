@@ -7,9 +7,11 @@ use std::sync::atomic::Ordering;
 
 use super::billing::{RequestEstimate, estimate_tokens};
 use super::provider::Provider;
+use super::trace::{Charged, LlmRecord};
 use super::usage::{
     EstimateChargeGuard, GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating,
 };
+use factory_core::trace::SpanStatus;
 
 /// Cap on response bytes retained (rolling tail) for usage/cost extraction.
 /// Final SSE usage chunks live at the end; streaming is never buffered whole.
@@ -359,6 +361,17 @@ struct ResponsePump {
     estimate_guard: Option<EstimateChargeGuard>,
     relayed_bytes: u64,
     truncation: TruncationState,
+    /// The trace record of a billable call.
+    record: Option<LlmRecord>,
+    end: Option<StreamEnd>,
+}
+
+/// Why the response stream stopped; unset when the client dropped it.
+#[derive(Debug, Clone, Copy)]
+enum StreamEnd {
+    Complete,
+    Broken,
+    Revoked,
 }
 
 /// Combined state of the former `saw_truncated_line` and
@@ -433,6 +446,9 @@ impl ResponsePump {
                     self.accumulated.merge(&usage_from_fragment(&self.line));
                 } else {
                     self.accumulated.merge(&usage_from_data_line(&self.line));
+                    if let Some(record) = self.record.as_mut() {
+                        record.observe_line(&self.line);
+                    }
                 }
                 self.line.clear();
             }
@@ -444,6 +460,47 @@ impl ResponsePump {
             return;
         }
         self.finished = true;
+        // Charge and record together, or neither once the grant is closed.
+        let usage = Arc::clone(&self.usage);
+        usage.settle(|| {
+            let charged = self.charge();
+            self.record.take().map(|record| {
+                let (status, error) = self.outcome(record.http_status, &record);
+                let mut record = record;
+                if record.meta.id.is_none() || record.meta.finish_reason.is_none() {
+                    record.meta.observe_body(&self.scan);
+                }
+                record.into_span(status, error, charged)
+            })
+        });
+    }
+
+    /// How the call ended, for its record.
+    fn outcome(
+        &self,
+        http_status: Option<u16>,
+        record: &LlmRecord,
+    ) -> (SpanStatus, Option<&'static str>) {
+        if http_status.is_some_and(|status| !(200..300).contains(&status)) {
+            return (SpanStatus::Error, Some("provider returned an error status"));
+        }
+        match self.end {
+            Some(StreamEnd::Complete) => (SpanStatus::Ok, None),
+            Some(StreamEnd::Broken) => (SpanStatus::Error, Some("response stream failed")),
+            // The client may hang up right after the last event.
+            Some(StreamEnd::Revoked) | None if record.meta.finish_reason.is_some() => {
+                (SpanStatus::Ok, None)
+            }
+            Some(StreamEnd::Revoked) | None => (
+                SpanStatus::Cancelled,
+                Some("response was not read to its end"),
+            ),
+        }
+    }
+
+    /// Replaces the pre-charged estimate with the real usage and returns what
+    /// was charged.
+    fn charge(&mut self) -> Charged {
         // Replace the pre-charged estimate with the real usage below.
         if let Some(guard) = self.estimate_guard.as_mut() {
             guard.refund();
@@ -457,16 +514,26 @@ impl ResponsePump {
         let mut response = self.accumulated;
         response.merge(&extract_response_usage(&self.scan));
         if !response.has_usage {
-            if let Some(estimate) = self.estimate {
-                charge_unreported(
-                    &self.usage,
+            let Some(estimate) = self.estimate else {
+                return Charged::default();
+            };
+            charge_unreported(
+                &self.usage,
+                self.provider,
+                self.model.as_deref(),
+                estimate,
+                self.relayed_bytes,
+            );
+            return Charged {
+                tokens: estimate.unreported_usage(self.relayed_bytes).into(),
+                micros: estimate_charge_micros(
                     self.provider,
                     self.model.as_deref(),
                     estimate,
                     self.relayed_bytes,
-                );
-            }
-            return;
+                ),
+                estimated: true,
+            };
         }
         add_saturating(&self.usage.input_tokens, response.tokens.input_tokens);
         add_saturating(&self.usage.output_tokens, response.tokens.output_tokens);
@@ -511,8 +578,14 @@ impl ResponsePump {
         // A dropped over-long line means even salvaged usage may be
         // incomplete, so the total is not authoritative either.
         let unpriced = response.reported_cost_micros.is_none() && pricing.is_none();
-        if !usage_is_final || unpriced || self.truncation.saw_truncated() {
+        let estimated = !usage_is_final || unpriced || self.truncation.saw_truncated();
+        if estimated {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
+        }
+        Charged {
+            tokens: billed.into(),
+            micros: cost,
+            estimated,
         }
     }
 }
@@ -546,6 +619,8 @@ pub(crate) fn charge_unreported(
     usage.cost_unknown.store(true, Ordering::SeqCst);
 }
 
+// Each argument is a distinct input of the one pump.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pump_body(
     upstream: reqwest::Response,
     usage: Arc<GrantUsage>,
@@ -554,6 +629,7 @@ pub(crate) fn pump_body(
     estimate: Option<RequestEstimate>,
     estimate_guard: Option<EstimateChargeGuard>,
     in_flight: InFlightGuard,
+    record: Option<LlmRecord>,
 ) -> Body {
     let initial = ResponsePump {
         stream: Box::pin(upstream.bytes_stream()),
@@ -569,6 +645,8 @@ pub(crate) fn pump_body(
         estimate_guard,
         relayed_bytes: 0,
         truncation: TruncationState::Clean,
+        record,
+        end: None,
     };
     let stream = futures_util::stream::unfold(initial, |mut pump| async move {
         if pump.finished {
@@ -576,6 +654,7 @@ pub(crate) fn pump_body(
         }
         tokio::select! {
             () = pump.usage.cancel.cancelled() => {
+                pump.end = Some(StreamEnd::Revoked);
                 pump.finish();
                 None
             }
@@ -596,10 +675,12 @@ pub(crate) fn pump_body(
                     Some((Ok(chunk), pump))
                 }
                 Some(Err(err)) => {
+                    pump.end = Some(StreamEnd::Broken);
                     pump.finish();
                     Some((Err(err), pump))
                 }
                 None => {
+                    pump.end = Some(StreamEnd::Complete);
                     pump.finish();
                     None
                 }

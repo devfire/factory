@@ -4,6 +4,7 @@ mod lists;
 mod output;
 mod resources;
 mod run_events;
+mod spans;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod test_support;
@@ -29,6 +30,7 @@ pub use resources::{
     stream_workflow_runs,
 };
 pub use run_events::{SseEventsQuery, stream_run_events};
+pub use spans::stream_run_spans;
 pub use work_items::{stream_work_item, stream_work_items};
 
 /// The browser session a stream is bound to.

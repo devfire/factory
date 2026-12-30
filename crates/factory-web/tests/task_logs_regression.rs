@@ -121,7 +121,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
             run_id,
             task_id,
             logical_path: RelativeArtifactPath::parse(&format!(
-                "logs/Implement-{task_id}-stdout.jsonl"
+                "logs/Implement-{task_id}-attempt-1-stdout.jsonl"
             ))
             .unwrap(),
             content_type: "application/x-ndjson".to_owned(),
@@ -159,6 +159,7 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         forge_issues: None,
         webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
         skill_store: lazy_pg.clone(),
+        trace_store: lazy_pg.clone(),
         llm_provider_store: lazy_pg.clone(),
         mcp_store: lazy_pg,
         mcp_oauth: None,

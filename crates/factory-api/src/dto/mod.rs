@@ -15,6 +15,7 @@ mod schedules;
 mod schema;
 mod skills;
 mod task_logs;
+mod traces;
 pub mod webhooks;
 mod work_items;
 mod workflows;
@@ -91,6 +92,12 @@ pub use schedules::{
 pub use skills::{
     CreateSkillApiRequest, ParseSkillApiRequest, ParsedSkillResponse, PatchSkillApiRequest,
     SkillListResponse, SkillResponse,
+};
+pub use traces::{
+    AttemptTraceResponse, ModelTotalResponse, PromptRevisionResponse, PutTraceSettingsRequest,
+    RUN_SPAN_EVENT, SpanDetailDto, SpanListResponse, SpanResponse, SpanSourceDto, SpanStatusDto,
+    TokenCountsDto, TraceNodeKindDto, TraceNodeResponse, TraceResponse, TraceRevisionsResponse,
+    TraceSettingsResponse, TraceSkillResponse, TraceTotalsResponse,
 };
 pub use webhooks::{WebhookAckResponse, WebhookOutcomeDto};
 pub(crate) use work_items::validate_work_item_text;

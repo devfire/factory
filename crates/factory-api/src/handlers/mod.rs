@@ -20,6 +20,7 @@ pub mod schedules;
 pub mod skills;
 pub mod streams;
 pub mod task_logs;
+pub mod traces;
 pub mod webhooks_github;
 pub mod work_items;
 pub mod workflow_revisions;

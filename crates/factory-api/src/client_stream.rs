@@ -109,16 +109,16 @@ impl SseParser {
 }
 
 /// One event stream over HTTP, reopened when the connection drops.
-struct SseConnection<'a> {
+pub(crate) struct SseConnection<'a> {
     client: &'a FactoryClient,
-    url: Url,
-    response: Option<Response>,
+    pub(crate) url: Url,
+    pub(crate) response: Option<Response>,
     parser: SseParser,
     failures: u32,
 }
 
 impl<'a> SseConnection<'a> {
-    async fn open(client: &'a FactoryClient, url: Url) -> Result<Self, ClientError> {
+    pub(crate) async fn open(client: &'a FactoryClient, url: Url) -> Result<Self, ClientError> {
         let mut connection = Self {
             client,
             url,
@@ -131,7 +131,7 @@ impl<'a> SseConnection<'a> {
     }
 
     /// The next `(event, data)` frame.
-    async fn frame(&mut self) -> Result<(String, String), ClientError> {
+    pub(crate) async fn frame(&mut self) -> Result<(String, String), ClientError> {
         loop {
             if self.response.is_none() {
                 self.connect().await?;

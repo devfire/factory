@@ -19,6 +19,7 @@ use super::common::{
     require_csrf, tenant_switcher,
 };
 use super::rows::{EventRow, StepRow, TaskRow};
+use super::run_trace::{self, TraceView};
 use super::runs::load_run_events;
 use super::task_logs::{MAX_UI_ARTIFACT_PREVIEW_BYTES, build_artifact_preview};
 use super::workflow::Pipeline;
@@ -71,6 +72,7 @@ struct RunTemplate {
     approval_workflow_yaml: String,
     steps: Vec<StepRow>,
     events: Vec<EventRow>,
+    trace: Option<TraceView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,6 +269,7 @@ pub async fn run_detail(
     // Cancellation is gated by the same run access in the store; the
     // button is only offered while the run can still be cancelled.
     let can_cancel = can_decide && !run.status.is_terminal();
+    let trace = run_trace::load(&state, &auth, id).await;
     render_html(&RunTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
@@ -298,6 +301,7 @@ pub async fn run_detail(
             .skip(events_window_start)
             .map(|event| EventRow::from(&event))
             .collect(),
+        trace,
     })
 }
 

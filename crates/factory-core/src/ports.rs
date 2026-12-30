@@ -131,6 +131,7 @@ pub trait HarnessRunner: Send + Sync + 'static {
         deadline: Instant,
         cancel: CancellationToken,
         output: OutputSink,
+        trace: crate::trace::TraceSink,
     ) -> Result<TaskOutcome, HarnessError>;
 }
 

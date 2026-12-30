@@ -195,6 +195,7 @@
     }
     // Deferred: a drawer is opened just after its first section is chosen.
     queueMicrotask(syncOutput);
+    queueMicrotask(syncTrace);
     const step = root.querySelector('#step');
     if (step) step.hidden = !stage;
     const empty = root.querySelector('#stepEmpty');
@@ -965,6 +966,122 @@
     if (atEnd) pre.scrollTop = pre.scrollHeight;
   }
 
+  // ---------- Trace waterfall ----------
+  // The page renders the run's structure; `/ui/runs/{id}/spans` streams its
+  // model, tool, MCP and git spans, followed only while the tab is showing.
+  // Span names come from providers, servers and agents: text nodes only.
+  let traceSource = null;
+  const newTrace = runId => ({ runId, spans: [], seq: 0, done: false, failed: false });
+  let trace = newTrace(null);
+
+  function spanLabel(span) {
+    const detail = span.detail;
+    if (detail.kind === 'llm') return `llm ${detail.provider}/${detail.model ?? detail.response_model ?? '?'}`;
+    if (detail.kind === 'tool') return `tool ${detail.name}`;
+    if (detail.kind === 'mcp') return ['mcp', detail.server, detail.method, detail.tool].filter(Boolean).join(' ');
+    return `git ${detail.operation}`;
+  }
+
+  function spanRow(list, span) {
+    const parent = list.querySelector(`[data-span-id="${CSS.escape(span.parent_span_id)}"]`);
+    const depth = parent ? Number(parent.dataset.depth) + 1 : 0;
+    const start = Date.parse(span.started_at);
+    const row = element('li', 'trace-row is-leaf');
+    row.dataset.spanId = span.span_id;
+    row.dataset.depth = String(depth);
+    row.dataset.start = String(start);
+    row.dataset.end = String(start + span.duration_ms);
+    const track = element('span', 'trace-track');
+    track.append(element('span', `trace-bar is-${span.status}`));
+    const cost = span.detail.kind === 'llm' ? ` $${(span.detail.cost_micros / 1e6).toFixed(4)}` : '';
+    const error = span.error ? ` · ${span.error}` : '';
+    row.append(
+      element('span', 'trace-label', spanLabel(span)),
+      track,
+      element('span', 'trace-meta', `${span.status} ${span.duration_ms} ms${cost}${error}`));
+    // After the parent's last descendant, so spans stay in arrival order.
+    let next = parent?.nextElementSibling ?? null;
+    while (next && Number(next.dataset.depth) >= depth) next = next.nextElementSibling;
+    list.insertBefore(row, next);
+  }
+
+  // Bars are placed on the run's own time axis; an open span runs to its end.
+  function layoutTrace(list) {
+    const rows = [...list.children];
+    const first = Math.min(...rows.map(row => Number(row.dataset.start)));
+    const last = Math.max(...rows.map(row => Number(row.dataset.end || row.dataset.start)));
+    const total = Math.max(1, last - first);
+    for (const row of rows) {
+      const start = Number(row.dataset.start);
+      const end = row.dataset.end ? Number(row.dataset.end) : last;
+      const bar = row.querySelector('.trace-bar');
+      bar.style.left = `${Math.min(99.5, (start - first) / total * 100)}%`;
+      bar.style.width = `${Math.max(0.5, (end - start) / total * 100)}%`;
+    }
+  }
+
+  function syncTrace() {
+    const root = drawer?.open ? drawer : document.getElementById('details');
+    const list = root?.querySelector('[data-trace]');
+    const runId = drawer?.open ? drawerRunId : root?.dataset.runId;
+    if (!list || !runId || list.closest('#trace').hidden) {
+      traceSource?.close();
+      traceSource = null;
+      return;
+    }
+    if (trace.runId !== runId) {
+      traceSource?.close();
+      traceSource = null;
+      trace = newTrace(runId);
+    }
+    const target = trace;
+    // A swapped-in page has the structure only: put the spans back.
+    if (list.querySelectorAll('.is-leaf').length !== target.spans.length) {
+      for (const row of list.querySelectorAll('.is-leaf')) row.remove();
+      for (const span of target.spans) spanRow(list, span);
+    }
+    layoutTrace(list);
+    showTraceFailure(target.failed);
+    if (traceSource && traceSource.readyState !== EventSource.CLOSED) return;
+    if (target.done) return;
+    const source = new EventSource(`/ui/runs/${runId}/spans?after_seq=${target.seq}`);
+    traceSource = source;
+    source.onopen = () => {
+      target.failed = false;
+      showTraceFailure(false);
+    };
+    source.onerror = () => {
+      if (target !== trace || source.readyState !== EventSource.CLOSED) return;
+      target.failed = true;
+      showTraceFailure(true);
+    };
+    source.addEventListener('span', event => appendSpan(target, JSON.parse(event.data)));
+    source.addEventListener('done', () => {
+      target.done = true;
+      source.close();
+    });
+  }
+
+  function showTraceFailure(failed) {
+    const root = drawer?.open ? drawer : document;
+    const notice = root.querySelector('[data-trace-error]');
+    if (notice) notice.hidden = !failed;
+  }
+
+  document.addEventListener('click', event => {
+    if (event.target.closest?.('[data-trace-retry]')) syncTrace();
+  });
+
+  function appendSpan(target, span) {
+    if (target !== trace || span.seq <= target.seq) return;
+    target.seq = span.seq;
+    target.spans.push(span);
+    const list = (drawer?.open ? drawer : document).querySelector('[data-trace]');
+    if (!list) return;
+    spanRow(list, span);
+    layoutTrace(list);
+  }
+
   // ---------- Workflows index live updates ----------
   // `/ui/workflows/events` pushes saved-workflow snapshots; rebuild the
   // table/KPIs from text nodes only (snapshot strings are data, never
@@ -1263,6 +1380,7 @@
     drawerRunId = null;
     drawer.replaceChildren();
     queueMicrotask(syncOutput);
+    queueMicrotask(syncTrace);
     watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
   });
   // Select one run at a time. A slower, earlier response must never replace a newer selection.
