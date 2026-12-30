@@ -403,7 +403,7 @@ fn acquire_grant_slot(grant: &Grant) -> Result<InFlightGuard, Response<Body>> {
     // cost charged for finished responses so far. `>=` (not
     // `>`): a request arriving exactly at budget is refused, and a zero
     // budget is *no* budget (fail closed), never unlimited.
-    if grant.usage.snapshot().known_cost_usd >= grant.budget_usd {
+    if grant.usage.settled_cost_usd() >= grant.budget_usd {
         return Err(error_response(
             StatusCode::FORBIDDEN,
             "run budget exceeded (proxy-known cost)",

@@ -669,3 +669,97 @@ async fn request_cancelled_before_headers_still_charges_estimate() {
     assert!(snap.known_cost_usd.as_micros() >= 1_400_000, "{snap:?}");
     assert!(!snap.cost_authoritative, "{snap:?}");
 }
+
+#[tokio::test]
+async fn in_flight_estimate_does_not_refuse_parallel_request_under_budget() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{}")
+                .set_delay(Duration::from_secs(30)),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": { "input_tokens": 100, "output_tokens": 10 }
+        })))
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(1),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let socket_path = socket.path().to_path_buf();
+    let first = tokio::spawn(async move {
+        socket_request(
+            &socket_path,
+            "POST",
+            "/openai/v1/chat/completions",
+            r#"{"model":"gpt-5.2","messages":[],"max_tokens":100000}"#,
+            &[],
+        )
+        .await
+    });
+    // Wait until the first request (100k output tokens @ $14/MTok = $1.40
+    // reserved, above the $1 budget) reaches the upstream.
+    for _ in 0..200 {
+        if !upstream
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While the first request is still pending, a second small request must
+    // be admitted (200 OK, not 403), because settled spend is still $0.
+    let (second_status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2","max_output_tokens":100}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(second_status, StatusCode::OK);
+
+    // The live snapshot still includes the pending reservation on top of
+    // settled spend, and revoking keeps the cancelled call's estimate.
+    let mid_snap = guard.usage_snapshot();
+    assert!(
+        mid_snap.known_cost_usd.as_micros() >= 1_400_000,
+        "{mid_snap:?}"
+    );
+    assert!(!mid_snap.cost_authoritative, "{mid_snap:?}");
+
+    let usage = guard.revoke();
+    let _result = first.await;
+    let final_snap = usage.snapshot();
+    assert!(
+        final_snap.known_cost_usd.as_micros() >= 1_400_000,
+        "{final_snap:?}"
+    );
+    assert!(!final_snap.cost_authoritative, "{final_snap:?}");
+}

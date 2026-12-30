@@ -67,14 +67,23 @@ pub(crate) struct GrantUsage {
     pub(crate) requests: AtomicU64,
     pub(crate) in_flight: AtomicU64,
     pub(crate) reported_cost_micros: AtomicU64,
-    /// USD spend charged to the grant in micro-USD: provider-reported cost
-    /// where the provider returns it, else priced from token usage (see
-    /// `PRICING_TABLE`), else a conservative estimate. This is the floor the
-    /// harness trusts for `TaskOutcome.cost_usd`.
+    /// Settled USD spend charged to the grant in micro-USD: provider-reported
+    /// cost where the provider returns it, else priced from token usage (see
+    /// `PRICING_TABLE`), else a conservative estimate for finished/aborted
+    /// calls. Admission checks this settled total so in-flight worst-case
+    /// reservations do not refuse parallel requests.
     pub(crate) known_cost_micros: AtomicU64,
-    /// Known cost split per provider, parallel to [`Provider::ALL`]
+    /// Settled known cost split per provider, parallel to [`Provider::ALL`]
     /// (issue #52 Phase 2: debited per tenant connection at finalization).
     pub(crate) known_cost_micros_by_provider: [AtomicU64; 5],
+    /// Worst-case estimates reserved for currently in-flight requests
+    /// (owned by live [`EstimateChargeGuard`]s). Excluded from admission
+    /// budget checks and added into [`GrantUsage::snapshot`] so final cost
+    /// reconciliation never drops an unsettled in-flight call.
+    pub(crate) reserved_cost_micros: AtomicU64,
+    /// In-flight reserved estimates split per provider, parallel to
+    /// [`Provider::ALL`].
+    pub(crate) reserved_cost_micros_by_provider: [AtomicU64; 5],
     /// Some response lacked final usage or a known price, so
     /// `known_cost_micros` includes an estimate.
     pub(crate) cost_unknown: AtomicBool,
@@ -106,6 +115,8 @@ impl GrantUsage {
             reported_cost_micros: AtomicU64::new(0),
             known_cost_micros: AtomicU64::new(0),
             known_cost_micros_by_provider: std::array::from_fn(|_| AtomicU64::new(0)),
+            reserved_cost_micros: AtomicU64::new(0),
+            reserved_cost_micros_by_provider: std::array::from_fn(|_| AtomicU64::new(0)),
             cost_unknown: AtomicBool::new(false),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
@@ -209,8 +220,38 @@ pub(crate) fn add_saturating(counter: &AtomicU64, delta: u64) {
     }
 }
 
+/// Saturating counter decrement: never wraps below zero.
+fn sub_saturating(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_sub(delta);
+        if next == current {
+            return;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn micros_to_cost(v: u64) -> CostUsd {
+    CostUsd::try_from_micros(i64::try_from(v).unwrap_or(i64::MAX)).unwrap_or(CostUsd::ZERO)
+}
+
 impl GrantUsage {
-    /// Charges `micros` to the grant and to `provider`'s share of it.
+    /// Settled USD spend (finished and aborted calls only, excluding
+    /// in-flight estimate reservations). Used for admission-time budget
+    /// checks so parallel requests are not refused by worst-case estimates
+    /// of calls still in flight.
+    pub(crate) fn settled_cost_usd(&self) -> CostUsd {
+        micros_to_cost(self.known_cost_micros.load(Ordering::SeqCst))
+    }
+
+    /// Charges `micros` to the grant's settled spend and to `provider`'s share.
     pub(crate) fn charge(&self, provider: Provider, micros: u64) {
         add_saturating(&self.known_cost_micros, micros);
         if let Some(counter) = self.known_cost_micros_by_provider.get(provider.idx()) {
@@ -218,52 +259,55 @@ impl GrantUsage {
         }
     }
 
-    /// Reverses a previous [`GrantUsage::charge`]: saturating CAS
-    /// subtraction, never below zero. Used to refund an estimate guard
-    /// when the request certainly never reached the provider, or to
-    /// replace it with the real usage once known.
-    pub(crate) fn refund(&self, provider: Provider, micros: u64) {
-        fn sub(counter: &AtomicU64, delta: u64) {
-            if delta == 0 {
-                return;
-            }
-            let mut current = counter.load(Ordering::SeqCst);
-            loop {
-                let next = current.saturating_sub(delta);
-                if next == current {
-                    return;
-                }
-                match counter.compare_exchange_weak(
-                    current,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => return,
-                    Err(observed) => current = observed,
-                }
-            }
-        }
-        sub(&self.known_cost_micros, micros);
-        if let Some(counter) = self.known_cost_micros_by_provider.get(provider.idx()) {
-            sub(counter, micros);
+    /// Reserves `micros` for an in-flight request without counting it as
+    /// settled spend during admission.
+    pub(crate) fn reserve(&self, provider: Provider, micros: u64) {
+        add_saturating(&self.reserved_cost_micros, micros);
+        if let Some(counter) = self.reserved_cost_micros_by_provider.get(provider.idx()) {
+            add_saturating(counter, micros);
         }
     }
 
+    /// Releases a previous [`GrantUsage::reserve`] when the request is
+    /// refunded or replaced by real usage.
+    pub(crate) fn release_reservation(&self, provider: Provider, micros: u64) {
+        sub_saturating(&self.reserved_cost_micros, micros);
+        if let Some(counter) = self.reserved_cost_micros_by_provider.get(provider.idx()) {
+            sub_saturating(counter, micros);
+        }
+    }
+
+    /// Promotes an in-flight reservation into settled spend (e.g. when a
+    /// request ends before headers). Charges settled spend before releasing
+    /// the reservation so a concurrent [`GrantUsage::snapshot`] never dips.
+    pub(crate) fn settle_reservation(&self, provider: Provider, micros: u64) {
+        self.charge(provider, micros);
+        self.release_reservation(provider, micros);
+    }
+
     pub(crate) fn snapshot(&self) -> GrantUsageSnapshot {
-        let micros = |v: u64| {
-            CostUsd::try_from_micros(i64::try_from(v).unwrap_or(i64::MAX)).unwrap_or(CostUsd::ZERO)
-        };
-        let known = self.known_cost_micros.load(Ordering::SeqCst);
+        let reserved = self.reserved_cost_micros.load(Ordering::SeqCst);
+        let known = self
+            .known_cost_micros
+            .load(Ordering::SeqCst)
+            .saturating_add(reserved);
+        let known_cost_by_provider = std::array::from_fn(|idx| {
+            let settled = self
+                .known_cost_micros_by_provider
+                .get(idx)
+                .map_or(0, |counter| counter.load(Ordering::SeqCst));
+            let in_flight_reserved = self
+                .reserved_cost_micros_by_provider
+                .get(idx)
+                .map_or(0, |counter| counter.load(Ordering::SeqCst));
+            micros_to_cost(settled.saturating_add(in_flight_reserved))
+        });
         GrantUsageSnapshot {
             requests: self.requests.load(Ordering::SeqCst),
             in_flight: self.in_flight.load(Ordering::SeqCst),
-            reported_cost_usd: micros(self.reported_cost_micros.load(Ordering::SeqCst)),
-            known_cost_usd: micros(known),
-            known_cost_by_provider: self
-                .known_cost_micros_by_provider
-                .each_ref()
-                .map(|counter| micros(counter.load(Ordering::SeqCst))),
+            reported_cost_usd: micros_to_cost(self.reported_cost_micros.load(Ordering::SeqCst)),
+            known_cost_usd: micros_to_cost(known),
+            known_cost_by_provider,
             mcp_requests: self.mcp_requests.load(Ordering::SeqCst),
             mcp_auth_failures: self.mcp_auth_failures.load(Ordering::SeqCst),
             tokens: TokenUsage {
@@ -273,7 +317,7 @@ impl GrantUsage {
                 cache_write_tokens: self.cache_write_tokens.load(Ordering::SeqCst),
                 reasoning_tokens: self.reasoning_tokens.load(Ordering::SeqCst),
             },
-            cost_authoritative: !self.cost_unknown.load(Ordering::SeqCst),
+            cost_authoritative: !self.cost_unknown.load(Ordering::SeqCst) && reserved == 0,
         }
     }
 }
@@ -317,7 +361,7 @@ pub(crate) struct EstimateChargeGuard {
 impl EstimateChargeGuard {
     pub(crate) fn charge(usage: &Arc<GrantUsage>, provider: Provider, micros: u64) -> Option<Self> {
         (micros > 0).then(|| {
-            usage.charge(provider, micros);
+            usage.reserve(provider, micros);
             Self {
                 usage: Arc::clone(usage),
                 provider,
@@ -327,26 +371,27 @@ impl EstimateChargeGuard {
         })
     }
 
-    /// What is still charged for this request.
+    /// What is still reserved for this request.
     pub(crate) const fn standing_micros(&self) -> u64 {
         if self.armed { self.micros } else { 0 }
     }
 
     pub(crate) fn refund(&mut self) {
         if self.armed {
-            self.usage.refund(self.provider, self.micros);
+            self.usage.release_reservation(self.provider, self.micros);
             self.armed = false;
         }
     }
 }
 
 impl Drop for EstimateChargeGuard {
-    /// An armed guard dropped without a refund means the charge stands
-    /// as an estimate (the request ended without real usage, possibly
-    /// by the future being aborted before any branch ran): the cost
-    /// must not be treated as authoritative.
+    /// An armed guard dropped without a refund means the request ended
+    /// without real usage (client disconnect, revocation, timeout):
+    /// promote the reservation into settled spend and mark the total
+    /// non-authoritative.
     fn drop(&mut self) {
         if self.armed {
+            self.usage.settle_reservation(self.provider, self.micros);
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
         }
     }
