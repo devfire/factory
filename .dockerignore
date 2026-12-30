@@ -3,3 +3,4 @@ target
 .env
 .serena
 *.log
+secret-keys.env

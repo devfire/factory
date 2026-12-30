@@ -1,3 +1,4 @@
 /target
 .env
 *.snap.new
+/secret-keys.env

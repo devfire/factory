@@ -2,7 +2,7 @@
 
 Run after the last edit, cheapest covering checks first; use the full CI gate for shared contracts or cross-crate changes.
 
-1. Canonical lint: `cargo clippy --workspace --all-targets -- -D warnings` (`mem:conventions`). Commits also pass `.githooks/pre-commit` (`-W clippy::pedantic -D warnings`, stricter than CI) unless `--no-verify` is used.
+1. Canonical lint: `cargo clippy --workspace --all-targets -- -W clippy::pedantic -D warnings` (`mem:conventions`) — the same command CI runs and `.githooks/pre-commit` enforces (unless `--no-verify` is used).
 2. Run the canonical no-DB CI commands in `mem:suggested_commands`, plus the changed crate's tests and tests of affected callers. Behavior/output changes also require caller assertions to be updated and run.
 3. For API specification changes, run `cargo test -p factory-api --test contract openapi_yaml_snapshot_matches_generated_spec`, `conformance_sweep`, and `api/spectral.yaml` lint; regenerate `api/openapi.yaml` only intentionally with `UPDATE_OPENAPI=1 cargo test -p factory-api --test contract`.
 4. Full `cargo test --workspace` with PostgreSQL at `DATABASE_URL` when persistence, shared ports, identity/tenancy, or cross-crate behavior changed.

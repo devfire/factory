@@ -42,7 +42,7 @@ services:
     command:
       - |
         cd /certs
-        [ -s tls.crt ] && exit 0
+        [ -s tls.crt ] && openssl x509 -checkend 86400 -noout -in tls.crt >/dev/null 2>&1 && exit 0
         openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj '/CN=factory demo CA' \
           -keyout ca.key -out ca.crt
         openssl req -newkey rsa:2048 -nodes -subj /CN=collector -keyout tls.key -out tls.csr

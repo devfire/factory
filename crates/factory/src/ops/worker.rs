@@ -399,6 +399,31 @@ mod tests {
     }
 
     #[test]
+    fn compose_passes_otlp_ca_cert_and_overridable_flags() {
+        // The README documents FACTORY_OTLP_CA_CERT for the worker; Compose
+        // must forward it (empty = unset). The two booleans default to true
+        // but honor the shell/.env value instead of fixing it.
+        let compose = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker-compose.yml"),
+        )
+        .expect("read docker-compose.yml");
+        assert!(
+            compose.contains("FACTORY_OTLP_CA_CERT: \"${FACTORY_OTLP_CA_CERT:-}\""),
+            "docker-compose.yml must pass FACTORY_OTLP_CA_CERT through"
+        );
+        assert!(
+            compose.contains("FACTORY_LOCAL_LOGIN: \"${FACTORY_LOCAL_LOGIN:-true}\""),
+            "docker-compose.yml must let FACTORY_LOCAL_LOGIN be overridden"
+        );
+        assert!(
+            compose.contains(
+                "FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED: \"${FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED:-true}\""
+            ),
+            "docker-compose.yml must let FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED be overridden"
+        );
+    }
+
+    #[test]
     fn global_llm_trusted_defaults_only_for_loopback_dev() {
         // Unset: loopback dev trusts env keys, standalone worker does not.
         assert!(resolve_global_llm_trusted(None, true));

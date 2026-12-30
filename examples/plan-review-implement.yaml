@@ -264,5 +264,8 @@ states:
     action:
       kind: git_publish
       network: enabled
+      change_request_base: main
+      change_request_title: "Implement: {{work_item.title}}"
+      change_request_body: "Implemented by Factory from {{work_item.url}}."
     idempotency: requires_reconciliation
     end: true

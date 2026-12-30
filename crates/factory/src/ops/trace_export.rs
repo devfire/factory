@@ -44,9 +44,12 @@ impl TraceExport {
             .transpose()
             .context("invalid FACTORY_OTLP_PRIVATE_ALLOWLIST")?
             .unwrap_or_default();
+        // Compose passes an empty FACTORY_OTLP_CA_CERT when the operator did
+        // not set one; an empty path is the same as unset (no extra CAs).
         let ca_cert_pem = options
             .ca_cert
             .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
             .map(|path| {
                 std::fs::read(path)
                     .with_context(|| format!("cannot read FACTORY_OTLP_CA_CERT {}", path.display()))

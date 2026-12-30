@@ -25,7 +25,7 @@
 - Examples: `examples/walking-skeleton.yaml`, `examples/plan-review-loop.yaml`, `examples/plan-review-implement.yaml` — harness workflows must declare `default_max_output_bytes`.
 
 ## Dev
-- Canonical CI lint: `cargo clippy --workspace --all-targets -- -D warnings`.
+- Canonical CI lint: `cargo clippy --workspace --all-targets -- -W clippy::pedantic -D warnings`.
 - Canonical no-DB CI tests:
 ```bash
 cargo test -p factory-dsl -p factory-core -p factory-harness

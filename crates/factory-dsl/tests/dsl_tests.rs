@@ -1,8 +1,49 @@
 use factory_dsl::{
-    ChoiceCondition, DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, canonical_json, canonical_sha256,
-    eval_choice, eval_condition, parse_and_validate, parse_and_validate_existing,
+    ChoiceCondition, DslError, MAX_WORKFLOW_YAML_BYTES, StateDef, TaskAction, canonical_json,
+    canonical_sha256, eval_choice, eval_condition, parse_and_validate, parse_and_validate_existing,
     parse_and_validate_reader, parse_str,
 };
+
+#[test]
+fn bundled_plan_review_implement_example_opens_a_pull_request() {
+    // The README's main workflow ends in a pull request; that only happens
+    // when Publish sets change_request_base/title/body (all three together).
+    let yaml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/plan-review-implement.yaml"),
+    )
+    .expect("read examples/plan-review-implement.yaml");
+    let workflow = parse_str(&yaml).expect("example workflow parses and validates");
+    let StateDef::Task(publish) = workflow
+        .states
+        .get("Publish")
+        .expect("example has a Publish state")
+    else {
+        panic!("Publish must be a task state");
+    };
+    let TaskAction::GitPublish(action) = &publish.action else {
+        panic!("Publish must be a git_publish task");
+    };
+    assert_eq!(
+        action.change_request_base.as_deref(),
+        Some("main"),
+        "Publish must name a base branch so a pull request is opened"
+    );
+    assert!(
+        action
+            .change_request_title
+            .as_ref()
+            .is_some_and(|title| !title.trim().is_empty()),
+        "Publish must set a change-request title"
+    );
+    assert!(
+        action
+            .change_request_body
+            .as_ref()
+            .is_some_and(|body| !body.trim().is_empty()),
+        "Publish must set a change-request body"
+    );
+}
 use serde_json::json;
 use std::fmt::Write as _;
 
