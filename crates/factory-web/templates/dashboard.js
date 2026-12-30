@@ -253,6 +253,21 @@
     const summary = node.dataset.key ?? (node.querySelector('summary')?.textContent.trim().replace(/\s+/g, ' ') || '');
     return `${panel?.dataset.step ?? ''}::${summary}`;
   }
+  function needsValueMatch(el) {
+    if (!el) return false;
+    if (el.tagName === 'BUTTON') return true;
+    if (el.tagName === 'INPUT') {
+      const type = (el.type || '').toLowerCase();
+      return type === 'radio' || type === 'checkbox' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image';
+    }
+    return false;
+  }
+  function isSubmitControl(el) {
+    if (!el) return false;
+    const type = (el.type || '').toLowerCase();
+    return (el.tagName === 'BUTTON' && type === 'submit')
+      || (el.tagName === 'INPUT' && (type === 'submit' || type === 'image'));
+  }
   function captureSwapState(roots) {
     const open = new Set();
     for (const root of roots) if (root) for (const node of root.querySelectorAll('details[open]')) open.add(detailsKey(node));
@@ -260,7 +275,12 @@
     let focus = null;
     if (active && roots.some(root => root?.contains(active))) {
       focus = {
-        id: active.id || null, name: active.name || null, href: active.getAttribute?.('href') || null,
+        id: active.id || null,
+        tag: active.tagName || null,
+        type: (active.type || '').toLowerCase() || null,
+        name: active.name || null,
+        value: needsValueMatch(active) ? (active.value ?? '') : null,
+        href: active.getAttribute?.('href') || null,
         details: active.closest?.('details') ? detailsKey(active.closest('details')) : null,
         summary: active.tagName === 'SUMMARY',
         start: active.selectionStart ?? null, end: active.selectionEnd ?? null,
@@ -275,15 +295,31 @@
     }
     const { focus } = state;
     if (!focus) return;
-    const find = sel => roots.filter(Boolean).map(root => root.querySelector(sel)).find(Boolean);
+    const liveRoots = roots.filter(Boolean);
+    const find = sel => liveRoots.map(root => root.querySelector(sel)).find(Boolean);
+    const findAll = sel => liveRoots.flatMap(root => [...root.querySelectorAll(sel)]);
     let el = focus.id ? find(`#${CSS.escape(focus.id)}`) : null;
-    if (!el && focus.name) el = find(`[name="${CSS.escape(focus.name)}"]`);
+    if (!el && focus.name) {
+      const matches = findAll(`[name="${CSS.escape(focus.name)}"]`).filter(candidate => {
+        if (focus.tag && candidate.tagName !== focus.tag) return false;
+        if (focus.type && (candidate.type || '').toLowerCase() !== focus.type) return false;
+        if (focus.value !== null && (candidate.value ?? '') !== focus.value) return false;
+        return true;
+      });
+      if (matches.length === 1 || (matches.length > 1 && !isSubmitControl(matches[0]))) {
+        el = matches[0];
+      }
+    }
     if (!el && focus.href) el = find(`[href="${CSS.escape(focus.href)}"]`);
     if (!el && focus.details) {
-      const node = roots.filter(Boolean).flatMap(root => [...root.querySelectorAll('details')]).find(n => detailsKey(n) === focus.details);
+      const node = liveRoots.flatMap(root => [...root.querySelectorAll('details')]).find(n => detailsKey(n) === focus.details);
       el = focus.summary ? node?.querySelector('summary') : node;
     }
     if (!el) return;
+    // Never move focus onto a submit control without an exact match (#375).
+    if (isSubmitControl(el) && (!focus.id || el.id !== focus.id) && (focus.value === null || (el.value ?? '') !== focus.value)) {
+      return;
+    }
     el.focus({ preventScroll: true });
     if (focus.start != null && 'setSelectionRange' in el) { try { el.setSelectionRange(focus.start, focus.end); } catch { /* not a text control */ } }
   }

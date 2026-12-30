@@ -196,6 +196,34 @@ test('#330 §1 a live update keeps focus, caret and open sections', async t => {
   assert.equal(await page.evaluate('document.activeElement.selectionStart'), 5);
 });
 
+test('#375 a live update keeps focus on Reject instead of moving it to Approve', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#approval`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await page.evaluate("document.querySelector('#details button[name=\"decision\"][value=\"reject\"]').focus()");
+  assert.equal(await page.evaluate('document.activeElement.value'), 'reject');
+
+  server.state.runs = [run(FIRST, 'completed')];
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#workflow .status-pill.status-completed')");
+
+  assert.equal(await page.evaluate('document.activeElement.tagName'), 'BUTTON');
+  assert.equal(await page.evaluate('document.activeElement.value'), 'reject');
+});
+
+test('#375 a live update does not move focus to Approve when Reject disappears', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#approval`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await page.evaluate("document.querySelector('#details button[name=\"decision\"][value=\"reject\"]').focus()");
+
+  server.state.hideReject = true;
+  server.state.runs = [run(FIRST, 'completed')];
+  server.send(`/ui/runs/${FIRST}/events`, 'change', {});
+  await page.waitFor("document.querySelector('#workflow .status-pill.status-completed')");
+
+  assert.notEqual(await page.evaluate('document.activeElement?.value'), 'approve');
+  assert.notEqual(await page.evaluate('document.activeElement?.type'), 'submit');
+});
+
 test('#330 §9 a page opened with no runs loads the first run when it appears', async t => {
   const { server, page } = await open(t, '/ui', []);
   await subscribed(server, '/ui/events');

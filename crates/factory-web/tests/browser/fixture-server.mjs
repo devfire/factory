@@ -50,11 +50,11 @@ const indexPage = runs => layout(`${liveIndicator}
 </tbody></table>
 <dialog class="detail-screen"></dialog>`);
 
-const runPage = item => layout(`<div id="workflow">${pipeline(item)}</div>
+const runPage = (item, hideReject = false) => layout(`<div id="workflow">${pipeline(item)}</div>
 <section id="details" data-run-id="${item.id}">
   <div class="detail-header">${liveIndicator}</div>
   <nav class="detail-tabs"><a class="detail-tab" href="#plan">Plan</a><a class="detail-tab" href="#output">Live output</a><a class="detail-tab" href="#trace">Trace</a></nav>
-  <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form><input name="comment" aria-label="Comment"></form></section><section id="output">
+  <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form><input name="comment" aria-label="Comment"><button type="submit" name="decision" value="approve">Approve</button>${hideReject ? '' : '<button type="submit" name="decision" value="reject">Reject</button>'}</form></section><section id="output">
     <p data-output-error hidden>Live output is unavailable. <button type="button" data-output-retry>Retry</button></p>
     <pre data-run-output></pre>
   </section><section id="trace"><ol data-trace>
@@ -83,7 +83,7 @@ const liveRegionPage = status => layout(`${liveIndicator}
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);
   const streams = new Map(); // SSE path -> set of open responses
-  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false, status: 'queued' };
+  const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false, status: 'queued', hideReject: false };
 
   const server = createServer((request, response) => {
     const { pathname } = new URL(request.url, 'http://fixture');
@@ -118,7 +118,7 @@ export async function startFixtureServer(runs) {
       state.failRunFetches -= 1;
       return reply(503, 'text/plain', 'Unavailable');
     }
-    return reply(200, 'text/html', runPage(item));
+    return reply(200, 'text/html', runPage(item, state.hideReject));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
