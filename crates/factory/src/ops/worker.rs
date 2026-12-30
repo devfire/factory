@@ -369,6 +369,27 @@ mod tests {
     }
 
     #[test]
+    fn compose_stop_grace_period_exceeds_default_worker_drain() {
+        // Docker SIGKILLs 10s after SIGTERM unless stop_grace_period is set;
+        // the worker drain default is 30s, so the grace must exceed it.
+        let compose = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker-compose.yml"),
+        )
+        .expect("read docker-compose.yml");
+        let grace_secs: u64 = compose
+            .lines()
+            .find_map(|line| {
+                let value = line.trim().strip_prefix("stop_grace_period:")?;
+                value.trim().strip_suffix('s')?.trim().parse().ok()
+            })
+            .expect("docker-compose.yml sets stop_grace_period");
+        assert!(
+            grace_secs > 30,
+            "stop_grace_period must exceed the 30s worker drain"
+        );
+    }
+
+    #[test]
     fn global_llm_trusted_defaults_only_for_loopback_dev() {
         // Unset: loopback dev trusts env keys, standalone worker does not.
         assert!(resolve_global_llm_trusted(None, true));

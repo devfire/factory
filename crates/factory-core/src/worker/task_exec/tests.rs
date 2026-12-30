@@ -779,3 +779,231 @@ async fn pre_push_cancel_and_timeout_requeue_or_retry_requires_reconciliation() 
         [(TaskStatus::OutcomeUnknown, "HarnessError".to_owned())]
     );
 }
+
+/// Store whose live-output / trace flushes block until `gate` opens, so a
+/// test can prove spend is debited before those flushes complete (#454).
+struct GatedFlushStore {
+    spend_recorded: Arc<std::sync::atomic::AtomicBool>,
+    gate: tokio::sync::watch::Receiver<bool>,
+}
+
+impl StubRunQueryStore for GatedFlushStore {}
+
+#[async_trait]
+impl RunWorkerStore for GatedFlushStore {
+    async fn claim_next_task(
+        &self,
+        _: &crate::ids::WorkerId,
+        _: Duration,
+        _: DateTime<Utc>,
+    ) -> Result<Option<ClaimedTask>, RunStoreError> {
+        Ok(None)
+    }
+
+    async fn fail_task_fenced(
+        &self,
+        _: crate::ports::FailTaskTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn schedule_retry_fenced(
+        &self,
+        _: ScheduleRetryTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn sweep_maintenance(
+        &self,
+        _: DateTime<Utc>,
+        _: u32,
+    ) -> Result<crate::ports::SweepReport, RunStoreError> {
+        Ok(crate::ports::SweepReport::default())
+    }
+
+    async fn next_claim_due(&self, _: DateTime<Utc>) -> Result<Option<Duration>, RunStoreError> {
+        Ok(None)
+    }
+
+    async fn next_maintenance_due(
+        &self,
+        _: DateTime<Utc>,
+    ) -> Result<Option<Duration>, RunStoreError> {
+        Ok(None)
+    }
+
+    async fn renew_lease(
+        &self,
+        _: &crate::ports::LeaseFence,
+        _: Duration,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn record_attempt_started(
+        &self,
+        fence: &crate::ports::LeaseFence,
+        external_id: &ExternalExecutionId,
+        _kind: crate::model::AttemptKind,
+        started_at: DateTime<Utc>,
+    ) -> Result<TaskAttempt, RunStoreError> {
+        Ok(TaskAttempt {
+            id: AttemptId::new(),
+            task_id: fence.task_id,
+            attempt_number: 1,
+            external_execution_id: external_id.clone(),
+            status: AttemptStatus::Running,
+            exit_code: None,
+            cost_usd: None,
+            error_kind: None,
+            started_at,
+            finished_at: None,
+        })
+    }
+
+    async fn append_attempt_output(
+        &self,
+        _: AttemptId,
+        _: &crate::ports::LeaseFence,
+        _: &[crate::model::OutputChunk],
+        _: usize,
+    ) -> Result<(), RunStoreError> {
+        let mut gate = self.gate.clone();
+        while !*gate.borrow() {
+            gate.changed().await.ok();
+        }
+        Ok(())
+    }
+
+    async fn append_trace_spans(
+        &self,
+        _: AttemptId,
+        _: &[crate::trace::SpanRecord],
+    ) -> Result<(), RunStoreError> {
+        let mut gate = self.gate.clone();
+        while !*gate.borrow() {
+            gate.changed().await.ok();
+        }
+        Ok(())
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        _: CostUsd,
+        _: &[(uuid::Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        self.spend_recorded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        _: FinishAttemptRequest,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn complete_task_fenced(
+        &self,
+        _: CompleteTaskTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+}
+
+struct EmittingHarness;
+
+#[async_trait]
+impl HarnessRunner for EmittingHarness {
+    async fn execute(
+        &self,
+        _: crate::model::HarnessRequest,
+        _: Instant,
+        _: CancellationToken,
+        live: crate::model::OutputSink,
+        trace: crate::trace::TraceSink,
+    ) -> Result<crate::model::TaskOutcome, HarnessError> {
+        live.emit(crate::model::OutputChunk {
+            stream: crate::model::ProcessStream::Stdout,
+            content: "hello".to_owned(),
+        });
+        trace.emit(crate::trace::SpanRecord {
+            id: uuid::Uuid::new_v4(),
+            started_at: Utc::now(),
+            duration_ms: 1,
+            status: crate::trace::SpanStatus::Ok,
+            error: None,
+            detail: crate::trace::SpanDetail::Git(crate::trace::GitCall {
+                operation: crate::trace::GitOperation::Push,
+            }),
+        });
+        Ok(crate::model::TaskOutcome {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            cost_usd: Some(CostUsd::try_from_micros(250_000).unwrap()),
+            structured_output: None,
+            collected_artifacts: Vec::new(),
+            published_revision: None,
+            change_request_url: None,
+            llm_provider_costs: Vec::new(),
+            llm_provider_id: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn spend_is_recorded_before_live_and_trace_flush_complete() {
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let store = Arc::new(GatedFlushStore {
+        spend_recorded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        gate: gate_rx,
+    });
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    deps.harness = Arc::new(EmittingHarness);
+    claimed.task.state_name = crate::ids::StateName::parse("Work").unwrap();
+    let (workflow, _) = dsl_exec::parse_workflow(
+        "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: Work\nstates:\n  Work:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: read_only\n      network: disabled\n    next: Done\n  Done:\n    type: succeed\n",
+    )
+    .unwrap();
+    let factory_dsl::StateDef::Task(task_state) = &workflow.states["Work"] else {
+        panic!("Work is a task state");
+    };
+
+    let mut fut = Box::pin(execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    ));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        tokio::select! {
+            res = &mut fut => {
+                res.unwrap();
+                break;
+            }
+            () = tokio::time::sleep(Duration::from_millis(10)) => {
+                if store.spend_recorded.load(std::sync::atomic::Ordering::SeqCst) {
+                    gate_tx.send(true).unwrap();
+                } else if tokio::time::Instant::now() > deadline {
+                    panic!("spend was not recorded before the flushes completed");
+                }
+            }
+        }
+    }
+    assert!(
+        store
+            .spend_recorded
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
