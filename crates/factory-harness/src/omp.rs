@@ -204,17 +204,221 @@ struct StreamingMessageUsage {
 /// than parsed into a DOM.
 const MAX_YIELD_DATA_BYTES: usize = 1024 * 1024;
 
+/// Maximum number of incremental section labels accepted in a single
+/// yield item or across one assembled yield output (issue #432).
+const MAX_YIELD_LABELS: usize = 64;
+
+/// Maximum byte length of a single incremental yield label (issue #432).
+const MAX_YIELD_LABEL_BYTES: usize = 256;
+
+/// Maximum total assembled byte size of a yield output (issue #432).
+const MAX_ASSEMBLED_YIELD_BYTES: usize = MAX_YIELD_DATA_BYTES;
+
+/// Bounded representation of `details.type` on a `yield` tool result.
+#[derive(Debug, Default)]
+enum YieldType {
+    /// Absent, `"result"`, empty array, or non-string-array value.
+    #[default]
+    Terminal,
+    /// Non-empty array of short string labels (trimmed, non-empty).
+    Incremental(Vec<String>),
+    /// Incremental array that exceeded label count or label length limits.
+    Oversized,
+}
+
+enum LabelElem {
+    Short(String),
+    TooLong,
+    NonString,
+}
+
+impl<'de> Deserialize<'de> for LabelElem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LabelVisitor;
+        impl<'de> serde::de::Visitor<'de> for LabelVisitor {
+            type Value = LabelElem;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("yield label or ignored JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_YIELD_LABEL_BYTES {
+                    return Ok(LabelElem::TooLong);
+                }
+                Ok(LabelElem::Short(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if v.len() > MAX_YIELD_LABEL_BYTES {
+                    return Ok(LabelElem::TooLong);
+                }
+                Ok(LabelElem::Short(v))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LabelElem::NonString)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LabelElem::NonString)
+            }
+        }
+        deserializer.deserialize_any(LabelVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for YieldType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct YieldTypeVisitor;
+        impl<'de> serde::de::Visitor<'de> for YieldTypeVisitor {
+            type Value = YieldType;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("yield type string or label array")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(YieldType::Terminal)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut labels = Vec::new();
+                let mut saw_any = false;
+                let mut all_strings = true;
+                let mut oversized = false;
+                while let Some(elem) = seq.next_element::<LabelElem>()? {
+                    saw_any = true;
+                    match elem {
+                        LabelElem::Short(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                if labels.len() >= MAX_YIELD_LABELS {
+                                    oversized = true;
+                                    labels.clear();
+                                    break;
+                                }
+                                labels.push(trimmed.to_owned());
+                            }
+                        }
+                        LabelElem::TooLong => {
+                            oversized = true;
+                            labels.clear();
+                            break;
+                        }
+                        LabelElem::NonString => {
+                            all_strings = false;
+                            labels.clear();
+                            break;
+                        }
+                    }
+                }
+                if oversized || !all_strings {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                }
+                if !saw_any || !all_strings {
+                    Ok(YieldType::Terminal)
+                } else if oversized {
+                    Ok(YieldType::Oversized)
+                } else {
+                    Ok(YieldType::Incremental(labels))
+                }
+            }
+        }
+        deserializer.deserialize_any(YieldTypeVisitor)
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(bound(deserialize = "'de: 'a"))]
 struct StreamingDetails<'a> {
     #[serde(default)]
     status: Option<String>,
     #[serde(default, rename = "type")]
-    type_: Option<serde_json::Value>,
+    type_: YieldType,
     /// Borrowed raw JSON (issue #312): building a `Value` DOM for every
     /// message in a large transcript cost many times the line size in
     /// worker memory. Only confirmed yield items materialize it, and
-    /// only under `MAX_YIELD_DATA_BYTES`.
+    /// only under `MAX_YIELD_DATA_BYTES` and `MAX_JSON_NODES`.
     #[serde(default)]
     data: Option<&'a serde_json::value::RawValue>,
 }
@@ -247,6 +451,91 @@ impl YieldItemsOnly {
     }
 }
 
+/// Bounded accumulator for confirmed yield items encountered while
+/// streaming `agent_end.messages`.
+#[derive(Default)]
+struct YieldItemsAccumulator {
+    items: Vec<YieldItem>,
+    section_labels: usize,
+    section_bytes: usize,
+    overflowed: bool,
+}
+
+impl YieldItemsAccumulator {
+    fn push(&mut self, details: StreamingDetails<'_>) {
+        let raw_len = details.data.map_or(0, |raw| raw.get().len());
+        match details.type_ {
+            YieldType::Terminal => {
+                if let Some(raw) = details.data {
+                    // A complete result replaces everything before it, so drop
+                    // prior items right away to keep memory bounded.
+                    let data = parse_yield_data(raw);
+                    if data.is_some() {
+                        self.items.clear();
+                        self.section_labels = 0;
+                        self.section_bytes = 0;
+                        self.overflowed = false;
+                        self.items.push(YieldItem {
+                            type_: YieldType::Terminal,
+                            data,
+                            data_bytes: raw_len,
+                        });
+                    }
+                }
+            }
+            YieldType::Oversized => self.mark_overflowed(),
+            YieldType::Incremental(labels) => {
+                if self.overflowed || labels.is_empty() {
+                    return;
+                }
+                let item_bytes = labels
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    .saturating_add(raw_len.saturating_mul(labels.len()));
+                self.section_labels = self.section_labels.saturating_add(labels.len());
+                self.section_bytes = self.section_bytes.saturating_add(item_bytes);
+                if self.section_labels > MAX_YIELD_LABELS
+                    || self.section_bytes > MAX_ASSEMBLED_YIELD_BYTES
+                {
+                    self.mark_overflowed();
+                    return;
+                }
+                // Only now, for a confirmed, within-budget yield item, is the
+                // borrowed payload parsed.
+                let data = details.data.and_then(parse_yield_data);
+                self.items.push(YieldItem {
+                    type_: YieldType::Incremental(labels),
+                    data,
+                    data_bytes: raw_len,
+                });
+            }
+        }
+    }
+
+    fn mark_overflowed(&mut self) {
+        self.overflowed = true;
+        self.items.clear();
+        self.items.push(YieldItem {
+            type_: YieldType::Oversized,
+            data: None,
+            data_bytes: 0,
+        });
+    }
+}
+
+fn parse_yield_data(raw: &serde_json::value::RawValue) -> Option<serde_json::Value> {
+    (raw.get().len() <= MAX_YIELD_DATA_BYTES)
+        .then(|| {
+            crate::bounded_json::parse_bounded_json(
+                raw.get().as_bytes(),
+                crate::bounded_json::MAX_JSON_NODES,
+            )
+            .ok()
+        })
+        .flatten()
+}
+
 impl<'de> Deserialize<'de> for YieldItemsOnly {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -268,7 +557,7 @@ impl<'de> Deserialize<'de> for YieldItemsOnly {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
+                let mut acc = YieldItemsAccumulator::default();
                 while let Some(msg) = seq.next_element::<StreamingMessage<'de>>()? {
                     if msg.role.as_deref() == Some("toolResult")
                         && msg.tool_name.as_deref() == Some("yield")
@@ -278,22 +567,10 @@ impl<'de> Deserialize<'de> for YieldItemsOnly {
                             .as_ref()
                             .is_some_and(|d| d.status.as_deref() == Some("success"))
                     {
-                        let details = msg.details.unwrap_or_default();
-                        // Only now, for a confirmed yield item, is the
-                        // borrowed payload parsed, and only under the
-                        // size cap (issue #312).
-                        let data = details.data.and_then(|raw| {
-                            (raw.get().len() <= MAX_YIELD_DATA_BYTES)
-                                .then(|| serde_json::from_str(raw.get()).ok())
-                                .flatten()
-                        });
-                        items.push(YieldItem {
-                            type_: details.type_,
-                            data,
-                        });
+                        acc.push(msg.details.unwrap_or_default());
                     }
                 }
-                Ok(YieldItemsOnly(items))
+                Ok(YieldItemsOnly(acc.items))
             }
         }
         deserializer.deserialize_any(VisitorImpl)
@@ -326,7 +603,7 @@ fn streaming_summary(bytes: &[u8]) -> Option<(Option<CostUsd>, Option<serde_json
         .and_then(|v| CostUsd::try_from_usd_f64(v).ok());
     let is_agent_end = env.type_.as_deref() == Some("agent_end");
     let structured = if is_agent_end {
-        assemble_yield_output(&env.messages.0)
+        assemble_yield_output(env.messages.0)
     } else {
         None
     };
@@ -400,7 +677,7 @@ fn normalize_structured_output(value: serde_json::Value) -> Option<serde_json::V
                 .filter_map(yield_item_from_message)
                 .collect()
         });
-    assemble_yield_output(&items)
+    assemble_yield_output(items)
 }
 
 /// One confirmed `yield` tool result from an `agent_end` transcript, in
@@ -409,8 +686,52 @@ fn normalize_structured_output(value: serde_json::Value) -> Option<serde_json::V
 /// finalizer; `data` is the submitted payload when present.
 #[derive(Debug)]
 struct YieldItem {
-    type_: Option<serde_json::Value>,
+    type_: YieldType,
     data: Option<serde_json::Value>,
+    data_bytes: usize,
+}
+
+fn yield_type_from_value(type_: Option<&serde_json::Value>) -> YieldType {
+    let Some(serde_json::Value::Array(raw_labels)) = type_ else {
+        return YieldType::Terminal;
+    };
+    if raw_labels.is_empty() || !raw_labels.iter().all(serde_json::Value::is_string) {
+        return YieldType::Terminal;
+    }
+    let mut labels = Vec::new();
+    for entry in raw_labels {
+        let Some(raw) = entry.as_str() else {
+            return YieldType::Terminal;
+        };
+        if raw.len() > MAX_YIELD_LABEL_BYTES {
+            return YieldType::Oversized;
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if labels.len() >= MAX_YIELD_LABELS {
+                return YieldType::Oversized;
+            }
+            labels.push(trimmed.to_owned());
+        }
+    }
+    YieldType::Incremental(labels)
+}
+
+fn json_value_byte_len(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(n) => n.to_string().len(),
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => items.iter().fold(2_usize, |acc, v| {
+            acc.saturating_add(json_value_byte_len(v)).saturating_add(1)
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2_usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(json_value_byte_len(v))
+                .saturating_add(4)
+        }),
+    }
 }
 
 fn yield_item_from_message(message: &serde_json::Value) -> Option<YieldItem> {
@@ -424,26 +745,13 @@ fn yield_item_from_message(message: &serde_json::Value) -> Option<YieldItem> {
     if details.get("status").and_then(serde_json::Value::as_str) != Some("success") {
         return None;
     }
+    let data = details.get("data").cloned();
+    let data_bytes = data.as_ref().map_or(0, json_value_byte_len);
     Some(YieldItem {
-        type_: details.get("type").cloned(),
-        data: details.get("data").cloned(),
+        type_: yield_type_from_value(details.get("type")),
+        data,
+        data_bytes,
     })
-}
-
-fn is_incremental_type(type_: Option<&serde_json::Value>) -> bool {
-    matches!(type_, Some(serde_json::Value::Array(labels)) if !labels.is_empty() && labels.iter().all(serde_json::Value::is_string))
-}
-
-fn yield_labels(type_: Option<&serde_json::Value>) -> Vec<String> {
-    match type_ {
-        Some(serde_json::Value::Array(labels)) => labels
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(|l| l.trim().to_owned())
-            .filter(|l| !l.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 /// Fold confirmed yield items into one payload, mirroring omp assembly:
@@ -452,38 +760,66 @@ fn yield_labels(type_: Option<&serde_json::Value>) -> Vec<String> {
 /// in turn, accruing under their labels (a repeated label accumulates
 /// into a list); a data-less terminal item finalizes the sections sent
 /// since the last complete result.
-fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
+///
+/// Rejects (`None`) any incremental output that exceeds `MAX_YIELD_LABELS`
+/// or `MAX_ASSEMBLED_YIELD_BYTES`.
+fn assemble_yield_output(mut items: Vec<YieldItem>) -> Option<serde_json::Value> {
     let complete_index = items
         .iter()
-        .rposition(|item| !is_incremental_type(item.type_.as_ref()) && item.data.is_some());
+        .rposition(|item| matches!(item.type_, YieldType::Terminal) && item.data.is_some());
+    let tail_start = complete_index.map_or(0, |i| i + 1);
+    let tail = items.split_off(tail_start);
     let mut sections = serde_json::Map::new();
     let mut section_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut has_sections = false;
-    for item in items.iter().skip(complete_index.map_or(0, |i| i + 1)) {
-        if !is_incremental_type(item.type_.as_ref()) {
-            continue;
-        }
-        let labels = yield_labels(item.type_.as_ref());
+    let mut total_labels: usize = 0;
+    let mut total_bytes: usize = 0;
+    for item in tail {
+        let labels = match item.type_ {
+            YieldType::Terminal => continue,
+            YieldType::Oversized => return None,
+            YieldType::Incremental(labels) => labels,
+        };
         if labels.is_empty() {
             continue;
         }
+        total_labels = total_labels.saturating_add(labels.len());
+        if total_labels > MAX_YIELD_LABELS {
+            return None;
+        }
+        let value_bytes = item.data_bytes.max(4);
+        let item_bytes = labels
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(value_bytes.saturating_mul(labels.len()));
+        total_bytes = total_bytes.saturating_add(item_bytes);
+        if total_bytes > MAX_ASSEMBLED_YIELD_BYTES {
+            return None;
+        }
         has_sections = true;
-        let value = item.data.clone().unwrap_or(serde_json::Value::Null);
-        for label in labels {
+        let mut value = Some(item.data.unwrap_or(serde_json::Value::Null));
+        let mut iter = labels.into_iter().peekable();
+        while let Some(label) = iter.next() {
+            let entry = if iter.peek().is_none() {
+                value.take().unwrap_or(serde_json::Value::Null)
+            } else {
+                value.clone().unwrap_or(serde_json::Value::Null)
+            };
             let count = section_counts.get(&label).copied().unwrap_or(0);
             match (count, sections.remove(&label)) {
                 (0, _) => {
-                    sections.insert(label.clone(), value.clone());
+                    sections.insert(label.clone(), entry);
                 }
                 (_, Some(serde_json::Value::Array(mut list))) => {
-                    list.push(value.clone());
+                    list.push(entry);
                     sections.insert(label.clone(), serde_json::Value::Array(list));
                 }
                 (_, Some(existing)) => {
                     sections.insert(
                         label.clone(),
-                        serde_json::Value::Array(vec![existing, value.clone()]),
+                        serde_json::Value::Array(vec![existing, entry]),
                     );
                 }
                 (_, None) => {}
@@ -494,9 +830,11 @@ fn assemble_yield_output(items: &[YieldItem]) -> Option<serde_json::Value> {
     if has_sections {
         return Some(serde_json::Value::Object(sections));
     }
-    complete_index
-        .and_then(|i| items.get(i))
-        .and_then(|item| item.data.clone())
+    let complete = complete_index.and_then(|i| items.get_mut(i))?;
+    if complete.data_bytes > MAX_ASSEMBLED_YIELD_BYTES {
+        return None;
+    }
+    complete.data.take()
 }
 
 /// Cost of one `message_end` event: omp reports it at
@@ -756,5 +1094,97 @@ mod tests {
             parse_omp_json_stdout(&sectioned.to_string()).1,
             Some(serde_json::json!({"verdict": "approved", "summary": "ok"}))
         );
+    }
+
+    #[test]
+    fn yield_label_multiplication_and_over_budget_data_are_rejected() {
+        // 10,000 labels x 100 KiB payload: rejected on both the small-line
+        // DOM path and the large-line streaming path without multiplying
+        // worker memory.
+        let labels: Vec<&str> = vec!["a"; 10_000];
+        let payload = "x".repeat(100 * 1024);
+        let small_envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "toolResult",
+                "toolName": "yield",
+                "isError": false,
+                "details": {
+                    "status": "success",
+                    "type": labels,
+                    "data": payload,
+                }
+            }]
+        })
+        .to_string();
+        assert!(small_envelope.len() <= STREAMING_THRESHOLD);
+        assert_eq!(parse_omp_json_stdout(&small_envelope).1, None);
+        let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+        parser.push(small_envelope.as_bytes());
+        parser.push(b"\n");
+        assert_eq!(parser.finish().structured_output, None);
+
+        // Same attack on the streaming path (> STREAMING_THRESHOLD).
+        let large_envelope = serde_json::json!({
+            "type": "agent_end",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "text", "text": "p".repeat(300 * 1024)}]},
+                {
+                    "role": "toolResult",
+                    "toolName": "yield",
+                    "isError": false,
+                    "details": {
+                        "status": "success",
+                        "type": labels,
+                        "data": payload,
+                    }
+                }
+            ]
+        })
+        .to_string();
+        assert!(large_envelope.len() > STREAMING_THRESHOLD);
+        let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+        parser.push(large_envelope.as_bytes());
+        parser.push(b"\n");
+        assert_eq!(parser.finish().structured_output, None);
+
+        // Within label-count cap, but total assembled bytes exceed the cap
+        // (20 labels x 100 KiB = 2 MiB > 1 MiB).
+        let many_bytes = serde_json::json!({
+            "type": "agent_end",
+            "messages": [{
+                "role": "toolResult",
+                "toolName": "yield",
+                "isError": false,
+                "details": {
+                    "status": "success",
+                    "type": vec!["a"; 20],
+                    "data": payload,
+                }
+            }]
+        })
+        .to_string();
+        assert_eq!(parse_omp_json_stdout(&many_bytes).1, None);
+
+        // Over-budget JSON nodes in streaming `details.data` are rejected.
+        let mut dense_data = String::from("[");
+        for i in 0..=crate::bounded_json::MAX_JSON_NODES {
+            if i > 0 {
+                dense_data.push(',');
+            }
+            dense_data.push('0');
+        }
+        dense_data.push(']');
+        let dense_line = format!(
+            "{{\"type\":\"agent_end\",\"messages\":[\
+             {{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}},\
+             {{\"role\":\"toolResult\",\"toolName\":\"yield\",\"isError\":false,\
+               \"details\":{{\"status\":\"success\",\"data\":{dense_data}}}}}\
+             ]}}\n",
+            "p".repeat(300 * 1024),
+        );
+        let mut parser = OmpStreamParser::new(MAX_OMP_LINE_PARSE_BYTES);
+        parser.push(dense_line.as_bytes());
+        assert_eq!(parser.finish().structured_output, None);
     }
 }
