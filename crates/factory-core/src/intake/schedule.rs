@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::error::IntakeStoreError;
 use crate::identity::AuthContext;
 use crate::ids::{RepositoryId, ScheduleId, WorkItemId, WorkflowId};
-use crate::model::LimitCeiling;
+use crate::model::{LimitCeiling, LimitCeilingPatch};
 
 use super::types::WorkPriority;
 
@@ -88,7 +88,7 @@ pub struct SchedulePatch {
     pub prompt: Option<String>,
     pub workflow_id: Option<WorkflowId>,
     pub verify_command: Option<Vec<String>>,
-    pub limits: Option<LimitCeiling>,
+    pub limits: Option<LimitCeilingPatch>,
     pub priority: Option<WorkPriority>,
     pub overlap_policy: Option<OverlapPolicy>,
     pub misfire_policy: Option<MisfirePolicy>,

@@ -64,7 +64,9 @@ fn apply(mut spec: ScheduleSpec, patch: &SchedulePatch) -> ScheduleSpec {
     spec.prompt = prompt.unwrap_or(spec.prompt);
     spec.workflow_id = workflow_id.unwrap_or(spec.workflow_id);
     spec.verify_command = verify_command.unwrap_or(spec.verify_command);
-    spec.limits = limits.unwrap_or(spec.limits);
+    if let Some(limits_patch) = limits {
+        spec.limits = limits_patch.apply(&spec.limits);
+    }
     spec.priority = priority.unwrap_or(spec.priority);
     spec.overlap_policy = overlap_policy.unwrap_or(spec.overlap_policy);
     spec.misfire_policy = misfire_policy.unwrap_or(spec.misfire_policy);
@@ -208,36 +210,20 @@ impl ScheduleStore for PgStore {
 
         let was_enabled = current.spec.enabled;
         let old_cron = current.spec.cron_expr.clone();
+        let spec = apply(current.spec.clone(), patch);
         // Issue #241: whoever last changes the run-defining fields authored
         // the instructions that will run, so they (not the creator) are
         // blocked from approving the resulting run.
-        let run_defining_changed = patch
-            .prompt
-            .as_deref()
-            .is_some_and(|prompt| prompt != current.spec.prompt)
-            || patch
-                .workflow_id
-                .is_some_and(|workflow_id| workflow_id != current.spec.workflow_id)
-            || patch
-                .target_ref
-                .as_deref()
-                .is_some_and(|target_ref| target_ref != current.spec.target_ref)
-            || patch
-                .verify_command
-                .as_deref()
-                .is_some_and(|verify_command| {
-                    verify_command != current.spec.verify_command.as_slice()
-                })
-            || patch
-                .limits
-                .as_ref()
-                .is_some_and(|limits| limits != &current.spec.limits);
+        let run_defining_changed = spec.prompt != current.spec.prompt
+            || spec.workflow_id != current.spec.workflow_id
+            || spec.target_ref != current.spec.target_ref
+            || spec.verify_command != current.spec.verify_command
+            || spec.limits != current.spec.limits;
         let last_edited_by_user_id = if run_defining_changed {
             Some(auth.user_id)
         } else {
             current.last_edited_by_user_id
         };
-        let spec = apply(current.spec, patch);
         validate_work_item_run_inputs(&spec.prompt, &spec.verify_command, &spec.limits)?;
         let re_enabled = spec.enabled && !was_enabled;
         validate_workflow_ref_for_patch_tx(

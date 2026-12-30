@@ -609,3 +609,86 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
         "conflict must advance next_fire_at"
     );
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn patching_one_schedule_limit_preserves_the_others_and_null_clears_one(pool: PgPool) {
+    let w = world(pool.clone(), |_| {}).await;
+    let store = common::pg_store(pool);
+    let auth = AuthContext {
+        user_id: w.admin_user,
+        tenant_id: w.admin_tenant,
+        tenant_slug: "org".to_owned(),
+        role: TenantRole::Admin,
+        login: "admin".to_owned(),
+    };
+    let conn = store
+        .insert_connection(
+            &auth,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 711,
+                account_id: 711,
+                account_login: "org711".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap();
+    let repo_id = store
+        .create_repository(
+            &auth,
+            &NewRepository {
+                connection_id: conn.id,
+                forge_repository_id: 71_100,
+                owner: conn.account_login,
+                name: "app".to_owned(),
+                clone_url: "https://github.com/org711/app.git".to_owned(),
+                settings: RepositorySettings::default(),
+            },
+            common::fixed_now(),
+        )
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+
+    let mut call = Call::new(Method::POST, "/v1/workflows", &w.admin);
+    call.body = Some(json!({ "workflow_yaml": WORKFLOW }).to_string());
+    let (st, wf) = call.send(&w.router).await;
+    assert_eq!(st, 201, "{wf}");
+    let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
+
+    let mut create = Call::new(Method::POST, "/v1/schedules", &w.admin);
+    create.body = Some(
+        json!({
+            "repository_id": repo_id,
+            "workflow_id": wf_id,
+            "name": "budgeted",
+            "cron_expr": "0 3 * * *",
+            "prompt": "check",
+            "limits": {
+                "max_cost_micros_usd": 5_000_000,
+                "max_transitions": 20,
+            },
+        })
+        .to_string(),
+    );
+    let (st, created) = create.send(&w.router).await;
+    assert_eq!(st, 201, "{created}");
+    let schedule_id = created["id"].as_str().unwrap();
+
+    let mut patch_one = Call::new(Method::PATCH, format!("/v1/schedules/{schedule_id}"), &w.admin);
+    patch_one.body = Some(json!({ "limits": { "max_transitions": 40 } }).to_string());
+    let (st, updated) = patch_one.send(&w.router).await;
+    assert_eq!(st, 200, "{updated}");
+    assert_eq!(updated["limits"]["max_transitions"], 40);
+    assert_eq!(updated["limits"]["max_cost_micros_usd"], 5_000_000);
+
+    let mut clear_one = Call::new(Method::PATCH, format!("/v1/schedules/{schedule_id}"), &w.admin);
+    clear_one.body = Some(json!({ "limits": { "max_transitions": null } }).to_string());
+    let (st, cleared) = clear_one.send(&w.router).await;
+    assert_eq!(st, 200, "{cleared}");
+    assert!(cleared["limits"].get("max_transitions").is_none_or(Value::is_null));
+    assert_eq!(cleared["limits"]["max_cost_micros_usd"], 5_000_000);
+}

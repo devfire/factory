@@ -10,9 +10,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::intake_rules::ceiling_dto;
-use super::repositories::{forge_git_ref, validate_ceiling};
+use super::repositories::{forge_git_ref, validate_ceiling, validate_ceiling_patch};
 use super::work_items::{WorkPriorityDto, default_target_ref};
-use super::{MAX_PROMPT_BYTES, RunLimitsApiDto, ValidationError, reject_nul, schema};
+use super::{MAX_PROMPT_BYTES, RunLimitsApiDto, RunLimitsPatchDto, ValidationError, reject_nul, schema};
 
 const MAX_SCHEDULE_NAME_BYTES: usize = 128;
 
@@ -189,8 +189,9 @@ pub struct UpdateScheduleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::verify_command)]
     pub verify_command: Option<Vec<String>>,
+    /// Field-by-field ceiling change: omitted ceilings stay, explicit null clears one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<RunLimitsApiDto>,
+    pub limits: Option<RunLimitsPatchDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<WorkPriorityDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +218,7 @@ impl UpdateScheduleRequest {
             prompt: self.prompt.map(validate_prompt).transpose()?,
             workflow_id: self.workflow_id.map(WorkflowId::from_uuid),
             verify_command: self.verify_command,
-            limits: self.limits.as_ref().map(validate_ceiling).transpose()?,
+            limits: self.limits.as_ref().map(validate_ceiling_patch).transpose()?,
             priority: self.priority.map(WorkPriority::from),
             overlap_policy: self.overlap_policy.map(OverlapPolicy::from),
             misfire_policy: self.misfire_policy.map(MisfirePolicy::from),

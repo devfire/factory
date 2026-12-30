@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::repositories::{forge_git_ref, validate_ceiling};
+use super::repositories::{forge_git_ref, validate_ceiling, validate_ceiling_patch};
 use super::work_items::{WorkPriorityDto, default_target_ref};
-use super::{RunLimitsApiDto, ValidationError, reject_nul, schema};
+use super::{RunLimitsApiDto, RunLimitsPatchDto, ValidationError, reject_nul, schema};
 
 /// Maximum byte length of an intake rule name.
 pub const MAX_RULE_NAME_BYTES: usize = 128;
@@ -210,8 +210,9 @@ pub struct UpdateIntakeRuleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::verify_command)]
     pub verify_command: Option<Vec<String>>,
+    /// Field-by-field ceiling change: omitted ceilings stay, explicit null clears one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<RunLimitsApiDto>,
+    pub limits: Option<RunLimitsPatchDto>,
 }
 
 fn validate_rule_name(raw: &str) -> Result<String, ValidationError> {
@@ -294,7 +295,7 @@ impl UpdateIntakeRuleRequest {
                 .map(validate_prompt_template)
                 .transpose()?,
             verify_command: self.verify_command,
-            limits: self.limits.as_ref().map(validate_ceiling).transpose()?,
+            limits: self.limits.as_ref().map(validate_ceiling_patch).transpose()?,
             triage_config_json: None,
         })
     }

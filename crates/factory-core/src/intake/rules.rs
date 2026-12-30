@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ids::{IntakeRuleId, IntakeSourceId, RepositoryId, WorkflowId};
-use crate::model::LimitCeiling;
+use crate::model::{LimitCeiling, LimitCeilingPatch};
 
 use super::types::WorkPriority;
 
@@ -126,6 +126,6 @@ pub struct IntakeRulePatch {
     pub priority: Option<WorkPriority>,
     pub prompt_template: Option<String>,
     pub verify_command: Option<Vec<String>>,
-    pub limits: Option<LimitCeiling>,
+    pub limits: Option<LimitCeilingPatch>,
     pub triage_config_json: Option<serde_json::Value>,
 }

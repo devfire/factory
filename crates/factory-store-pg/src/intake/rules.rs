@@ -318,7 +318,10 @@ impl IntakeRuleStore for PgStore {
             .verify_command
             .clone()
             .unwrap_or(current.verify_command);
-        let limits = patch.limits.clone().unwrap_or(current.limits);
+        let limits = patch
+            .limits
+            .as_ref()
+            .map_or(current.limits.clone(), |p| p.clone().apply(&current.limits));
         let triage_config_json = patch
             .triage_config_json
             .clone()

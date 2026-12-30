@@ -174,8 +174,8 @@ pub struct CreateRepositoryRequest {
     pub max_concurrent_runs: Option<u32>,
 }
 
-/// Field-by-field change to the run ceilings of a repository. An omitted field
-/// leaves that ceiling unchanged; an explicit `null` clears it.
+/// Field-by-field change to run ceilings. An omitted field leaves that ceiling
+/// unchanged; an explicit `null` clears it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunLimitsPatchDto {

@@ -8,6 +8,7 @@ use factory_core::intake::{
     IntakeRule, IntakeRuleListCursor, IntakeRulePatch, IntakeRuleStore, NewIntakeRule,
     validate_work_item_run_inputs,
 };
+use factory_core::model::LimitCeiling;
 use factory_core::ports::Clock;
 
 use crate::error::ApiError;
@@ -70,8 +71,12 @@ impl IntakeRuleService {
         patch: &IntakeRulePatch,
     ) -> Result<IntakeRule, ApiError> {
         auth.require_admin("updating intake rules")?;
-        if let Some(verify) = &patch.verify_command {
-            let limits = patch.limits.clone().unwrap_or_default();
+        if patch.verify_command.is_some() || patch.limits.is_some() {
+            let limits = patch.limits.clone().map_or_else(
+                LimitCeiling::default,
+                |p| p.apply(&LimitCeiling::default()),
+            );
+            let verify = patch.verify_command.as_deref().unwrap_or(&[]);
             validate_work_item_run_inputs("placeholder", verify, &limits)?;
         }
         Ok(self

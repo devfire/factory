@@ -816,3 +816,73 @@ async fn work_items_max_limit_pages_past_200_items(pool: PgPool) {
     assert_eq!(page2["work_items"].as_array().unwrap().len(), 1);
     assert!(page2["next_cursor"].is_null());
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn patching_one_intake_rule_limit_preserves_the_others_and_null_clears_one(pool: PgPool) {
+    let w = world(pool.clone(), |_| {}).await;
+    let store = common::pg_store(pool);
+    let r = &w.router;
+
+    let (st, wf) = send(
+        r,
+        Method::POST,
+        "/v1/workflows",
+        &w.admin,
+        Some(json!({ "workflow_yaml": WORKFLOW })),
+    )
+    .await;
+    assert_eq!(st, 201, "{wf}");
+    let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
+    let repo_id = seed_repo(
+        &store,
+        w.admin_tenant,
+        w.admin_user,
+        603,
+        RunAccess::Members,
+    )
+    .await;
+
+    let (st, created) = send(
+        r,
+        Method::POST,
+        "/v1/intake-rules",
+        &w.admin,
+        Some(json!({
+            "repository_id": repo_id,
+            "name": "budgeted-rule",
+            "filter": { "kind": "github_issue_labeled", "label": "factory" },
+            "workflow_id": wf_id,
+            "limits": {
+                "max_cost_micros_usd": 5_000_000,
+                "max_transitions": 20,
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, 201, "{created}");
+    let rule_id = created["id"].as_str().unwrap();
+
+    let (st, updated) = send(
+        r,
+        Method::PATCH,
+        &format!("/v1/intake-rules/{rule_id}"),
+        &w.admin,
+        Some(json!({ "limits": { "max_transitions": 40 } })),
+    )
+    .await;
+    assert_eq!(st, 200, "{updated}");
+    assert_eq!(updated["limits"]["max_transitions"], 40);
+    assert_eq!(updated["limits"]["max_cost_micros_usd"], 5_000_000);
+
+    let (st, cleared) = send(
+        r,
+        Method::PATCH,
+        &format!("/v1/intake-rules/{rule_id}"),
+        &w.admin,
+        Some(json!({ "limits": { "max_transitions": null } })),
+    )
+    .await;
+    assert_eq!(st, 200, "{cleared}");
+    assert!(cleared["limits"].get("max_transitions").is_none_or(Value::is_null));
+    assert_eq!(cleared["limits"]["max_cost_micros_usd"], 5_000_000);
+}

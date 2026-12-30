@@ -11042,8 +11042,8 @@ components:
     RunLimitsPatchDto:
       type: object
       description: |-
-        Field-by-field change to the run ceilings of a repository. An omitted field
-        leaves that ceiling unchanged; an explicit `null` clears it.
+        Field-by-field change to run ceilings. An omitted field leaves that ceiling
+        unchanged; an explicit `null` clears it.
       properties:
         max_active_seconds:
           type:
@@ -12422,7 +12422,8 @@ components:
         limits:
           oneOf:
           - type: "null"
-          - $ref: "#/components/schemas/RunLimitsApiDto"
+          - $ref: "#/components/schemas/RunLimitsPatchDto"
+            description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
         name:
           type:
           - string
@@ -12507,7 +12508,8 @@ components:
         limits:
           oneOf:
           - type: "null"
-          - $ref: "#/components/schemas/RunLimitsApiDto"
+          - $ref: "#/components/schemas/RunLimitsPatchDto"
+            description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
         misfire_policy:
           oneOf:
           - type: "null"
