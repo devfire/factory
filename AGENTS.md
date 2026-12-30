@@ -56,5 +56,6 @@ Do **not** expand this list without explicit user approval:
 
 - `cargo clippy --workspace --all-targets -- -W clippy::pedantic -D warnings` (matches `.githooks/pre-commit`; `unsafe_code` is forbidden workspace-wide).
 - `cargo test --no-fail-fast -p factory-api --test contract` (verifies `api/openapi.yaml` has zero drift from `utoipa` routes).
+- `docker run --rm -v "$PWD:/work:ro" -w /work stoplight/spectral:6.15.0@sha256:b3d5a530f83c4a72df69e682c5ac928bc9821b5ca3c42529e81d926c80fa50ab lint api/openapi.yaml --ruleset api/spectral.yaml --fail-severity=warn` (matches CI `openapi-lint`; required whenever `api/openapi.yaml` or `api/spectral.yaml` changes).
 - `cargo fmt --check`
 - Run targeted unit, doc, and integration tests for all touched crates.
