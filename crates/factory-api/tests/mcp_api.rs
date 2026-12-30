@@ -632,6 +632,37 @@ async fn discovery_omits_scope_when_only_as_lists_scopes() {
 }
 
 #[tokio::test]
+async fn discovery_prefers_www_authenticate_scope_over_prm_scopes() {
+    // Issue #522: a scope in WWW-Authenticate is the resource server's
+    // own ask; it wins over PRM scopes_supported, and is used even when
+    // the PRM lists no scopes at all.
+    let server = MockServer::start().await;
+    let base = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(401).insert_header(
+            "www-authenticate",
+            format!("Bearer resource_metadata=\"{base}/prm\", scope=\"files:read files:write\""),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/prm"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"resource": format!("{base}/mcp"), "authorization_servers":[format!("{base}/as")], "scopes_supported":["read"]})))
+        .mount(&server).await;
+    Mock::given(method("GET")).and(path("/.well-known/oauth-authorization-server/as"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"issuer": format!("{base}/as"), "authorization_endpoint": format!("{base}/authorize"), "token_endpoint": format!("{base}/token"), "code_challenge_methods_supported":["S256"]})))
+        .mount(&server).await;
+    let client = test_client(&server);
+    let endpoint = url::Url::parse(&format!("{base}/mcp")).unwrap();
+    let plan = factory_api::mcp_oauth_client::resolve_mcp_oauth_plan_for_url(
+        &client, &endpoint, None, None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.scopes.as_deref(), Some("files:read files:write"));
+}
+
+#[tokio::test]
 async fn discovery_accepts_root_prm_naming_origin() {
     // Issue #307.3: RFC 9728 root document names the origin, not the
     // full endpoint path; it must be accepted for a path endpoint.

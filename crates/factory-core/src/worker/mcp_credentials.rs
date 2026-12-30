@@ -261,12 +261,22 @@ fn build_refresh_request(
     })
 }
 
+/// Outcome of a contender wait: either a usable offer, or the refresh
+/// lease is free again and the caller should go back to claiming it (#523).
+enum ContenderOutcome {
+    Offer(McpServerGrantOffer),
+    RetryClaim,
+}
+
 /// Unified contender/fenced-out path: re-read, re-verify, use fresh token if
 /// present, else wait out the refresh lease. The wait budget is the lease
 /// expiry (from `refresh_lease_until`, falling back to the lease TTL) plus a
 /// grace, so a step whose lease holder crashed does not burn all its retries
 /// before the lease expires --- its next attempt can re-claim the lease.
-/// Only after that budget is a retryable failure returned.
+/// Only after that budget is a retryable failure returned. But when the
+/// re-read row has no live lease at all, waiting cannot help: the
+/// refresher gave up and released it (#193), so return `RetryClaim` at
+/// once instead of polling for the full budget.
 async fn contender_wait(
     deps: &McpExecutionDeps,
     tenant_id: Uuid,
@@ -274,7 +284,7 @@ async fn contender_wait(
     allowed: Option<Vec<String>>,
     now: DateTime<Utc>,
     step_timeout: Duration,
-) -> Result<McpServerGrantOffer, HarnessError> {
+) -> Result<ContenderOutcome, HarnessError> {
     let started = tokio::time::Instant::now();
     let mut tick: u64 = 0;
     // Derive the budget from the re-read row's lease expiry when present;
@@ -291,7 +301,17 @@ async fn contender_wait(
         if is_fresh(&row, now) {
             let bundle = open_bundle(deps, tenant_id, &row)?;
             warn_ttl(&row, now, step_timeout);
-            return Ok(offer(&row, allowed, Some(bundle.access_token)));
+            return Ok(ContenderOutcome::Offer(offer(
+                &row,
+                allowed,
+                Some(bundle.access_token),
+            )));
+        }
+        let lease_live = row
+            .refresh_lease_until
+            .is_some_and(|lease_until| lease_until > now);
+        if !lease_live && is_expiring(&row, now) {
+            return Ok(ContenderOutcome::RetryClaim);
         }
         if let Some(lease_until) = row.refresh_lease_until
             && lease_until > now
@@ -352,35 +372,50 @@ async fn resolve_one(
                 )));
             };
             let req = build_refresh_request(deps, &row, &bundle)?;
-            // Taken before the claim, so it never outlives the lease in the store.
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_secs(LEASE_TTL_SECS.unsigned_abs());
-            let lease = deps
-                .store
-                .try_claim_oauth_refresh_lease(
+            // Loop back to the claim when a contender wait finds the
+            // lease free again: the previous refresher gave up and
+            // released it, so this attempt can claim it at once (#523).
+            loop {
+                // Taken before the claim, so it never outlives the lease in the store.
+                let deadline = tokio::time::Instant::now()
+                    + Duration::from_secs(LEASE_TTL_SECS.unsigned_abs());
+                let lease = deps
+                    .store
+                    .try_claim_oauth_refresh_lease(
+                        tenant_id,
+                        row.id,
+                        row.token_generation,
+                        LEASE_TTL_SECS,
+                    )
+                    .await
+                    .map_err(|e| e.as_harness_error("failed to claim MCP refresh lease"))?;
+                let Some(lease_until) = lease else {
+                    match contender_wait(deps, tenant_id, snap, allowed.clone(), now, step_timeout)
+                        .await?
+                    {
+                        ContenderOutcome::Offer(offer) => return Ok(offer),
+                        ContenderOutcome::RetryClaim => continue,
+                    }
+                };
+                let leased = LeasedRefresh {
+                    deps,
                     tenant_id,
-                    row.id,
-                    row.token_generation,
-                    LEASE_TTL_SECS,
-                )
-                .await
-                .map_err(|e| e.as_harness_error("failed to claim MCP refresh lease"))?;
-            let Some(lease_until) = lease else {
-                return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
-            };
-            let leased = LeasedRefresh {
-                deps,
-                tenant_id,
-                row: &row,
-                lease_until,
-                deadline,
-            };
-            let Some(token) = leased.run(refresher.as_ref(), &req).await? else {
-                return contender_wait(deps, tenant_id, snap, allowed, now, step_timeout).await;
-            };
-            row.token_expires_at = token.expires_at;
-            warn_ttl(&row, now, step_timeout);
-            Ok(offer(&row, allowed, Some(token.access_token)))
+                    row: &row,
+                    lease_until,
+                    deadline,
+                };
+                let Some(token) = leased.run(refresher.as_ref(), &req).await? else {
+                    match contender_wait(deps, tenant_id, snap, allowed.clone(), now, step_timeout)
+                        .await?
+                    {
+                        ContenderOutcome::Offer(offer) => return Ok(offer),
+                        ContenderOutcome::RetryClaim => continue,
+                    }
+                };
+                row.token_expires_at = token.expires_at;
+                warn_ttl(&row, now, step_timeout);
+                return Ok(offer(&row, allowed, Some(token.access_token)));
+            }
         }
     }
 }

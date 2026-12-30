@@ -54,18 +54,38 @@ fn well_known_url(base: &Url, kind: &str) -> Url {
     u
 }
 
-fn extract_resource_metadata(headers: &reqwest::header::HeaderMap) -> Option<String> {
+/// Extracts one `key="value"` (or bare `key=value`) parameter from a
+/// `WWW-Authenticate: Bearer ...` header value.
+fn extract_header_param(headers: &reqwest::header::HeaderMap, key: &str) -> Option<String> {
     let value = headers
         .get(reqwest::header::WWW_AUTHENTICATE)?
         .to_str()
         .ok()?;
-    // Bearer ... resource_metadata="<url>"
-    let key = "resource_metadata=";
-    let idx = value.find(key)?;
-    let rest = &value[idx + key.len()..];
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+    let needle = format!("{key}=");
+    let idx = value.find(&needle)?;
+    let rest = &value[idx + needle.len()..];
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(quoted[..end].to_owned())
+    } else {
+        let end = rest.find([',', ' ', '\t']).unwrap_or(rest.len());
+        let token = &rest[..end];
+        (!token.is_empty()).then_some(token.to_owned())
+    }
+}
+
+fn extract_resource_metadata(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    extract_header_param(headers, "resource_metadata")
+}
+
+/// The `scope` the resource server asks for in `WWW-Authenticate` (#522):
+/// space-separated and preferred over PRM `scopes_supported`.
+fn extract_header_scope(headers: &reqwest::header::HeaderMap) -> Option<Vec<String>> {
+    let scopes: Vec<String> = extract_header_param(headers, "scope")?
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    (!scopes.is_empty()).then_some(scopes)
 }
 
 /// Fetches one metadata candidate; `Ok(None)` means nothing usable is served there.
@@ -92,15 +112,18 @@ async fn fetch_metadata<T: DeserializeOwned>(
 async fn fetch_prm(
     client: &McpOAuthHttpClient,
     endpoint: &Url,
-) -> Result<Option<Prm>, McpOAuthError> {
+) -> Result<(Option<Prm>, Option<Vec<String>>), McpOAuthError> {
     let mut candidates: Vec<Url> = Vec::new();
+    let mut header_scope = None;
     // Only the status and headers matter: the body may be an endless event stream.
     let probe = client.get(endpoint).await?;
-    if probe.status() == reqwest::StatusCode::UNAUTHORIZED
-        && let Some(meta) = extract_resource_metadata(probe.headers())
-        && let Ok(u) = Url::parse(&meta)
-    {
-        candidates.push(u);
+    if probe.status() == reqwest::StatusCode::UNAUTHORIZED {
+        header_scope = extract_header_scope(probe.headers());
+        if let Some(meta) = extract_resource_metadata(probe.headers())
+            && let Ok(u) = Url::parse(&meta)
+        {
+            candidates.push(u);
+        }
     }
     drop(probe);
     candidates.push(well_known_url(endpoint, "oauth-protected-resource"));
@@ -135,13 +158,13 @@ async fn fetch_prm(
                 prm.resource
             )));
         }
-        return Ok(Some(prm));
+        return Ok((Some(prm), header_scope));
     }
     match invalid {
         Some(e) => Err(McpOAuthError::Discovery(format!(
             "invalid protected resource metadata: {e}"
         ))),
-        None => Ok(None),
+        None => Ok((None, header_scope)),
     }
 }
 
@@ -241,7 +264,7 @@ pub(crate) async fn resolve_plan_inner(
     explicit_profile: Option<&OperatorOAuthClient>,
     server_scopes: Option<&str>,
 ) -> Result<McpOAuthPlan, McpOAuthError> {
-    let prm = fetch_prm(client, endpoint).await?;
+    let (prm, header_scope) = fetch_prm(client, endpoint).await?;
 
     // Strict issuer binding for explicit profiles when a PRM exists.
     if let (Some(profile), Some(prm_ref)) = (explicit_profile, prm.as_ref())
@@ -263,7 +286,10 @@ pub(crate) async fn resolve_plan_inner(
     let resource = prm
         .as_ref()
         .map_or_else(|| endpoint.as_str().to_owned(), |p| p.resource.clone());
-    let prm_scopes: Option<Vec<String>> = prm.as_ref().and_then(|p| p.scopes_supported.clone());
+    // #522: the scope the resource server asked for in WWW-Authenticate
+    // is preferred over the PRM's scopes_supported.
+    let prm_scopes: Option<Vec<String>> =
+        header_scope.or_else(|| prm.as_ref().and_then(|p| p.scopes_supported.clone()));
 
     // Operator-profile short-circuit: explicit endpoints skip RFC 8414 + S256 gate.
     if let Some(p) = profile
@@ -299,6 +325,7 @@ pub(crate) async fn resolve_plan_inner(
     let meta = fetch_as_metadata(client, &issuer).await?;
     // #307.5: only the resource (PRM) scopes; AS scopes_supported describes
     // everything the provider offers any client, not this resource.
+    // #522: within those, the WWW-Authenticate scope wins.
     let scope_source = prm_scopes.clone();
     let scopes = resolve_oauth_scopes(profile, server_scopes, scope_source.as_deref())
         .map_err(|e| McpOAuthError::Discovery(e.to_string()))?;

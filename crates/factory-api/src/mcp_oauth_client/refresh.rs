@@ -126,6 +126,40 @@ mod tests {
     }
 
     #[test]
+    fn oddly_typed_scope_does_not_discard_token_response() {
+        // #521: "scope": ["read"] used to fail the whole TokenWire
+        // deserialization and the caller reported a false
+        // 'token response missing access_token'.
+        let body = br#"{"access_token":"a","refresh_token":"r","scope":["read","write"]}"#;
+        let tok = parse_token_response(reqwest::StatusCode::OK, body)
+            .ok()
+            .unwrap();
+        assert_eq!(tok.access_token.expose_secret(), "a");
+        assert_eq!(tok.scope.as_deref(), Some("read write"));
+        // Other oddly typed optional fields are likewise absent, not fatal.
+        let body = br#"{"access_token":"a","refresh_token":42,"expires_in":{"x":1},"error":7}"#;
+        let tok = parse_token_response(reqwest::StatusCode::OK, body)
+            .ok()
+            .unwrap();
+        assert_eq!(tok.access_token.expose_secret(), "a");
+        assert!(tok.refresh_token.is_none());
+        assert_eq!(tok.expires_in, None);
+    }
+
+    #[test]
+    fn non_object_json_token_response_is_a_parse_error() {
+        let err = parse_token_response(reqwest::StatusCode::OK, br#"["not","an","object"]"#)
+            .err()
+            .unwrap();
+        match err {
+            TokenCallError::Transient(reason) => {
+                assert!(reason.contains("not a JSON object"), "{reason}");
+            }
+            TokenCallError::Rejected(_) => panic!("expected Transient parse error"),
+        }
+    }
+
+    #[test]
     fn token_error_description_is_bounded_and_control_free() {
         // #307.9: remote error text is stored in PostgreSQL; NUL would
         // reject the UPDATE and unbounded text bloats the column.

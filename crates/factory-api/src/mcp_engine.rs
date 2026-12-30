@@ -108,9 +108,10 @@ pub struct ResolvedMcpOAuth {
 }
 
 /// The previously registered dynamic client, reusable for a new login
-/// when discovery still describes the same issuer/endpoints. Reusing it
-/// keeps the `client_id` stable across logins, so runs started before a
-/// relogin do not fail with client-id drift (#308). Returns the stored
+/// when discovery still describes the same issuer/endpoints **and** the
+/// client was registered for exactly this callback URL (#520). Reusing
+/// it keeps the `client_id` stable across logins, so runs started before
+/// a relogin do not fail with client-id drift (#308). Returns the stored
 /// (`client_id`, `token_endpoint_auth_method`) when every compared field
 /// matches verbatim; None forces a fresh registration.
 fn reusable_client_id(
@@ -119,9 +120,19 @@ fn reusable_client_id(
     resource: &str,
     token_endpoint: &str,
     registration_endpoint: Option<&str>,
+    callback_url: &str,
 ) -> Option<(String, Option<String>)> {
     let stored = stored?;
     let client_id = stored.client_id.as_deref()?;
+    // Only a dynamically registered client can be reused: an
+    // operator-profile client_id has no secret once the profile is
+    // removed, so reusing it fails every login (#520 case b).
+    if !stored.dynamically_registered || stored.client_profile.is_some() {
+        return None;
+    }
+    if stored.redirect_uri.as_deref() != Some(callback_url) {
+        return None;
+    }
     if stored.issuer.as_deref() == Some(issuer)
         && stored.resource.as_deref() == Some(resource)
         && stored.token_endpoint.as_deref() == Some(token_endpoint)
@@ -174,39 +185,46 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
         )
         .await?;
         // Public-only DCR when discovery gave no client identity.
-        let (client_id, auth_method) = if let Some(id) = plan.client_id.clone() {
-            let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
-            (Some(id), Some(method.to_owned()))
-        } else if let Some((id, method)) = reusable_client_id(
-            server.oauth_metadata.as_ref(),
-            &plan.issuer,
-            &plan.resource,
-            &plan.token_endpoint,
-            plan.registration_endpoint.as_deref(),
-        ) {
-            // Reuse the client registered by the previous login: a fresh
-            // registration here would change client_id and break runs
-            // already in progress that snapshotted the old one (#308).
-            (Some(id), method)
-        } else {
-            let reg_url = plan
-                .registration_endpoint
-                .as_deref()
-                .ok_or(McpEngineError::NoClientIdentity)?;
-            let reg_url =
-                Url::parse(reg_url).map_err(|_| McpEngineError::InvalidRegistrationEndpoint)?;
-            let registered = register_dynamic_client(
-                &self.client,
-                &reg_url,
+        // `dynamically_registered`/`redirect_uri` record where the stored
+        // client came from, so a later login can reuse it only if it was
+        // dynamically registered for the same callback URL (#520).
+        let (client_id, auth_method, dynamically_registered, redirect_uri) =
+            if let Some(id) = plan.client_id.clone() {
+                let method = profile.map_or("none", |p| p.token_endpoint_auth_method.as_str());
+                (Some(id), Some(method.to_owned()), false, None)
+            } else if let Some((id, method)) = reusable_client_id(
+                server.oauth_metadata.as_ref(),
+                &plan.issuer,
+                &plan.resource,
+                &plan.token_endpoint,
+                plan.registration_endpoint.as_deref(),
                 callback_url,
-                plan.scopes.as_deref(),
-            )
-            .await?;
-            (
-                Some(registered.client_id),
-                Some(registered.token_endpoint_auth_method),
-            )
-        };
+            ) {
+                // Reuse the client registered by the previous login: a fresh
+                // registration here would change client_id and break runs
+                // already in progress that snapshotted the old one (#308).
+                (Some(id), method, true, Some(callback_url.to_owned()))
+            } else {
+                let reg_url = plan
+                    .registration_endpoint
+                    .as_deref()
+                    .ok_or(McpEngineError::NoClientIdentity)?;
+                let reg_url =
+                    Url::parse(reg_url).map_err(|_| McpEngineError::InvalidRegistrationEndpoint)?;
+                let registered = register_dynamic_client(
+                    &self.client,
+                    &reg_url,
+                    callback_url,
+                    plan.scopes.as_deref(),
+                )
+                .await?;
+                (
+                    Some(registered.client_id),
+                    Some(registered.token_endpoint_auth_method),
+                    true,
+                    Some(callback_url.to_owned()),
+                )
+            };
         Ok(ResolvedMcpOAuth {
             authorization_endpoint: plan.authorization_endpoint.clone(),
             metadata: McpOAuthMetadata {
@@ -222,6 +240,8 @@ impl McpOAuthEngine for ApiMcpOAuthEngine {
                 scopes_granted: None,
                 authorization_response_iss_parameter_supported: plan
                     .authorization_response_iss_parameter_supported,
+                redirect_uri,
+                dynamically_registered,
             },
         })
     }
@@ -282,8 +302,12 @@ mod tests {
             scopes_requested: None,
             scopes_granted: None,
             authorization_response_iss_parameter_supported: None,
+            redirect_uri: Some("https://factory.example/callback".to_owned()),
+            dynamically_registered: true,
         }
     }
+
+    const CALLBACK: &str = "https://factory.example/callback";
 
     #[test]
     fn stored_client_id_reused_only_for_identical_endpoints() {
@@ -294,6 +318,7 @@ mod tests {
             "https://mcp.example/mcp",
             "https://auth.example/token",
             Some("https://auth.example/register"),
+            CALLBACK,
         );
         assert_eq!(reused.as_ref().map(|(id, _)| id.as_str()), Some("cid-1"));
         assert!(
@@ -303,6 +328,7 @@ mod tests {
                 "https://mcp.example/mcp",
                 "https://auth.example/token",
                 Some("https://auth.example/register"),
+                CALLBACK,
             )
             .is_none()
         );
@@ -313,6 +339,7 @@ mod tests {
                 "https://mcp.example/mcp",
                 "https://auth.example/other-token",
                 Some("https://auth.example/register"),
+                CALLBACK,
             )
             .is_none()
         );
@@ -322,7 +349,65 @@ mod tests {
                 "https://auth.example",
                 "https://mcp.example/mcp",
                 "https://auth.example/token",
-                Some("https://auth.example/register")
+                Some("https://auth.example/register"),
+                CALLBACK,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn stored_client_id_not_reused_for_a_changed_callback_url() {
+        // #520 case (a): the provider registered the client for the old
+        // callback URL; a new callback URL must force fresh registration.
+        let meta = stored("https://auth.example");
+        assert!(
+            reusable_client_id(
+                Some(&meta),
+                "https://auth.example",
+                "https://mcp.example/mcp",
+                "https://auth.example/token",
+                Some("https://auth.example/register"),
+                "https://factory.example/other-callback",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn operator_profile_client_id_is_never_reused() {
+        // #520 case (b): the stored client came from an operator profile
+        // (client_profile set, client_secret_post); once the server's
+        // profile is removed there is no secret for it, so it must not
+        // be reused even when every other field matches.
+        let mut meta = stored("https://auth.example");
+        meta.client_profile = Some("github".to_owned());
+        meta.token_endpoint_auth_method = Some("client_secret_post".to_owned());
+        assert!(
+            reusable_client_id(
+                Some(&meta),
+                "https://auth.example",
+                "https://mcp.example/mcp",
+                "https://auth.example/token",
+                Some("https://auth.example/register"),
+                CALLBACK,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn non_dynamic_client_id_is_never_reused() {
+        let mut meta = stored("https://auth.example");
+        meta.dynamically_registered = false;
+        assert!(
+            reusable_client_id(
+                Some(&meta),
+                "https://auth.example",
+                "https://mcp.example/mcp",
+                "https://auth.example/token",
+                Some("https://auth.example/register"),
+                CALLBACK,
             )
             .is_none()
         );

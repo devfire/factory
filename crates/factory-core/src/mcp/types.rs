@@ -207,6 +207,18 @@ pub struct McpOAuthMetadata {
     pub scopes_granted: Option<String>,
     /// From AS metadata (RFC 9207): true refuses a callback without iss.
     pub authorization_response_iss_parameter_supported: Option<bool>,
+    /// The `redirect_uri` the stored `client_id` was registered with
+    /// (issue #520): a dynamically registered client is reusable only
+    /// when this equals the current callback URL. `#[serde(default)]`
+    /// so metadata stored before this field existed parses as absent
+    /// (and is therefore never reused).
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    /// Whether `client_id` came from dynamic client registration
+    /// (issue #520): operator-profile client IDs are never reusable,
+    /// because removing the profile leaves no secret for them.
+    #[serde(default)]
+    pub dynamically_registered: bool,
 }
 
 /// OAuth token bundle sealed at rest. Redacted `Debug`, no `Clone`/`Display`/`Serialize`.

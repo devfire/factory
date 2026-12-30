@@ -19,6 +19,8 @@ struct Inner {
     snapshot: Vec<RunMcpServerSnapshotEntry>,
     claim_lease: Option<DateTime<Utc>>,
     lease_held: bool,
+    /// Opt-in (#523): the first claim returns `None`, subsequent claims behave normally.
+    fail_first_claim: bool,
     commit_errors: usize,
     loads: usize,
     swap_after: Option<(usize, McpServerRecord)>,
@@ -62,6 +64,10 @@ impl McpExecutionStore for FakeStore {
         _: i64,
     ) -> Result<Option<DateTime<Utc>>, McpStoreError> {
         let mut g = self.inner.lock().unwrap();
+        if g.fail_first_claim {
+            g.fail_first_claim = false;
+            return Ok(None);
+        }
         if g.lease_held {
             return Ok(None);
         }
@@ -168,6 +174,7 @@ fn bundle(access: &str, refresh: Option<&str>) -> McpOAuthSecretBundle {
         refresh_token: refresh.map(SecretString::from),
     }
 }
+#[allow(clippy::too_many_lines)]
 fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMode) -> Fixture {
     let now = Utc::now();
     let tenant = Uuid::new_v4();
@@ -204,6 +211,8 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
             scopes_requested: None,
             scopes_granted: None,
             authorization_response_iss_parameter_supported: None,
+            redirect_uri: None,
+            dynamically_registered: false,
         }),
         oauth_scopes: None,
         oauth_client_profile: None,
@@ -239,6 +248,7 @@ fn fixture(expiry: Option<DateTime<Utc>>, refresh: Option<&str>, mode: RefreshMo
             snapshot: vec![snap.clone()],
             claim_lease: Some(now + chrono::Duration::seconds(30)),
             lease_held: false,
+            fail_first_claim: false,
             commit_errors: 0,
             loads: 0,
             swap_after: None,
@@ -458,6 +468,9 @@ async fn contender_waits_out_crashed_holders_lease_then_next_attempt_reclaims() 
     {
         let mut g = f.store.inner.lock().unwrap();
         g.row.as_mut().unwrap().token_expires_at = Some(f.now + chrono::Duration::seconds(10));
+        // A crashed holder's lease is live in the row, not just in the fake.
+        g.row.as_mut().unwrap().refresh_lease_until =
+            Some(f.now + chrono::Duration::seconds(LEASE_TTL_SECS));
         g.lease_held = true;
     }
     let started = tokio::time::Instant::now();
@@ -474,6 +487,33 @@ async fn contender_waits_out_crashed_holders_lease_then_next_attempt_reclaims() 
     assert_eq!(
         offers[0].access_token.as_ref().unwrap().expose_secret(),
         "new-access"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn contender_claims_free_lease_instead_of_waiting_out_budget() {
+    // #523: the first claim fails, then the re-read row has no live
+    // lease and the token is still expiring — the previous refresher
+    // gave up and released the lease. The contender must go back to
+    // claiming it at once, not poll for ~32s and fail.
+    let f = fixture(None, Some("r"), RefreshMode::Success);
+    {
+        let mut g = f.store.inner.lock().unwrap();
+        g.row.as_mut().unwrap().token_expires_at = Some(f.now + chrono::Duration::seconds(10));
+        g.row.as_mut().unwrap().refresh_lease_until = None;
+        g.fail_first_claim = true;
+    }
+    let started = tokio::time::Instant::now();
+    let offers = resolve(&f).await.unwrap();
+    assert_eq!(
+        offers[0].access_token.as_ref().unwrap().expose_secret(),
+        "new-access"
+    );
+    assert_eq!(*f.refresher.calls.lock().unwrap(), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(LEASE_TTL_SECS.unsigned_abs()),
+        "contender waited out the lease budget instead of reclaiming: {:?}",
+        started.elapsed()
     );
 }
 

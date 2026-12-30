@@ -389,6 +389,8 @@ impl McpOAuthEngine for FakeEngine {
             scopes_requested: None,
             scopes_granted: None,
             authorization_response_iss_parameter_supported: None,
+            redirect_uri: None,
+            dynamically_registered: false,
         };
         *self.seen_scope_meta.lock().unwrap() = Some(meta.clone());
         Ok(ResolvedMcpOAuth {

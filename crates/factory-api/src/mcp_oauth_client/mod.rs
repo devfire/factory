@@ -19,7 +19,6 @@ use chrono::{DateTime, TimeDelta, Utc};
 use factory_core::egress::{AddressScope, EgressNetworkPolicy};
 use factory_core::mcp_oauth::TokenEndpointAuthMethod;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
 
 pub const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -241,30 +240,54 @@ pub(crate) struct TokenResponse {
     pub scope: Option<String>,
 }
 
-/// Accepts `expires_in` as a number or a numeric string (some providers
-/// send `"3600"`); anything else is treated as absent rather than
-/// discarding an otherwise valid token response.
-fn de_lenient_expires_in<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(serde_json::Value::Number(n)) => n.as_u64(),
-        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
-        Some(_) | None => None,
-    })
-}
-
-#[derive(Deserialize, Default)]
+#[derive(Default)]
 struct TokenWire {
     access_token: Option<String>,
     refresh_token: Option<String>,
-    #[serde(default, deserialize_with = "de_lenient_expires_in")]
     expires_in: Option<u64>,
     scope: Option<String>,
     error: Option<String>,
     error_description: Option<String>,
+}
+
+/// Per-field lenient extraction from a JSON token response object (#521,
+/// generalizing #307 item 8): one oddly typed optional field (a `scope`
+/// array, a boolean `expires_in`, …) must not discard an otherwise valid
+/// response. Each field is read separately: a string field of another
+/// type is absent, `expires_in` accepts a number or numeric string, and
+/// `scope` accepts a string or an array of strings joined with spaces.
+fn token_wire_from_json(value: &serde_json::Value) -> Option<TokenWire> {
+    let obj = value.as_object()?;
+    let string = |key: &str| {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let expires_in = match obj.get("expires_in") {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        Some(_) | None => None,
+    };
+    let scope = match obj.get("scope") {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Array(items)) => {
+            let parts: Vec<&str> = items.iter().filter_map(serde_json::Value::as_str).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            }
+        }
+        Some(_) | None => None,
+    };
+    Some(TokenWire {
+        access_token: string("access_token"),
+        refresh_token: string("refresh_token"),
+        expires_in,
+        scope,
+        error: string("error"),
+        error_description: string("error_description"),
+    })
 }
 
 /// Form-encodes credentials for `Authorization: Basic` (RFC 6749 §2.3.1:
@@ -291,12 +314,14 @@ pub(crate) fn parse_token_response(
     bytes: &[u8],
 ) -> Result<TokenResponse, TokenCallError> {
     // GitHub may return form-encoded on some paths; support it as
-    // fallback, but only for non-JSON bodies: a JSON body that does not
-    // fit TokenWire is not form data, and re-parsing it as such would
-    // report a valid response as missing its access token.
-    let is_json = serde_json::from_slice::<serde_json::Value>(bytes).is_ok();
-    let wire: TokenWire = if is_json {
-        serde_json::from_slice(bytes).unwrap_or_default()
+    // fallback, but only for non-JSON bodies: a JSON body that is not an
+    // object is a real parse error, not form data, and re-parsing it as
+    // such would report a valid response as missing its access token.
+    let parsed_json = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+    let wire: TokenWire = if let Some(value) = parsed_json {
+        token_wire_from_json(&value).ok_or_else(|| {
+            TokenCallError::Transient("token response is not a JSON object".to_owned())
+        })?
     } else {
         let text = String::from_utf8_lossy(bytes);
         let mut map = HashMap::new();

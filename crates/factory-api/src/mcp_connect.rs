@@ -265,6 +265,8 @@ mod tests {
             scopes_requested: None,
             scopes_granted: None,
             authorization_response_iss_parameter_supported: iss_supported,
+            redirect_uri: None,
+            dynamically_registered: false,
         }
     }
 
