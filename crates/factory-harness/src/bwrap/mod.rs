@@ -31,6 +31,7 @@ use std::ffi::CStr;
 use std::fs::File;
 use std::io::{Seek as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -64,9 +65,29 @@ pub(super) async fn cancellable<T>(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<T, HarnessError> {
+    cancellable_with_flag(fut, deadline, cancel, &AtomicBool::new(false)).await
+}
+
+/// Like [`cancellable`], propagating `side_effect_started` onto the
+/// returned `Cancelled` or `Timeout` error when the step had already
+/// begun an outside effect (e.g. a git push or pull request creation).
+pub(super) async fn cancellable_with_flag<T>(
+    fut: impl Future<Output = Result<T, HarnessError>>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    side_effect_started: &AtomicBool,
+) -> Result<T, HarnessError> {
+    let tag = |kind: HarnessErrorKind| {
+        let err = HarnessError::new(kind);
+        if side_effect_started.load(Ordering::SeqCst) {
+            err.with_side_effect_started()
+        } else {
+            err
+        }
+    };
     tokio::select! {
-        () = cancel.cancelled() => Err(HarnessError::new(HarnessErrorKind::Cancelled)),
-        () = tokio::time::sleep_until(deadline) => Err(HarnessError::new(HarnessErrorKind::Timeout)),
+        () = cancel.cancelled() => Err(tag(HarnessErrorKind::Cancelled)),
+        () = tokio::time::sleep_until(deadline) => Err(tag(HarnessErrorKind::Timeout)),
         res = fut => res,
     }
 }

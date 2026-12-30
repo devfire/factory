@@ -3,6 +3,7 @@
 use super::{GitFailure, Remote, attempt_git, ws_err};
 use factory_core::error::HarnessError;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Delay before each retry; the attempt count is `len() + 1`.
@@ -65,28 +66,35 @@ pub(super) async fn run_git_retrying(
 /// Pushes `head_sha` to `target_ref`. A failed push may still have landed,
 /// so the remote ref is read back before pushing again.
 ///
+/// Sets `side_effect_started` right before each push attempt and clears it
+/// whenever `ls-remote` confirms the remote does not hold `head_sha` (#430).
+///
 /// # Errors
 ///
-/// Retryable only when the remote was confirmed *not* to hold `head_sha`;
-/// an unverifiable outcome is permanent.
+/// Retryable (and without `side_effect_started`) only when the remote was
+/// confirmed *not* to hold `head_sha`; an unverifiable or permanent push
+/// outcome carries `side_effect_started`.
 pub(super) async fn push_reconciled(
     worktree: &Path,
     remote: &Remote<'_>,
     target_ref: &str,
     head_sha: &str,
+    side_effect_started: &AtomicBool,
 ) -> Result<(), HarnessError> {
     let push_spec = format!("HEAD:{target_ref}");
     let push = ["push", "--quiet", remote.url(), "--", &push_spec];
     let mut delays = BACKOFF.into_iter();
+    side_effect_started.store(true, Ordering::SeqCst);
     loop {
         let Err(GitFailure { error, transient }) =
             attempt_git(Some(worktree), &push, Some(remote)).await
         else {
             return Ok(());
         };
-        // Permanent rejections carry no ambiguity.
+        // Permanent rejections carry no ambiguity, but the push was still
+        // attempted without an `ls-remote` confirmation of the remote state.
         if !transient && !error.is_retryable() {
-            return Err(error);
+            return Err(error.with_side_effect_started());
         }
         let ls_remote = ["ls-remote", "--", remote.url(), target_ref];
         let refs = run_git_retrying(Some(worktree), &ls_remote, remote)
@@ -96,6 +104,7 @@ pub(super) async fn push_reconciled(
                     format!("push outcome unknown: {error}; ref check failed: {check}"),
                     false,
                 )
+                .with_side_effect_started()
             })?;
         let landed = refs
             .lines()
@@ -103,8 +112,14 @@ pub(super) async fn push_reconciled(
         if landed {
             return Ok(());
         }
+        // Remote confirmed not to hold `head_sha`: clear the flag before
+        // backing off or returning the retryable error.
+        side_effect_started.store(false, Ordering::SeqCst);
         match delays.next() {
-            Some(delay) => back_off(delay, &error).await,
+            Some(delay) => {
+                back_off(delay, &error).await;
+                side_effect_started.store(true, Ordering::SeqCst);
+            }
             None => return Err(ws_err(error.to_string(), true)),
         }
     }

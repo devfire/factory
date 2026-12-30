@@ -70,8 +70,13 @@ pub(super) async fn finish_after_capture(
         Ok((artifacts, published))
     }
     .await;
-    let (collected_artifacts, published) =
-        delivered.map_err(|e| with_grant_spend(e, captured.usage_snapshot.as_ref(), session))?;
+    // The sandboxed command has already run before `finish_after_capture`,
+    // so every post-capture failure (artifact timeout, token mint failure,
+    // commit_author failure, cancellation, etc.) must carry
+    // `side_effect_started` (#429).
+    let (collected_artifacts, published) = delivered.map_err(|e| {
+        with_grant_spend(e, captured.usage_snapshot.as_ref(), session).with_side_effect_started()
+    })?;
 
     let mut outcome = TaskOutcome {
         exit_code: captured.exit_code,
@@ -323,9 +328,121 @@ mod tests {
         .unwrap();
 
         assert!(matches!(error.kind, HarnessErrorKind::Cancelled));
+        assert!(error.side_effect_started);
         assert_eq!(error.observed_cost_usd(), Some(cost));
         assert_eq!(error.observed_llm_debits(), [(connection, cost)]);
         assert_eq!(*forge.revoked.lock().unwrap(), ["minted"]);
+    }
+
+    #[derive(Debug)]
+    struct AlwaysTransientMintForge;
+
+    #[async_trait::async_trait]
+    impl ForgeTaskApi for AlwaysTransientMintForge {
+        async fn mint_token(
+            &self,
+            _grant: &RepositoryGrant,
+            _scope: factory_core::forge::TokenScope,
+        ) -> Result<factory_core::forge::ForgeToken, factory_core::forge::ForgeError> {
+            Err(factory_core::forge::ForgeError::Api)
+        }
+        async fn revoke_token(&self, _token: &factory_core::forge::ForgeToken) {}
+        async fn commit_author(
+            &self,
+            _token: Option<&factory_core::forge::ForgeToken>,
+        ) -> Result<factory_core::forge::CommitAuthor, factory_core::forge::ForgeError> {
+            unreachable!()
+        }
+        async fn create_change_request(
+            &self,
+            _token: &factory_core::forge::ForgeToken,
+            _grant: &RepositoryGrant,
+            _input: &factory_core::forge::ChangeRequestInput,
+            _trailer: &str,
+        ) -> Result<factory_core::forge::ChangeRequestRef, factory_core::forge::ForgeError>
+        {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_after_capture_marks_publish_token_failure_as_side_effect_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let api: Arc<dyn ForgeTaskApi> = Arc::new(AlwaysTransientMintForge);
+        let req = HarnessRequest {
+            run_id: factory_core::ids::RunId::new(),
+            task_id: factory_core::ids::TaskId::new(),
+            tenant_id: uuid::Uuid::nil(),
+            external_id: factory_core::ids::ExternalExecutionId::parse("mint-fail-test").unwrap(),
+            repo_url: "https://github.com/acme/app".to_owned(),
+            repository: Some(RepositoryGrant {
+                host: "github.com".to_owned(),
+                installation_id: 1,
+                forge_repository_id: 1,
+                owner: "acme".to_owned(),
+                name: "app".to_owned(),
+            }),
+            requested_by: "alice".to_owned(),
+            work_origin: None,
+            base_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
+            input_commit: factory_core::ids::CommitSha::parse(&"a".repeat(40)).unwrap(),
+            input_ref: None,
+            workspace_mode: WorkspaceMode::WritableWorktree,
+            network_access: NetworkAccess::Enabled,
+            command: HarnessCommand::Command {
+                argv: vec!["true".to_owned()],
+                env: std::collections::BTreeMap::new(),
+                max_output_bytes: factory_core::model::OutputByteLimit::try_new(1024).unwrap(),
+            },
+            input_files: Vec::new(),
+            expected_output_artifacts: Vec::new(),
+            publish_revision_ref: Some("refs/heads/factory/test".to_owned()),
+            change_request: None,
+            llm_credentials: Vec::new(),
+            mcp_servers: Vec::new(),
+            skills: Vec::new(),
+        };
+
+        let error = finish_after_capture(PostCapture {
+            req: &req,
+            workspace_dir: dir.path(),
+            out_dir: dir.path(),
+            remote_guard: &RemoteGuard::default(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            cancel: &tokio_util::sync::CancellationToken::new(),
+            forge: Some(&api),
+            captured: CapturedOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                omp_cost: None,
+                structured_output: None,
+                usage_snapshot: None,
+            },
+            trace: &factory_core::trace::TraceSink::discard(),
+            session: &ProxySession {
+                token_guard: None,
+                redaction_secrets: Vec::new(),
+                models_yml_path: None,
+                mcp_json_path: None,
+                mcp_config_yml_path: None,
+                proxy_socket_host_path: None,
+                scoped_providers: Vec::new(),
+                scoped_connections: Vec::new(),
+            },
+        })
+        .await
+        .err()
+        .unwrap();
+
+        assert!(matches!(
+            error.kind,
+            HarnessErrorKind::LaunchFailed {
+                retryable: true,
+                ..
+            }
+        ));
+        assert!(error.side_effect_started);
     }
 
     #[test]

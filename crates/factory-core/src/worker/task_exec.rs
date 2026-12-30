@@ -345,10 +345,11 @@ pub(super) async fn execute_dsl_task_state(
         // Flushed while the attempt still holds the lease.
         live.finish().await;
         trace.finish().await;
-        // A launch/workspace failure before any side effect (e.g. a
-        // transient forge error minting the publish token, #296) is
-        // pre-flight: a `RequiresReconciliation` step may retry/catch it
-        // instead of ending as `OutcomeUnknown`.
+        // A failure before any side effect (e.g. a transient forge error
+        // minting the publish token, #296, or a cancel/timeout during
+        // checkout, #430) is pre-flight: a `RequiresReconciliation` step
+        // may retry, requeue, or catch it instead of ending as
+        // `OutcomeUnknown`.
         let stage = match &executed {
             Err(err)
                 if !err.side_effect_started
@@ -356,6 +357,8 @@ pub(super) async fn execute_dsl_task_state(
                         err.kind,
                         HarnessErrorKind::LaunchFailed { .. }
                             | HarnessErrorKind::WorkspaceFailed { .. }
+                            | HarnessErrorKind::Timeout
+                            | HarnessErrorKind::Cancelled
                     ) =>
             {
                 FailureStage::PreFlight

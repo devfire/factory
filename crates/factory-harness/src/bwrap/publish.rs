@@ -14,6 +14,7 @@ use factory_core::model::{HarnessRequest, PublishedRevision, WorkspaceMode};
 use factory_core::trace::{GitOperation, TraceSink};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -90,18 +91,26 @@ impl Publication<'_> {
         } else {
             TokenScope::Push
         };
+        let side_effect_started = AtomicBool::new(false);
+        let flag = &side_effect_started;
         with_repository_token(
             self.forge,
             self.req.repository.as_ref(),
             scope,
             deadline,
             cancel,
-            |auth| async move { self.publish(auth.as_ref(), push_requested).await },
+            flag,
+            |auth| async move { self.publish(auth.as_ref(), push_requested, flag).await },
         )
         .await
     }
 
-    async fn publish(&self, auth: Option<&GitAuth>, push: bool) -> Result<Published, HarnessError> {
+    async fn publish(
+        &self,
+        auth: Option<&GitAuth>,
+        push: bool,
+        side_effect_started: &AtomicBool,
+    ) -> Result<Published, HarnessError> {
         let req = self.req;
         let trailer = attribution_trailer(&req.requested_by, req.run_id);
         let mut published = Published::default();
@@ -119,9 +128,10 @@ impl Publication<'_> {
                 req.run_id, req.task_id
             );
             let span = GitSpan::start(self.trace, GitOperation::Push);
-            // From here on a push may happen: mark failures as
-            // side-effect-started so the worker does not blindly retry (#296).
-            let commit = git::publish_revision(
+            // `publish_revision_tracked` sets `side_effect_started` right before
+            // the first push attempt and clears it if `ls-remote` confirms the
+            // remote was unchanged (#430).
+            let commit = git::publish_revision_tracked(
                 self.workspace_dir,
                 &req.repo_url,
                 target_ref,
@@ -130,9 +140,9 @@ impl Publication<'_> {
                 auth,
                 self.remote_guard,
                 req.change_request.is_some().then_some(&req.base_commit),
+                side_effect_started,
             )
-            .await
-            .map_err(HarnessError::with_side_effect_started);
+            .await;
             let commit = span.finish(commit)?;
             published.revision = Some(PublishedRevision {
                 revision_ref: target_ref.clone(),
@@ -151,6 +161,7 @@ impl Publication<'_> {
                 _ => trailer.clone(),
             };
             let span = GitSpan::start(self.trace, GitOperation::ChangeRequest);
+            side_effect_started.store(true, Ordering::SeqCst);
             let created = retry_forge(|| {
                 forge.create_change_request(auth.forge_token(), grant, input, &pr_trailer)
             })
@@ -269,14 +280,17 @@ mod tests {
             remote_guard: &guard,
             trace: &trace,
         };
-        let published = publication.publish(None, true).await.unwrap();
+        let ahead_flag = AtomicBool::new(false);
+        let published = publication.publish(None, true, &ahead_flag).await.unwrap();
+        assert!(ahead_flag.load(Ordering::SeqCst));
         assert_eq!(published.revision.unwrap().commit, ahead_sha);
         assert_eq!(
             sh_git(&src, &["rev-parse", &ahead_ref]).trim(),
             ahead_sha.as_str()
         );
 
-        // Clean checkout equal to base: refused with `no changes to publish`.
+        // Clean checkout equal to base: refused with `no changes to publish`
+        // before any push, so `side_effect_started` stays false (#430).
         let base_ws = tmp.path().join("base").join("workspace");
         git::checkout_revision(&url, &base_sha, None, &base_ws, None, &guard, &policy)
             .await
@@ -290,13 +304,61 @@ mod tests {
             remote_guard: &guard,
             trace: &trace,
         };
-        let err = publication.publish(None, true).await.unwrap_err();
+        let base_flag = AtomicBool::new(false);
+        let err = publication
+            .publish(None, true, &base_flag)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("no changes to publish"), "{err}");
+        assert!(!err.side_effect_started);
+        assert!(!base_flag.load(Ordering::SeqCst));
         let ref_check = std::process::Command::new("git")
             .current_dir(&src)
             .args(["rev-parse", "--verify", &base_ref])
             .output()
             .unwrap();
         assert!(!ref_check.status.success());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_publication_before_push_keeps_side_effect_started_false() {
+        let forge = Arc::new(crate::bwrap::repo_token::tests::SlowMintForge::default());
+        let api: Arc<dyn ForgeTaskApi> = forge.clone();
+        let sha = CommitSha::parse(&"a".repeat(40)).unwrap();
+        let mut req = make_publish_request(
+            "https://github.com/acme/app",
+            sha.clone(),
+            sha,
+            "refs/heads/factory/cancel-pre-push".to_owned(),
+        );
+        req.repository = Some(factory_core::forge::RepositoryGrant {
+            host: "github.com".to_owned(),
+            installation_id: 1,
+            forge_repository_id: 1,
+            owner: "acme".to_owned(),
+            name: "app".to_owned(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let guard = RemoteGuard::default();
+        let trace = TraceSink::discard();
+        let publication = Publication {
+            req: &req,
+            workspace_dir: dir.path(),
+            forge: Some(&api),
+            remote_guard: &guard,
+            trace: &trace,
+        };
+        let err = publication
+            .run(
+                Instant::now() + std::time::Duration::from_secs(30),
+                &forge.on_mint,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            factory_core::error::HarnessErrorKind::Cancelled
+        ));
+        assert!(!err.side_effect_started);
     }
 }

@@ -231,144 +231,151 @@ pub(super) async fn run_bwrap_and_capture(
     let mut child = cmd
         .spawn()
         .map_err(|e| launch_err(format!("failed to spawn bwrap: {e}"), true))?;
-    let (stdout_task, stderr_task) = spawn_output_readers(
-        &mut child,
-        max_output_bytes.get(),
-        stdout_mode,
-        &session.redaction_secrets,
-        output,
-        trace,
-    );
 
-    // Proxy-observed spend is carried on every failure path too, so a
-    // timed-out/cancelled attempt still debits the run. The snapshot is
-    // taken *after* revoking the grant (see `revoke_and_snapshot`).
-    let mut next_quota_check = Instant::now();
-    // The quota walk runs as a background task so a slow walk (a tree the
-    // sandbox fills with tiny files) never delays cancel, the deadline, or
-    // child-exit handling. The walk itself is entry-capped, so the task
-    // always finishes in bounded time; it is aborted on every exit path.
-    let mut quota_task: Option<tokio::task::JoinHandle<Result<bool, std::io::Error>>> = None;
-    let mut quota_started: Option<Instant> = None;
-    let status = loop {
-        tokio::select! {
-            () = cancel.cancelled() => {
-                kill_and_reap(&mut child).await;
-                if let Some(task) = quota_task.take() {
-                            task.abort();
-                        }
-                stop_readers(stdout_task, stderr_task).await;
-                return Err(
-                    revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Cancelled)).await,
-                );
-            }
-            () = tokio::time::sleep_until(deadline) => {
-                kill_and_reap(&mut child).await;
-                if let Some(task) = quota_task.take() {
-                            task.abort();
-                        }
-                stop_readers(stdout_task, stderr_task).await;
-                return Err(
-                    revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Timeout)).await,
-                );
-            }
-            () = tokio::time::sleep_until(next_quota_check) => {
-                // Start a check if none is running; a running check keeps
-                // being polled by the arm below, so cancel, the deadline,
-                // and child exit are never delayed by a walk.
-                if quota_task.is_none() {
-                    quota_started = Some(Instant::now());
-                    let workspace_dir = workspace_dir.to_path_buf();
-                    let out_dir = out_dir.to_path_buf();
-                    let child_pid = child.id();
-                    quota_task = Some(tokio::spawn(async move {
-                        over_disk_quota(&workspace_dir, &out_dir, workspace_baseline, child_pid)
-                            .await
-                    }));
-                }
-                next_quota_check = Instant::now() + SANDBOX_QUOTA_CHECK_INTERVAL;
-            }
-            check = async {
-                match quota_task.as_mut() {
-                    Some(task) => Some(task.await),
-                    None => std::future::pending().await,
-                }
-            } => {
-                quota_task = None;
-                let check_started = quota_started.take().unwrap_or_else(Instant::now);
-                let check = match check {
-                    Some(Ok(check)) => check,
-                    Some(Err(join_error)) => Err(std::io::Error::other(format!(
-                        "quota check task failed: {join_error}"
-                    ))),
-                    None => Ok(false),
-                };
-                match check {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        kill_and_reap(&mut child).await;
-                        stop_readers(stdout_task, stderr_task).await;
-                        let quota_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
-                            message: format!(
-                                "sandbox exceeded writable disk quota of {SANDBOX_WRITABLE_QUOTA_BYTES} bytes on /workspace or /out"
-                            ),
-                            retryable: false,
-                        });
-                        return Err(revoked_spend_error(session, quota_error).await);
+    // Every failure once the child process has spawned may follow an
+    // outside effect from the sandboxed command (#429).
+    async {
+        let (stdout_task, stderr_task) = spawn_output_readers(
+            &mut child,
+            max_output_bytes.get(),
+            stdout_mode,
+            &session.redaction_secrets,
+            output,
+            trace,
+        );
+
+        // Proxy-observed spend is carried on every failure path too, so a
+        // timed-out/cancelled attempt still debits the run. The snapshot is
+        // taken *after* revoking the grant (see `revoke_and_snapshot`).
+        let mut next_quota_check = Instant::now();
+        // The quota walk runs as a background task so a slow walk (a tree the
+        // sandbox fills with tiny files) never delays cancel, the deadline, or
+        // child-exit handling. The walk itself is entry-capped, so the task
+        // always finishes in bounded time; it is aborted on every exit path.
+        let mut quota_task: Option<tokio::task::JoinHandle<Result<bool, std::io::Error>>> = None;
+        let mut quota_started: Option<Instant> = None;
+        let status = loop {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    kill_and_reap(&mut child).await;
+                    if let Some(task) = quota_task.take() {
+                        task.abort();
                     }
-                    Err(error) => {
-                        // Unmeasurable is not over quota: an unreadable
-                        // directory (a normal permission-error test) must
-                        // not be reported, or retried, as a quota breach.
-                        kill_and_reap(&mut child).await;
-                        stop_readers(stdout_task, stderr_task).await;
-                        let measure_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
-                            message: format!(
-                                "sandbox disk usage could not be measured: {error}"
-                            ),
-                            retryable: false,
-                        });
-                        return Err(revoked_spend_error(session, measure_error).await);
-                    }
+                    stop_readers(stdout_task, stderr_task).await;
+                    return Err(
+                        revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Cancelled)).await,
+                    );
                 }
-                next_quota_check = Instant::now() + next_check_delay(check_started.elapsed());
+                () = tokio::time::sleep_until(deadline) => {
+                    kill_and_reap(&mut child).await;
+                    if let Some(task) = quota_task.take() {
+                        task.abort();
+                    }
+                    stop_readers(stdout_task, stderr_task).await;
+                    return Err(
+                        revoked_spend_error(session, HarnessError::new(HarnessErrorKind::Timeout)).await,
+                    );
+                }
+                () = tokio::time::sleep_until(next_quota_check) => {
+                    // Start a check if none is running; a running check keeps
+                    // being polled by the arm below, so cancel, the deadline,
+                    // and child exit are never delayed by a walk.
+                    if quota_task.is_none() {
+                        quota_started = Some(Instant::now());
+                        let workspace_dir = workspace_dir.to_path_buf();
+                        let out_dir = out_dir.to_path_buf();
+                        let child_pid = child.id();
+                        quota_task = Some(tokio::spawn(async move {
+                            over_disk_quota(&workspace_dir, &out_dir, workspace_baseline, child_pid)
+                                .await
+                        }));
+                    }
+                    next_quota_check = Instant::now() + SANDBOX_QUOTA_CHECK_INTERVAL;
+                }
+                check = async {
+                    match quota_task.as_mut() {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    quota_task = None;
+                    let check_started = quota_started.take().unwrap_or_else(Instant::now);
+                    let check = match check {
+                        Some(Ok(check)) => check,
+                        Some(Err(join_error)) => Err(std::io::Error::other(format!(
+                            "quota check task failed: {join_error}"
+                        ))),
+                        None => Ok(false),
+                    };
+                    match check {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            kill_and_reap(&mut child).await;
+                            stop_readers(stdout_task, stderr_task).await;
+                            let quota_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+                                message: format!(
+                                    "sandbox exceeded writable disk quota of {SANDBOX_WRITABLE_QUOTA_BYTES} bytes on /workspace or /out"
+                                ),
+                                retryable: false,
+                            });
+                            return Err(revoked_spend_error(session, quota_error).await);
+                        }
+                        Err(error) => {
+                            // Unmeasurable is not over quota: an unreadable
+                            // directory (a normal permission-error test) must
+                            // not be reported, or retried, as a quota breach.
+                            kill_and_reap(&mut child).await;
+                            stop_readers(stdout_task, stderr_task).await;
+                            let measure_error = HarnessError::new(HarnessErrorKind::WorkspaceFailed {
+                                message: format!(
+                                    "sandbox disk usage could not be measured: {error}"
+                                ),
+                                retryable: false,
+                            });
+                            return Err(revoked_spend_error(session, measure_error).await);
+                        }
+                    }
+                    next_quota_check = Instant::now() + next_check_delay(check_started.elapsed());
+                }
+                wait_res = child.wait() => break wait_res,
             }
-            wait_res = child.wait() => break wait_res,
+        };
+        if let Some(task) = quota_task.take() {
+            task.abort();
         }
-    };
-    if let Some(task) = quota_task.take() {
-        task.abort();
+        let status = match status {
+            Ok(status) => status,
+            Err(e) => {
+                stop_readers(stdout_task, stderr_task).await;
+                let wait_error = launch_err(format!("failed waiting for bwrap child: {e}"), true);
+                return Err(revoked_spend_error(session, wait_error).await);
+            }
+        };
+        let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
+        let (stdout_capture, stderr_capture) = join_tail_readers(stdout_task, stderr_task)
+            .await
+            .map_err(|e| with_grant_spend(e, usage_snapshot.as_ref(), session))?;
+
+        let (exit_code, stdout, stderr, omp_cost, structured_output) = finish_captured_output(
+            status,
+            stdout_capture,
+            &stderr_capture,
+            max_output_bytes,
+            stdout_mode,
+            &session.redaction_secrets,
+        );
+
+        Ok(CapturedOutput {
+            exit_code,
+            stdout,
+            stderr,
+            omp_cost,
+            structured_output,
+            usage_snapshot,
+        })
     }
-    let status = match status {
-        Ok(status) => status,
-        Err(e) => {
-            stop_readers(stdout_task, stderr_task).await;
-            let wait_error = launch_err(format!("failed waiting for bwrap child: {e}"), true);
-            return Err(revoked_spend_error(session, wait_error).await);
-        }
-    };
-    let usage_snapshot = revoke_and_snapshot(session.token_guard.take()).await;
-    let (stdout_capture, stderr_capture) = join_tail_readers(stdout_task, stderr_task)
-        .await
-        .map_err(|e| with_grant_spend(e, usage_snapshot.as_ref(), session))?;
-
-    let (exit_code, stdout, stderr, omp_cost, structured_output) = finish_captured_output(
-        status,
-        stdout_capture,
-        &stderr_capture,
-        max_output_bytes,
-        stdout_mode,
-        &session.redaction_secrets,
-    );
-
-    Ok(CapturedOutput {
-        exit_code,
-        stdout,
-        stderr,
-        omp_cost,
-        structured_output,
-        usage_snapshot,
-    })
+    .await
+    .map_err(HarnessError::with_side_effect_started)
 }
 
 /// Extra bytes the stored tail keeps past `max_bytes` so `finish_captured_output` can
@@ -528,10 +535,12 @@ mod tests {
         )
         .await;
 
+        let err = result.err().unwrap();
         assert!(matches!(
-            result.err().unwrap().kind,
+            err.kind,
             factory_core::error::HarnessErrorKind::WorkspaceFailed { .. }
         ));
+        assert!(!err.side_effect_started);
         assert!(!launched.exists());
     }
 
@@ -571,10 +580,12 @@ mod tests {
         )
         .await;
 
+        let err = result.err().unwrap();
         assert!(matches!(
-            result.err().unwrap().kind,
+            err.kind,
             factory_core::error::HarnessErrorKind::Timeout
         ));
+        assert!(err.side_effect_started);
         let span = spans.try_recv().unwrap();
         assert_eq!(span.status, factory_core::trace::SpanStatus::Aborted);
     }

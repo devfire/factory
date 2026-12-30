@@ -554,3 +554,228 @@ fn step_timeout_clamps_to_remaining_budgets() {
         Duration::ZERO
     );
 }
+
+struct FailingHarness {
+    make_error: Box<dyn Fn() -> HarnessError + Send + Sync>,
+}
+
+#[async_trait]
+impl HarnessRunner for FailingHarness {
+    async fn execute(
+        &self,
+        _: crate::model::HarnessRequest,
+        _: Instant,
+        _: CancellationToken,
+        _: crate::model::OutputSink,
+        _: crate::trace::TraceSink,
+    ) -> Result<crate::model::TaskOutcome, HarnessError> {
+        Err((self.make_error)())
+    }
+}
+
+#[derive(Default)]
+struct OutcomeRecordingStore {
+    retries: Mutex<Vec<String>>,
+    failures: Mutex<Vec<(TaskStatus, String)>>,
+}
+
+impl StubRunQueryStore for OutcomeRecordingStore {}
+
+#[async_trait]
+impl StubRunWorkerStore for OutcomeRecordingStore {
+    async fn renew_lease(
+        &self,
+        _: &crate::ports::LeaseFence,
+        _: Duration,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn record_attempt_started(
+        &self,
+        fence: &crate::ports::LeaseFence,
+        external_id: &ExternalExecutionId,
+        _kind: crate::model::AttemptKind,
+        started_at: DateTime<Utc>,
+    ) -> Result<TaskAttempt, RunStoreError> {
+        Ok(TaskAttempt {
+            id: AttemptId::new(),
+            task_id: fence.task_id,
+            attempt_number: 1,
+            external_execution_id: external_id.clone(),
+            status: AttemptStatus::Running,
+            exit_code: None,
+            cost_usd: None,
+            error_kind: None,
+            started_at,
+            finished_at: None,
+        })
+    }
+
+    async fn record_attempt_spend(
+        &self,
+        _: AttemptId,
+        _: CostUsd,
+        _: &[(uuid::Uuid, CostUsd)],
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn record_attempt_finished(
+        &self,
+        _: FinishAttemptRequest,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        Ok(())
+    }
+
+    async fn schedule_retry_fenced(
+        &self,
+        retry: ScheduleRetryTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        self.retries.lock().unwrap().push(retry.error_code);
+        Ok(())
+    }
+
+    async fn fail_task_fenced(
+        &self,
+        failure: crate::ports::FailTaskTransition,
+        _: DateTime<Utc>,
+    ) -> Result<(), RunStoreError> {
+        self.failures
+            .lock()
+            .unwrap()
+            .push((failure.task_status, failure.error_code));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn post_spawn_retryable_launch_failure_marks_requires_reconciliation_outcome_unknown() {
+    let store = Arc::new(OutcomeRecordingStore::default());
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    deps.harness = Arc::new(FailingHarness {
+        make_error: Box::new(|| {
+            HarnessError::launch_failed(
+                "publish token mint failed after command ran".to_owned(),
+                true,
+            )
+            .with_side_effect_started()
+        }),
+    });
+    claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+    let (workflow, _) = dsl_exec::parse_workflow(
+        "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: T\nstates:\n  T:\n    type: task\n    action:\n      kind: command\n      argv: [\"true\"]\n      workspace: writable_worktree\n      network: disabled\n    end: true\n",
+    )
+    .unwrap();
+    let factory_dsl::StateDef::Task(task_state) = &workflow.states["T"] else {
+        panic!("T is a task state");
+    };
+
+    execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(store.retries.lock().unwrap().is_empty());
+    assert_eq!(
+        *store.failures.lock().unwrap(),
+        [(TaskStatus::OutcomeUnknown, "HarnessError".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn pre_push_cancel_and_timeout_requeue_or_retry_requires_reconciliation() {
+    let (workflow, _) = dsl_exec::parse_workflow(
+        "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: T\nstates:\n  T:\n    type: task\n    action:\n      kind: git_publish\n    end: true\n",
+    )
+    .unwrap();
+    let factory_dsl::StateDef::Task(task_state) = &workflow.states["T"] else {
+        panic!("T is a task state");
+    };
+
+    // Shutdown cancel before side effects started -> requeued for immediate reclaim.
+    let store = Arc::new(OutcomeRecordingStore::default());
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+    deps.harness = Arc::new(FailingHarness {
+        make_error: Box::new(|| HarnessError::new(HarnessErrorKind::Cancelled)),
+    });
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    execute_dsl_task_state(&deps, &claimed, &workflow, task_state, shutdown)
+        .await
+        .unwrap();
+    assert_eq!(*store.retries.lock().unwrap(), ["WorkerShutdown"]);
+    assert!(store.failures.lock().unwrap().is_empty());
+
+    // Shutdown cancel after side effects started -> OutcomeUnknown.
+    let store = Arc::new(OutcomeRecordingStore::default());
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+    deps.harness = Arc::new(FailingHarness {
+        make_error: Box::new(|| {
+            HarnessError::new(HarnessErrorKind::Cancelled).with_side_effect_started()
+        }),
+    });
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    execute_dsl_task_state(&deps, &claimed, &workflow, task_state, shutdown)
+        .await
+        .unwrap();
+    assert!(store.retries.lock().unwrap().is_empty());
+    assert_eq!(
+        *store.failures.lock().unwrap(),
+        [(TaskStatus::OutcomeUnknown, "WorkerShutdown".to_owned())]
+    );
+
+    // Timeout before side effects started -> retried.
+    let store = Arc::new(OutcomeRecordingStore::default());
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+    deps.harness = Arc::new(FailingHarness {
+        make_error: Box::new(|| HarnessError::new(HarnessErrorKind::Timeout)),
+    });
+    execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*store.retries.lock().unwrap(), ["HarnessError"]);
+    assert!(store.failures.lock().unwrap().is_empty());
+
+    // Timeout after side effects started -> OutcomeUnknown.
+    let store = Arc::new(OutcomeRecordingStore::default());
+    let (mut deps, mut claimed, _) = test_deps(store.clone(), None);
+    claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+    deps.harness = Arc::new(FailingHarness {
+        make_error: Box::new(|| {
+            HarnessError::new(HarnessErrorKind::Timeout).with_side_effect_started()
+        }),
+    });
+    execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(store.retries.lock().unwrap().is_empty());
+    assert_eq!(
+        *store.failures.lock().unwrap(),
+        [(TaskStatus::OutcomeUnknown, "HarnessError".to_owned())]
+    );
+}

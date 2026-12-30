@@ -1,11 +1,12 @@
 //! Repository tokens that exist only while the step using them runs.
 
 use super::publish::{forge_err, retry_forge};
-use super::{cancellable, launch_err};
+use super::{cancellable_with_flag, launch_err};
 use crate::forge::GitAuth;
 use factory_core::error::HarnessError;
 use factory_core::forge::{ForgeTaskApi, RepositoryGrant, TokenScope};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -30,13 +31,14 @@ pub(super) async fn with_repository_token<T, F>(
     scope: TokenScope,
     deadline: Instant,
     cancel: &CancellationToken,
+    side_effect_started: &AtomicBool,
     step: impl FnOnce(Option<GitAuth>) -> F,
 ) -> Result<T, HarnessError>
 where
     F: Future<Output = Result<T, HarnessError>>,
 {
     let Some(grant) = grant else {
-        return cancellable(step(None), deadline, cancel).await;
+        return cancellable_with_flag(step(None), deadline, cancel, side_effect_started).await;
     };
     let Some(forge) = forge else {
         return Err(launch_err(
@@ -65,7 +67,7 @@ where
         .in_current_span()
     });
 
-    let result = cancellable(
+    let result = cancellable_with_flag(
         async {
             let token = minted_rx
                 .await
@@ -75,6 +77,7 @@ where
         },
         deadline,
         cancel,
+        side_effect_started,
     )
     .await;
 
@@ -160,6 +163,7 @@ pub(super) mod tests {
             TokenScope::Read,
             tokio::time::Instant::now() + Duration::from_secs(60),
             &cancel,
+            &std::sync::atomic::AtomicBool::new(false),
             |auth| {
                 assert_eq!(auth.unwrap().token(), "minted");
                 cancel.cancel();
@@ -170,6 +174,7 @@ pub(super) mod tests {
         .unwrap_err();
 
         assert!(matches!(error.kind, HarnessErrorKind::Cancelled));
+        assert!(!error.side_effect_started);
         assert_eq!(*forge.revoked.lock().unwrap(), ["minted"]);
     }
 
@@ -229,6 +234,7 @@ pub(super) mod tests {
             TokenScope::Read,
             tokio::time::Instant::now() + Duration::from_secs(60),
             &cancel,
+            &std::sync::atomic::AtomicBool::new(false),
             |auth| async move { Ok(auth.unwrap().token().to_owned()) },
         )
         .await

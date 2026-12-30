@@ -387,6 +387,7 @@ async fn publish_with_required_changes_refuses_clean_checkout_at_base() {
     .await
     .unwrap_err();
     assert!(!err.is_retryable(), "{err}");
+    assert!(!err.side_effect_started, "{err}");
     assert!(err.to_string().contains("no changes to publish"), "{err}");
     // Ref must not have been pushed.
     let ref_check = std::process::Command::new("git")

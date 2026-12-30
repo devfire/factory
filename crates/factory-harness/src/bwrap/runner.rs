@@ -217,7 +217,10 @@ impl BubblewrapRunner {
                 &captured.stdout,
                 &captured.stderr,
             )
-            .map_err(|e| with_grant_spend(e, captured.usage_snapshot.as_ref(), &session))?;
+            .map_err(|e| {
+                with_grant_spend(e, captured.usage_snapshot.as_ref(), &session)
+                    .with_side_effect_started()
+            })?;
         finish_after_capture(PostCapture {
             req: &req,
             workspace_dir: &workspace_dir,
@@ -251,6 +254,7 @@ impl BubblewrapRunner {
             TokenScope::Read,
             deadline,
             cancel,
+            &std::sync::atomic::AtomicBool::new(false),
             |auth| async move {
                 prepare_sandbox_dirs_and_checkout(
                     req,
@@ -515,7 +519,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let outcome = runner
             .execute(
-                req,
+                req.clone(),
                 deadline,
                 tokio_util::sync::CancellationToken::new(),
                 factory_core::model::OutputSink::discard(),
@@ -528,6 +532,33 @@ mod tests {
         assert_eq!(published.revision_ref, target_ref);
         assert_eq!(published.commit.as_str(), head_sha);
         assert_eq!(sh_git(&["rev-parse", &target_ref]).trim(), head_sha);
+
+        // With a change request and no diff against base, `git_publish` fails
+        // before pushing, so `side_effect_started` stays false (#430).
+        let pr_run_id = factory_core::ids::RunId::new();
+        let mut pr_req = req;
+        pr_req.run_id = pr_run_id;
+        pr_req.publish_revision_ref = Some(format!("refs/heads/factory/{pr_run_id}"));
+        pr_req.change_request = Some(
+            factory_core::forge::ChangeRequestInput::new(
+                format!("factory/{pr_run_id}"),
+                "main".to_owned(),
+                "PR title".to_owned(),
+                "PR body".to_owned(),
+            )
+            .unwrap(),
+        );
+        let err = runner
+            .execute(
+                pr_req,
+                deadline,
+                tokio_util::sync::CancellationToken::new(),
+                factory_core::model::OutputSink::discard(),
+                factory_core::trace::TraceSink::discard(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.side_effect_started, "{err}");
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub use remote::{HostResolver, RemoteGuard, SystemResolver};
 use remote::{PinError, Pinned, Remote};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -276,6 +277,38 @@ pub async fn publish_revision(
     guard: &RemoteGuard,
     require_changes_from: Option<&CommitSha>,
 ) -> Result<CommitSha, HarnessError> {
+    let side_effect_started = AtomicBool::new(false);
+    publish_revision_tracked(
+        worktree,
+        repo_url,
+        target_ref,
+        commit_message,
+        author,
+        auth,
+        guard,
+        require_changes_from,
+        &side_effect_started,
+    )
+    .await
+}
+
+/// Like [`publish_revision`], updating `side_effect_started` right before
+/// the first push attempt and clearing it when `ls-remote` confirms the
+/// remote was unchanged (#430). Callers racing this future against
+/// cancellation/timeout read `side_effect_started` so pre-push cancel/timeout
+/// stays pre-flight.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_revision_tracked(
+    worktree: &Path,
+    repo_url: &str,
+    target_ref: &str,
+    commit_message: &str,
+    author: &CommitAuthor,
+    auth: Option<&GitAuth>,
+    guard: &RemoteGuard,
+    require_changes_from: Option<&CommitSha>,
+    side_effect_started: &AtomicBool,
+) -> Result<CommitSha, HarnessError> {
     if target_ref.starts_with('-') || repo_url.starts_with('-') || url_embeds_credentials(repo_url)
     {
         return Err(ws_err("target_ref/repo_url invalid or credentialed", false));
@@ -326,7 +359,14 @@ pub async fn publish_revision(
 
     // Push target is the validated URL, never `origin`.
     assert_no_credentialed_remote(worktree).await?;
-    push_reconciled(worktree, &remote, target_ref, &head_sha).await?;
+    push_reconciled(
+        worktree,
+        &remote,
+        target_ref,
+        &head_sha,
+        side_effect_started,
+    )
+    .await?;
     Ok(commit)
 }
 

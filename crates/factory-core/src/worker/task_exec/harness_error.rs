@@ -4,9 +4,7 @@ use super::WorkerDeps;
 use crate::dsl_exec;
 use crate::error::{HarnessError, HarnessErrorKind, StoreError};
 use crate::ids::RelativeArtifactPath;
-use crate::model::{
-    AttemptErrorKind, AttemptStatus, ClaimedTask, IdempotencyPolicy, TaskAttempt, TaskStatus,
-};
+use crate::model::{AttemptErrorKind, AttemptStatus, ClaimedTask, TaskAttempt, TaskStatus};
 use crate::ports::{FinishAttemptRequest, NewArtifact, ScheduleRetryTransition};
 use crate::worker::commit::{claimed_fence, fail_claimed, retry_transient_commit};
 use crate::worker::failure_report::FailureEvidence;
@@ -59,7 +57,7 @@ pub(super) async fn handle_harness_error(
     .await?;
 
     if shutdown_cancelled
-        && handle_shutdown_cancellation(deps, claimed, &ctx, attempt, finished_at).await?
+        && handle_shutdown_cancellation(deps, claimed, &ctx, attempt, stage, finished_at).await?
     {
         return Ok(());
     }
@@ -142,13 +140,17 @@ fn captured_output_log(
 }
 
 /// Worker shutdown cancelled this execution: that is not a task failure.
-/// Requeue `SafeToRepeat` tasks for immediate reclaim /// and mark `RequiresReconciliation` tasks `OutcomeUnknown`, which fails the
-/// run so it cannot sit `running` with nothing left to execute. Returns `Ok(true)` if the cancellation was handled.
+/// Requeue repeatable tasks (`SafeToRepeat`, or `RequiresReconciliation`
+/// still in `PreFlight` before any side effect started, #430) for immediate
+/// reclaim, and mark non-repeatable tasks `OutcomeUnknown`, which fails the
+/// run so it cannot sit `running` with nothing left to execute. Returns
+/// `Ok(true)` if the cancellation was handled.
 async fn handle_shutdown_cancellation(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
     ctx: &OutcomeContext<'_>,
     attempt: &TaskAttempt,
+    stage: FailureStage,
     finished_at: DateTime<Utc>,
 ) -> Result<bool, StoreError> {
     info!(
@@ -157,40 +159,38 @@ async fn handle_shutdown_cancellation(
         attempt = attempt.attempt_number,
         "worker shutdown cancelled task"
     );
-    if claimed.task.idempotency_policy == IdempotencyPolicy::SafeToRepeat
-        && finished_at < claimed.run.wall_clock_deadline_at
-    {
-        let retry = ScheduleRetryTransition {
-            fence: claimed_fence(claimed),
-            next_run_at: finished_at,
-            error_code: TaskErrorCode::WorkerShutdown.name().to_owned(),
-            message: "worker shut down mid-task; requeued for reclaim"
-                .to_owned()
-                .into(),
-            artifacts: Vec::new(),
-            active_seconds_delta: ctx.active_delta,
-        };
-        retry_transient_commit(
-            &deps.config.commit_retry_policy,
-            "schedule_retry_fenced",
-            || deps.store.schedule_retry_fenced(retry.clone(), finished_at),
-        )
-        .await?;
-        return Ok(true);
+    if stage.is_repeatable(claimed.task.idempotency_policy) {
+        if finished_at < claimed.run.wall_clock_deadline_at {
+            let retry = ScheduleRetryTransition {
+                fence: claimed_fence(claimed),
+                next_run_at: finished_at,
+                error_code: TaskErrorCode::WorkerShutdown.name().to_owned(),
+                message: "worker shut down mid-task; requeued for reclaim"
+                    .to_owned()
+                    .into(),
+                artifacts: Vec::new(),
+                active_seconds_delta: ctx.active_delta,
+            };
+            retry_transient_commit(
+                &deps.config.commit_retry_policy,
+                "schedule_retry_fenced",
+                || deps.store.schedule_retry_fenced(retry.clone(), finished_at),
+            )
+            .await?;
+            return Ok(true);
+        }
+        return Ok(false);
     }
-    if claimed.task.idempotency_policy == IdempotencyPolicy::RequiresReconciliation {
-        fail_claimed(
-            deps.store.as_ref(),
-            &deps.config.commit_retry_policy,
-            claimed,
-            TaskStatus::OutcomeUnknown,
-            TaskErrorCode::WorkerShutdown,
-            "worker shut down mid-task; outcome unknown".to_owned(),
-            ctx.active_delta,
-            finished_at,
-        )
-        .await?;
-        return Ok(true);
-    }
-    Ok(false)
+    fail_claimed(
+        deps.store.as_ref(),
+        &deps.config.commit_retry_policy,
+        claimed,
+        TaskStatus::OutcomeUnknown,
+        TaskErrorCode::WorkerShutdown,
+        "worker shut down mid-task; outcome unknown".to_owned(),
+        ctx.active_delta,
+        finished_at,
+    )
+    .await?;
+    Ok(true)
 }
