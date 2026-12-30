@@ -78,12 +78,14 @@ fn git_command(cwd: Option<&Path>, args: &[&str], pinned: Option<&Pinned>) -> Co
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        // `env_clear` alone does not stop curl reading `~/.netrc` or ssh
-        // reading `~/.ssh`: both resolve home from the passwd entry when
-        // `HOME` is unset. Pinning it to `/dev/null` (like the global
-        // config above) makes those paths unreachable; git needs no
-        // writable home because its config is pinned and the credential
-        // helper is empty.
+        // `env_clear` alone does not stop curl reading `~/.netrc`, because
+        // libcurl falls back to the passwd entry when `HOME` is unset.
+        // Pinning `HOME` to `/dev/null` makes `~/.netrc` unreachable; git
+        // needs no writable home because its config is pinned and the
+        // credential helper is empty. OpenSSH ignores `$HOME` and reads
+        // `pw_dir` directly, so SSH keys and user `known_hosts` are
+        // disabled explicitly in `remote.rs` (`IdentityFile=none`,
+        // `UserKnownHostsFile=/dev/null`).
         .env("HOME", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", pinned.map_or("file", |p| p.protocol))
         .env("GIT_TERMINAL_PROMPT", "0")

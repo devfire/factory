@@ -2,8 +2,9 @@ use super::*;
 use std::path::Path;
 use std::sync::Arc;
 
-/// `env_clear` must not leave curl/ssh free to read the operator's
-/// `~/.netrc` / `~/.ssh` (issue #295): the child's home is pinned.
+/// `env_clear` must not leave curl free to read the operator's `~/.netrc`
+/// (issue #295): the child's home is pinned. (OpenSSH ignores `$HOME` and
+/// is isolated via `core.sshCommand` in `remote.rs`.)
 #[test]
 fn git_child_home_cannot_supply_credentials() {
     let cmd = git_command(None, &["ls-remote"], None);

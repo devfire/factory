@@ -238,9 +238,16 @@ impl<'a> Remote<'a> {
                 };
                 // Command-line options beat every ssh_config rewrite.
                 // `classify` limits `host` to shell-safe characters.
+                // OpenSSH expands `~` from the passwd entry rather than
+                // `$HOME`, and `IdentitiesOnly=yes` only suppresses agent
+                // keys — `IdentityFile=none` and `UserKnownHostsFile=/dev/null`
+                // stop `ssh` from using the worker account's `~/.ssh/id_*`
+                // keys or personal `known_hosts` (only system-configured
+                // `GlobalKnownHostsFile` remains trusted).
                 let ssh = format!(
                     "core.sshCommand=ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes \
-                     -o IdentityAgent=none -o StrictHostKeyChecking=yes \
+                     -o IdentityAgent=none -o IdentityFile=none -o UserKnownHostsFile=/dev/null \
+                     -o StrictHostKeyChecking=yes \
                      -o HostName={ip} -o HostKeyAlias='{alias}' \
                      -o CanonicalizeHostname=no -o ControlPath=none"
                 );

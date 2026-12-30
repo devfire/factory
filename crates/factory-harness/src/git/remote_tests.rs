@@ -278,20 +278,108 @@ async fn ssh_connects_to_the_checked_address() {
     assert!(hits.load(Ordering::SeqCst) >= 1);
 }
 
-/// SSH must not read the operator's ssh config or default identities
-/// (issue #295): `-F /dev/null` plus no agent/default keys.
+/// SSH must not read the operator's ssh config, default identities, or
+/// personal `known_hosts` (issues #295, #368): verify with OpenSSH's own
+/// `-G` config dump and a live `-v` probe against a loopback listener.
 #[tokio::test]
 async fn ssh_pin_uses_no_user_config_or_default_identities() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _sent = socket.write_all(b"SSH-1.0-test\r\n").await;
+        let _read = socket.read(&mut [0; 256]).await;
+    });
+
     let guard = RemoteGuard::unrestricted(script(&[&["127.0.0.1"]]));
-    let pinned = Remote::parse("ssh://git@forge.test/o/r.git", None, &guard)
-        .unwrap()
-        .pin()
+    let pinned = Remote::parse(
+        &format!("ssh://git@forge.test:{port}/o/r.git"),
+        None,
+        &guard,
+    )
+    .unwrap()
+    .pin()
+    .await
+    .unwrap();
+    let ssh_cmd = pinned
+        .config
+        .iter()
+        .find_map(|c| c.strip_prefix("core.sshCommand="))
+        .expect("ssh pin sets core.sshCommand");
+
+    // 1. OpenSSH effective configuration (`ssh -G`): no default identity
+    // files, no agent, and no personal `~/.ssh/known_hosts`.
+    let dump = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{ssh_cmd} -G git@forge.test"))
+        .env_clear()
+        .env("PATH", GIT_PATH)
+        .env("HOME", "/dev/null")
+        .stdin(Stdio::null())
+        .output()
         .await
         .unwrap();
-    let ssh = pinned.config.join(" ");
-    for option in ["-F /dev/null", "IdentitiesOnly=yes", "IdentityAgent=none"] {
-        assert!(ssh.contains(option), "{ssh}");
-    }
+    assert!(
+        dump.status.success(),
+        "ssh -G failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let config = String::from_utf8_lossy(&dump.stdout);
+    let identity_files: Vec<&str> = config
+        .lines()
+        .filter(|line| line.starts_with("identityfile "))
+        .collect();
+    assert_eq!(identity_files, vec!["identityfile none"], "{config}");
+    let user_known_hosts: Vec<&str> = config
+        .lines()
+        .filter(|line| line.starts_with("userknownhostsfile "))
+        .collect();
+    assert_eq!(
+        user_known_hosts,
+        vec!["userknownhostsfile /dev/null"],
+        "{config}"
+    );
+    assert!(
+        config.lines().any(|l| l == "identitiesonly yes"),
+        "{config}"
+    );
+    assert!(
+        config.lines().any(|l| l == "identityagent none"),
+        "{config}"
+    );
+    assert!(
+        config.lines().any(|l| matches!(
+            l,
+            "stricthostkeychecking yes" | "stricthostkeychecking true"
+        )),
+        "{config}"
+    );
+
+    // 2. Live `ssh -v` probe against loopback: OpenSSH logs identity files
+    // right after `Connection established.` (before protocol exchange).
+    let probe = Command::new("sh")
+        .arg("-c")
+        .arg(format!("{ssh_cmd} -v -p {port} git@forge.test"))
+        .env_clear()
+        .env("PATH", GIT_PATH)
+        .env("HOME", "/dev/null")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    assert!(
+        stderr.contains("Connection established."),
+        "ssh -v did not reach post-connect identity loading:\n{stderr}"
+    );
+    assert!(
+        !stderr.to_ascii_lowercase().contains("identity file"),
+        "ssh -v attempted to load default identity files:\n{stderr}"
+    );
 }
 
 #[test]
