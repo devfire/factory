@@ -76,8 +76,13 @@ async fn one_record_per_mcp_request_and_unanswered_ones_are_cancelled() {
         {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write","arguments":{"k":"v"}}}
     ]"#;
     socket_request(socket.path(), "POST", "/mcp/github", batch, &[]).await;
-    let records = drain(&mut rx, 2).await;
-    assert_eq!(statuses(&records), [SpanStatus::Refused, SpanStatus::Ok]);
+    // Id 2 got no answer in the 200, so it is cancelled as soon as the
+    // response is relayed, not when the step ends.
+    let records = drain(&mut rx, 3).await;
+    assert_eq!(
+        statuses(&records),
+        [SpanStatus::Refused, SpanStatus::Ok, SpanStatus::Cancelled]
+    );
     let SpanDetail::Mcp(denied) = &records[0].detail else {
         panic!("{records:?}");
     };
@@ -87,8 +92,47 @@ async fn one_record_per_mcp_request_and_unanswered_ones_are_cancelled() {
     );
 
     guard.revoke().close_ledger();
-    let left = drain(&mut rx, 1).await;
-    assert_eq!(statuses(&left), [SpanStatus::Cancelled]);
+    let left = drain(&mut rx, 0).await;
+    assert_eq!(left, []);
+}
+
+#[tokio::test]
+async fn a_dropped_mcp_client_is_recorded_as_cancelled_before_revoke() {
+    // #511: a client that gives up mid-call must not be recorded as running
+    // until the step ends.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_mcp(&upstream, McpTransport::Http);
+    let (sink, mut rx) = TraceSink::channel(4);
+    guard.set_trace(sink);
+    let path = socket.path().to_owned();
+    let request = tokio::spawn(async move {
+        socket_request(
+            &path,
+            "POST",
+            "/mcp/github",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            &[],
+        )
+        .await
+    });
+    while upstream
+        .received_requests()
+        .await
+        .is_none_or(|received| received.is_empty())
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    request.abort();
+    let records = drain(&mut rx, 1).await;
+    assert_eq!(statuses(&records), [SpanStatus::Cancelled]);
+    guard.revoke().close_ledger();
+    let left = drain(&mut rx, 0).await;
+    assert_eq!(left, []);
 }
 
 #[tokio::test]

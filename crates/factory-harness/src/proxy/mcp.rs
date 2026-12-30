@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use super::ProxyState;
 use super::grant::{Grant, McpGrantConfig, grant_for};
 use super::mcp_relay::{RelayContext, admit, build_mcp_response, local_response};
-use super::mcp_trace::McpRequests;
+use super::mcp_trace::{McpPendingGuard, McpRequests};
 use super::server::error_response;
 
 const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -351,6 +351,9 @@ pub(crate) async fn handle_mcp_request(
     };
     let (McpRoute::Server { name } | McpRoute::Messages { name, .. }) = &route;
     let name = name.clone();
+    // Legacy SSE message posts are answered on a separate stream that
+    // outlives this request, so they get no pending guard.
+    let is_messages = matches!(route, McpRoute::Messages { .. });
     let Some(config) = grant.mcp_servers.get(&name).cloned() else {
         return error_response(StatusCode::NOT_FOUND, "MCP server not found");
     };
@@ -438,6 +441,10 @@ pub(crate) async fn handle_mcp_request(
     let ids = requests.ids();
     grant.usage.mcp_sent(&name, requests);
     let fail = |error: &str| grant.usage.mcp_failed(&name, &ids, error);
+    // Dropped before every id is answered, this records the ids still
+    // waiting as cancelled instead of leaving them until the step ends.
+    let pending = (!is_messages && !ids.is_empty())
+        .then(|| McpPendingGuard::new(Arc::clone(&grant.usage), name.clone(), ids.clone()));
     let upstream = tokio::select! {
         () = grant.usage.cancel.cancelled() => return error_response(StatusCode::BAD_GATEWAY, "request cancelled"),
         r = tokio::time::timeout_at(deadline, rb.send()) => match r {
@@ -458,11 +465,16 @@ pub(crate) async fn handle_mcp_request(
         config: &config,
         permit,
         deadline,
+        pending,
     };
-    let response = build_mcp_response(upstream, ctx, request_id, local_errors).await;
-    // A cancelled request is recorded when the grant closes.
+    let (response, pending) = build_mcp_response(upstream, ctx, request_id, local_errors).await;
+    // A guard still held here settles as an error on an error status and
+    // as cancelled on drop; a guard moved into a stream body settles there.
     if !response.status().is_success() && !grant.usage.cancel.is_cancelled() {
-        fail("MCP upstream returned an error");
+        match pending {
+            Some(guard) => guard.fail("MCP upstream returned an error"),
+            None => fail("MCP upstream returned an error"),
+        }
     }
     response
 }

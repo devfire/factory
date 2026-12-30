@@ -1096,8 +1096,67 @@
   // model, tool, MCP and git spans, followed only while the tab is showing.
   // Span names come from providers, servers and agents: text nodes only.
   let traceSource = null;
-  const newTrace = runId => ({ runId, spans: [], seq: 0, done: false, failed: false });
+  const newTrace = runId => ({
+    runId, spans: [], seq: 0, done: false, failed: false,
+    totalsSeq: 0, serverTotals: null,
+    live: { llmCalls: 0, input: 0, output: 0, cache: 0, cost: 0 },
+  });
   let trace = newTrace(null);
+
+  function traceRoot() {
+    return drawer?.open ? drawer : document;
+  }
+
+  // Totals are the last server totals plus model calls streamed since them:
+  // the server totals lag a running step (spend is recorded when it ends),
+  // while the spans themselves are already stored.
+  function displayTraceTotals(target) {
+    const root = traceRoot();
+    const totalsEl = root.querySelector('[data-trace-totals]');
+    if (!totalsEl) return;
+    if (!target.serverTotals) {
+      const num = sel => Number(root.querySelector(sel)?.textContent) || 0;
+      target.serverTotals = {
+        cost: Math.round(num('[data-trace-cost]') * 1e6),
+        unattributed: Math.round(num('[data-trace-unattributed]') * 1e6),
+        llmCalls: num('[data-trace-llm-calls]'),
+        input: num('[data-trace-input-tokens]'),
+        output: num('[data-trace-output-tokens]'),
+        cache: num('[data-trace-cache-tokens]'),
+      };
+    }
+    const { unattributed } = target.serverTotals;
+    const cost = target.serverTotals.cost + target.live.cost;
+    const llmCalls = target.serverTotals.llmCalls + target.live.llmCalls;
+    const input = target.serverTotals.input + target.live.input;
+    const output = target.serverTotals.output + target.live.output;
+    const cache = target.serverTotals.cache + target.live.cache;
+    const set = (sel, value) => {
+      const el = root.querySelector(sel);
+      if (el) el.textContent = value;
+    };
+    set('[data-trace-cost]', (cost / 1e6).toFixed(4));
+    set('[data-trace-unattributed]', (unattributed / 1e6).toFixed(4));
+    set('[data-trace-llm-calls]', String(llmCalls));
+    set('[data-trace-input-tokens]', String(input));
+    set('[data-trace-output-tokens]', String(output));
+    set('[data-trace-cache-tokens]', String(cache));
+  }
+
+  function applyTraceTotals(target, event) {
+    if (target !== trace) return;
+    target.serverTotals = {
+      cost: event.totals.cost_micros,
+      unattributed: event.totals.unattributed_micros,
+      llmCalls: event.totals.llm_calls,
+      input: event.totals.tokens.input,
+      output: event.totals.tokens.output,
+      cache: event.totals.tokens.cache_read,
+    };
+    target.totalsSeq = event.seq;
+    target.live = { llmCalls: 0, input: 0, output: 0, cache: 0, cost: 0 };
+    displayTraceTotals(target);
+  }
 
   function spanLabel(span) {
     const detail = span.detail;
@@ -1131,6 +1190,18 @@
   }
 
   // Bars are placed on the run's own time axis; an open span runs to its end.
+  // Layout is scheduled once per animation frame, not once per span, so
+  // opening a large trace is not quadratic.
+  let traceLayoutFrame = null;
+  function scheduleLayoutTrace() {
+    if (traceLayoutFrame !== null) return;
+    traceLayoutFrame = requestAnimationFrame(() => {
+      traceLayoutFrame = null;
+      const list = traceRoot().querySelector('[data-trace]');
+      if (list) layoutTrace(list);
+    });
+  }
+
   function layoutTrace(list) {
     const rows = [...list.children];
     const first = Math.min(...rows.map(row => Number(row.dataset.start)));
@@ -1165,7 +1236,8 @@
       for (const row of list.querySelectorAll('.is-leaf')) row.remove();
       for (const span of target.spans) spanRow(list, span);
     }
-    layoutTrace(list);
+    scheduleLayoutTrace();
+    displayTraceTotals(target);
     showTraceFailure(target.failed);
     if (traceSource && traceSource.readyState !== EventSource.CLOSED) return;
     if (target.done) return;
@@ -1181,6 +1253,7 @@
       showTraceFailure(true);
     };
     source.addEventListener('span', event => appendSpan(target, JSON.parse(event.data)));
+    source.addEventListener('totals', event => applyTraceTotals(target, JSON.parse(event.data)));
     source.addEventListener('done', () => {
       target.done = true;
       source.close();
@@ -1201,10 +1274,18 @@
     if (target !== trace || span.seq <= target.seq) return;
     target.seq = span.seq;
     target.spans.push(span);
+    if (span.seq > target.totalsSeq && span.detail.kind === 'llm') {
+      target.live.llmCalls += 1;
+      target.live.input += span.detail.tokens.input;
+      target.live.output += span.detail.tokens.output;
+      target.live.cache += span.detail.tokens.cache_read;
+      target.live.cost += span.detail.cost_micros;
+    }
     const list = (drawer?.open ? drawer : document).querySelector('[data-trace]');
     if (!list) return;
     spanRow(list, span);
-    layoutTrace(list);
+    scheduleLayoutTrace();
+    displayTraceTotals(target);
   }
 
   // ---------- Workflows index live updates ----------

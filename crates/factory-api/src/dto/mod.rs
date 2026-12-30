@@ -113,9 +113,10 @@ pub use trace_destinations::{
 };
 pub use traces::{
     AttemptTraceResponse, ModelTotalResponse, PromptRevisionResponse, PutTraceSettingsRequest,
-    RUN_SPAN_EVENT, SpanDetailDto, SpanListResponse, SpanResponse, SpanSourceDto, SpanStatusDto,
-    TokenCountsDto, TraceNodeKindDto, TraceNodeResponse, TraceResponse, TraceRevisionsResponse,
-    TraceSettingsResponse, TraceSkillResponse, TraceTotalsResponse,
+    RUN_SPAN_EVENT, RUN_TRACE_TOTALS_EVENT, SpanDetailDto, SpanListResponse, SpanResponse,
+    SpanSourceDto, SpanStatusDto, TokenCountsDto, TraceNodeKindDto, TraceNodeResponse,
+    TraceResponse, TraceRevisionsResponse, TraceSettingsResponse, TraceSkillResponse,
+    TraceTotalsEventResponse, TraceTotalsResponse,
 };
 pub use webhooks::{WebhookAckResponse, WebhookOutcomeDto};
 pub(crate) use work_items::validate_work_item_text;

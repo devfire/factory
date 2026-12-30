@@ -4525,9 +4525,10 @@ paths:
       - runs
       summary: Follow a run's model, tool, MCP and git spans as Server-Sent Events.
       description: |-
-        Each `span` event carries a `SpanResponse` whose `seq` is its event id. A
-        `done` event carrying a `RunStreamDoneResponse` closes the stream once the
-        run finishes.
+        Each `span` event carries a `SpanResponse` whose `seq` is its event id.
+        `totals` events carry a `TraceTotalsEventResponse` with updated totals
+        after each batch and before the stream ends. A `done` event carrying a
+        `RunStreamDoneResponse` closes the stream once the run finishes.
       operationId: stream_run_spans
       parameters:
       - name: run_id
@@ -12159,22 +12160,36 @@ components:
         cache_read:
           type: integer
           format: int64
+          description: Cache-read input tokens, the subset of input reported by the provider.
           minimum: 0
         cache_write:
           type: integer
           format: int64
+          description: Cache-write input tokens, the subset of input reported by the provider.
           minimum: 0
         input:
           type: integer
           format: int64
+          description: |-
+            Input tokens, normalized across providers: includes cache reads and
+            writes. Anthropic reports cache tokens apart from its headline input
+            count, while the other providers include them, so this field adds them
+            for Anthropic and leaves the others unchanged. Sums across providers
+            are comparable.
           minimum: 0
         output:
           type: integer
           format: int64
+          description: |-
+            Output tokens, normalized across providers: includes reasoning.
+            Google reports reasoning apart from its headline output count, while
+            the other providers include it, so this field adds it for Google and
+            leaves the others unchanged.
           minimum: 0
         reasoning:
           type: integer
           format: int64
+          description: Reasoning tokens, the subset of output reported by the provider.
           minimum: 0
     TokenType:
       type: string
@@ -12411,6 +12426,21 @@ components:
           type: string
         sha256:
           type: string
+    TraceTotalsEventResponse:
+      type: object
+      description: |-
+        Updated trace totals sent with span stream batches and before the stream
+        ends, so the header does not wait for a page refetch. `seq` is the last
+        span the totals cover.
+      required:
+      - seq
+      - totals
+      properties:
+        seq:
+          type: integer
+          format: int64
+        totals:
+          $ref: "#/components/schemas/TraceTotalsResponse"
     TraceTotalsResponse:
       type: object
       description: |-

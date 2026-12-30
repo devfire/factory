@@ -75,24 +75,11 @@ fn nanos(at: DateTime<Utc>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Input and output tokens as the convention counts them: input includes
-/// cache reads and writes, output includes reasoning. Anthropic reports the
-/// former apart, Google the latter.
+/// Input and output tokens as the convention counts them, via the shared
+/// normalization used for trace totals.
 fn totals(provider: &str, tokens: TokenCounts) -> (u64, u64) {
-    let input = if provider == "anthropic" {
-        tokens
-            .input
-            .saturating_add(tokens.cache_read)
-            .saturating_add(tokens.cache_write)
-    } else {
-        tokens.input
-    };
-    let output = if provider == "google" {
-        tokens.output.saturating_add(tokens.reasoning)
-    } else {
-        tokens.output
-    };
-    (input, output)
+    let tokens = tokens.normalized_for_provider(provider);
+    (tokens.input, tokens.output)
 }
 
 fn provider_name(provider: &str) -> &str {

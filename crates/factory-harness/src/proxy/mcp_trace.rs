@@ -5,6 +5,7 @@
 //! Only names and error codes are kept: never URLs (an SSE message path
 //! carries a token), arguments, results or error messages.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -152,13 +153,60 @@ impl GrantUsage {
 
     /// Ends waiting requests that will get no answer.
     pub(super) fn mcp_failed(&self, server: &str, ids: &[String], error: &str) {
+        self.mcp_settled(server, ids, SpanStatus::Error, Some(error));
+    }
+
+    /// Records waiting requests the client gave up on as cancelled.
+    pub(super) fn mcp_cancelled(&self, server: &str, ids: &[String]) {
+        self.mcp_settled(
+            server,
+            ids,
+            SpanStatus::Cancelled,
+            Some("request cancelled"),
+        );
+    }
+
+    fn mcp_settled(&self, server: &str, ids: &[String], status: SpanStatus, error: Option<&str>) {
         let mut ledger = self.lock_ledger();
         for id in ids {
             if let Some(call) = ledger.mcp.remove(&(server.to_owned(), id.clone())) {
-                ledger
-                    .sink
-                    .emit(call.into_span(SpanStatus::Error, None, Some(error)));
+                ledger.sink.emit(call.into_span(status, None, error));
             }
+        }
+    }
+}
+
+/// Holds the request ids of one forwarded MCP payload until their answers
+/// are recorded. Dropped before every id is answered (client disconnected,
+/// handler dropped, or the relay stream ended or idled out) it records the
+/// ids still waiting as cancelled, instead of leaving them to be measured
+/// at step end. Legacy SSE message posts get no guard: their answers arrive
+/// on a separate stream that outlives the post.
+#[derive(Debug)]
+pub(super) struct McpPendingGuard {
+    usage: Arc<GrantUsage>,
+    server: String,
+    ids: Vec<String>,
+}
+
+impl McpPendingGuard {
+    pub(super) fn new(usage: Arc<GrantUsage>, server: String, ids: Vec<String>) -> Self {
+        Self { usage, server, ids }
+    }
+
+    /// Records the ids still waiting as an error and disarms the guard.
+    pub(super) fn fail(mut self, error: &str) {
+        let ids = std::mem::take(&mut self.ids);
+        if !ids.is_empty() {
+            self.usage.mcp_failed(&self.server, &ids, error);
+        }
+    }
+}
+
+impl Drop for McpPendingGuard {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            self.usage.mcp_cancelled(&self.server, &self.ids);
         }
     }
 }

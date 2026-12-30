@@ -7,7 +7,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
-use factory_core::trace::MAX_SPANS_PAGE_QUERY;
+use factory_core::trace::MAX_SPANS_PAGE;
 use serde::Deserialize;
 use tokio_stream::StreamExt as _;
 use utoipa::IntoParams;
@@ -15,8 +15,9 @@ use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
-    PutTraceSettingsRequest, RUN_SPAN_EVENT, RUN_STREAM_DONE, RunStreamDoneResponse,
-    SpanListResponse, SpanResponse, TraceResponse, TraceSettingsResponse,
+    PutTraceSettingsRequest, RUN_SPAN_EVENT, RUN_STREAM_DONE, RUN_TRACE_TOTALS_EVENT,
+    RunStreamDoneResponse, SpanListResponse, SpanResponse, TraceResponse, TraceSettingsResponse,
+    TraceTotalsEventResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::runs::StreamEventsQuery;
@@ -83,7 +84,7 @@ pub async fn list_run_spans(
     ApiPath(run_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<ListSpansQuery>,
 ) -> Result<Json<SpanListResponse>, ApiError> {
-    let limit = validate_limit(query.limit, DEFAULT_SPANS_LIMIT, MAX_SPANS_PAGE_QUERY)?;
+    let limit = validate_limit(query.limit, DEFAULT_SPANS_LIMIT, MAX_SPANS_PAGE)?;
     let page = state
         .traces()
         .spans(
@@ -103,9 +104,10 @@ pub async fn list_run_spans(
 
 /// Follow a run's model, tool, MCP and git spans as Server-Sent Events.
 ///
-/// Each `span` event carries a `SpanResponse` whose `seq` is its event id. A
-/// `done` event carrying a `RunStreamDoneResponse` closes the stream once the
-/// run finishes.
+/// Each `span` event carries a `SpanResponse` whose `seq` is its event id.
+/// `totals` events carry a `TraceTotalsEventResponse` with updated totals
+/// after each batch and before the stream ends. A `done` event carrying a
+/// `RunStreamDoneResponse` closes the stream once the run finishes.
 #[utoipa::path(
     get,
     path = "/v1/runs/{run_id}/spans/stream",
@@ -147,6 +149,13 @@ fn frame(run_id: Uuid, item: TraceStreamItem) -> Result<Event, axum::Error> {
             .id(span.seq.to_string())
             .event(RUN_SPAN_EVENT)
             .json_data(SpanResponse::from(*span)),
+        TraceStreamItem::Totals { seq, totals } => Event::default()
+            .id(seq.to_string())
+            .event(RUN_TRACE_TOTALS_EVENT)
+            .json_data(TraceTotalsEventResponse {
+                seq,
+                totals: totals.into(),
+            }),
         TraceStreamItem::Done { seq } => Event::default()
             .id(seq.to_string())
             .event(RUN_STREAM_DONE)

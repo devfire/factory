@@ -7,7 +7,7 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
 use factory_core::ports::Clock;
 use factory_core::trace::{
-    MAX_SPANS_PAGE_QUERY, MAX_TRACE_RETENTION_DAYS, StoredSpan, Trace, TraceSettings, TraceStore,
+    MAX_SPANS_PAGE, MAX_TRACE_RETENTION_DAYS, StoredSpan, Trace, TraceSettings, TraceStore,
     assemble_trace,
 };
 
@@ -50,14 +50,18 @@ impl TraceService {
         after_seq: i64,
         limit: u32,
     ) -> Result<SpanPage, ApiError> {
-        let limit = limit.clamp(1, MAX_SPANS_PAGE_QUERY);
+        let limit = limit.clamp(1, MAX_SPANS_PAGE);
         // A negative cursor is refused after the run is known to exist.
-        let page = self
+        // limit + 1 (the port allows 501) keeps has_more exact when the page
+        // holds exactly the last spans.
+        let mut page = self
             .traces
-            .list_trace_spans(auth, run_id, after_seq.max(0), limit)
+            .list_trace_spans(auth, run_id, after_seq.max(0), limit.saturating_add(1))
             .await?;
         super::runs::validate_event_cursor(after_seq)?;
-        let has_more = page.spans.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        let has_more = page.spans.len() > limit_usize;
+        page.spans.truncate(limit_usize);
         let next_after_seq = page.spans.last().map_or(after_seq, |span| span.seq);
         Ok(SpanPage {
             spans: page.spans,

@@ -346,7 +346,10 @@ fn costs(run_cost: CostUsd, attempts: &[TraceAttempt], usage: &[UsageTotal]) -> 
     let mut called: BTreeMap<Uuid, CostUsd> = BTreeMap::new();
     for row in usage {
         totals.llm_calls = totals.llm_calls.saturating_add(row.calls);
-        totals.tokens = totals.tokens.saturating_add(row.tokens);
+        // Totals are provider-normalized, so the API, the UI and the
+        // exporter (which normalizes the same way) cannot disagree.
+        let tokens = row.tokens.normalized_for_provider(&row.provider);
+        totals.tokens = totals.tokens.saturating_add(tokens);
         let spent = called
             .entry(row.attempt_id.as_uuid())
             .or_insert(CostUsd::ZERO);
@@ -361,7 +364,7 @@ fn costs(run_cost: CostUsd, attempts: &[TraceAttempt], usage: &[UsageTotal]) -> 
                 cost: CostUsd::ZERO,
             });
         model.calls = model.calls.saturating_add(row.calls);
-        model.tokens = model.tokens.saturating_add(row.tokens);
+        model.tokens = model.tokens.saturating_add(tokens);
         model.cost = add(model.cost, row.cost);
     }
     let mut unattributed_by_attempt = BTreeMap::new();

@@ -83,6 +83,34 @@ impl TokenCounts {
             reasoning: self.reasoning.saturating_add(other.reasoning),
         }
     }
+
+    /// Provider headline counts made comparable across providers: input
+    /// includes cache reads and writes, output includes reasoning.
+    /// Anthropic reports cache tokens apart from `input` and Google
+    /// reports reasoning apart from `output`; `OpenAI` and Google already
+    /// include cache tokens in `input`, and Anthropic and `OpenAI` already
+    /// include reasoning in `output`. The cache and reasoning fields are
+    /// kept as reported, so they remain the breakdown of the totals.
+    #[must_use]
+    pub fn normalized_for_provider(self, provider: &str) -> Self {
+        let input = if provider == "anthropic" {
+            self.input
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+        } else {
+            self.input
+        };
+        let output = if provider == "google" {
+            self.output.saturating_add(self.reasoning)
+        } else {
+            self.output
+        };
+        Self {
+            input,
+            output,
+            ..self
+        }
+    }
 }
 
 /// A model call seen by the credential proxy.

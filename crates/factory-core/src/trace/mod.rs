@@ -39,6 +39,6 @@ pub use model::{
 };
 pub use sink::TraceSink;
 pub use store::{
-    DEFAULT_TRACE_RETENTION_DAYS, MAX_SPANS_PAGE_QUERY, MAX_TRACE_RETENTION_DAYS, TraceSettings,
-    TraceSpanPage, TraceStore,
+    DEFAULT_TRACE_RETENTION_DAYS, MAX_SPANS_PAGE, MAX_SPANS_PAGE_QUERY, MAX_TRACE_RETENTION_DAYS,
+    TraceSettings, TraceSpanPage, TraceStore,
 };

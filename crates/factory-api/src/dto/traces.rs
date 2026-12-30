@@ -13,6 +13,9 @@ use uuid::Uuid;
 /// Name of the SSE events carrying a [`SpanResponse`].
 pub const RUN_SPAN_EVENT: &str = "span";
 
+/// Name of the SSE events carrying a [`TraceTotalsEventResponse`].
+pub const RUN_TRACE_TOTALS_EVENT: &str = "totals";
+
 fn usd(cost: CostUsd) -> i64 {
     cost.as_micros()
 }
@@ -62,10 +65,22 @@ pub enum SpanSourceDto {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TokenCountsDto {
+    /// Input tokens, normalized across providers: includes cache reads and
+    /// writes. Anthropic reports cache tokens apart from its headline input
+    /// count, while the other providers include them, so this field adds them
+    /// for Anthropic and leaves the others unchanged. Sums across providers
+    /// are comparable.
     pub input: u64,
+    /// Output tokens, normalized across providers: includes reasoning.
+    /// Google reports reasoning apart from its headline output count, while
+    /// the other providers include it, so this field adds it for Google and
+    /// leaves the others unchanged.
     pub output: u64,
+    /// Cache-read input tokens, the subset of input reported by the provider.
     pub cache_read: u64,
+    /// Cache-write input tokens, the subset of input reported by the provider.
     pub cache_write: u64,
+    /// Reasoning tokens, the subset of output reported by the provider.
     pub reasoning: u64,
 }
 
@@ -404,13 +419,15 @@ impl From<StoredSpan> for SpanResponse {
         };
         let detail = match record.detail {
             SpanDetail::Llm(call) => SpanDetailDto::Llm {
+                // Normalized like trace totals and the exporter, so the API,
+                // the UI and the receiver cannot disagree on one call.
+                tokens: call.tokens.normalized_for_provider(&call.provider).into(),
                 provider: call.provider,
                 model: call.model,
                 response_model: call.response_model,
                 response_id: call.response_id,
                 finish_reason: call.finish_reason,
                 http_status: call.http_status,
-                tokens: call.tokens.into(),
                 cost_micros: usd(call.cost),
                 time_to_first_token_ms: call.time_to_first_token_ms,
                 estimated: call.estimated,
@@ -444,6 +461,15 @@ impl From<StoredSpan> for SpanResponse {
             detail,
         }
     }
+}
+
+/// Updated trace totals sent with span stream batches and before the stream
+/// ends, so the header does not wait for a page refetch. `seq` is the last
+/// span the totals cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TraceTotalsEventResponse {
+    pub seq: i64,
+    pub totals: TraceTotalsResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

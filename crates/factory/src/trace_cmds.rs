@@ -139,6 +139,12 @@ fn append(out: &mut String, text: &str) {
     out.push_str(text);
 }
 
+/// The JSON `show` prints: the trace, its spans, and whether the span list
+/// was cut off at [`MAX_SHOWN_SPANS`].
+fn show_json(trace: &TraceResponse, spans: &[SpanResponse], cut_off: bool) -> serde_json::Value {
+    serde_json::json!({ "trace": trace, "spans": spans, "spans_truncated": cut_off })
+}
+
 /// Appends `node`, its leaf spans and its child spans, indented by depth.
 fn render_node(
     out: &mut String,
@@ -290,7 +296,7 @@ pub(crate) async fn cmd_trace(api: &ApiClientArgs, command: TraceCommand) -> Res
                 }
             };
             if json {
-                return print_json(&serde_json::json!({ "trace": trace, "spans": spans }));
+                return print_json(&show_json(&trace, &spans, cut_off));
             }
             let mut text = render(&trace, &spans);
             if cut_off {
@@ -329,12 +335,27 @@ pub(crate) async fn cmd_trace(api: &ApiClientArgs, command: TraceCommand) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{one_line, usd};
+    use super::{one_line, show_json, usd};
 
     #[test]
     fn costs_are_exact_and_names_stay_on_one_line() {
         assert_eq!(usd(1_000_001), "$1.000001");
         assert_eq!(usd(42), "$0.000042");
         assert_eq!(one_line("bash\nfake row\t!"), "bash fake row !");
+    }
+
+    #[test]
+    fn json_show_says_when_spans_are_truncated() {
+        // #514: a script must not get a silently incomplete span list.
+        let trace: factory_api::dto::TraceResponse =
+            serde_json::from_value(serde_json::json!({
+                "trace_id": "t", "run_id": "11111111-1111-4111-8111-111111111111",
+                "spans": [], "totals": {"cost_micros":0,"attributed_micros":0,"unattributed_micros":0,"unrecorded_micros":0,"llm_calls":0,"tokens":{"input":0,"output":0,"cache_read":0,"cache_write":0,"reasoning":0}},
+                "models": [], "attempts": [], "revisions": {"workflow_id":null,"workflow_revision":null,"workflow_sha256":"","base_commit_sha":"","run_prompt_sha256":"","prompts":[]},
+                "spans_pruned_at": null, "truncated": false
+            }))
+            .unwrap();
+        assert_eq!(show_json(&trace, &[], true)["spans_truncated"], true);
+        assert_eq!(show_json(&trace, &[], false)["spans_truncated"], false);
     }
 }

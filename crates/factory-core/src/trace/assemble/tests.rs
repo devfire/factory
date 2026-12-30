@@ -64,6 +64,49 @@ fn reconciles(totals: TraceTotals) {
 }
 
 #[test]
+fn token_totals_are_normalized_across_providers() {
+    // #510: Anthropic input excludes cache tokens, OpenAI input includes
+    // them, so the same 110 input tokens must total the same either way.
+    let task = TaskId::from_uuid(Uuid::new_v4());
+    let att = attempt(task, Some(200));
+    let anthropic = UsageTotal {
+        attempt_id: att.id,
+        provider: "anthropic".to_owned(),
+        model: "claude".to_owned(),
+        calls: 1,
+        tokens: TokenCounts {
+            input: 10,
+            output: 2,
+            cache_read: 100,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cost: usd(100),
+    };
+    let openai = UsageTotal {
+        attempt_id: att.id,
+        provider: "openai".to_owned(),
+        model: "gpt".to_owned(),
+        calls: 1,
+        tokens: TokenCounts {
+            input: 110,
+            output: 2,
+            cache_read: 100,
+            cache_write: 0,
+            reasoning: 0,
+        },
+        cost: usd(100),
+    };
+    let trace = assemble_trace(source(200, vec![att], vec![anthropic, openai]));
+    assert_eq!(trace.models.len(), 2);
+    for model in &trace.models {
+        assert_eq!(model.tokens.input, 110, "{}", model.provider);
+    }
+    assert_eq!(trace.totals.tokens.input, 220);
+    assert_eq!(trace.totals.tokens.cache_read, 200);
+}
+
+#[test]
 fn cost_reconciles_exactly_over_and_under_the_recorded_calls() {
     let task = TaskId::from_uuid(Uuid::new_v4());
     // Exact, the agent reported more (or a record was dropped), and a

@@ -59,7 +59,7 @@ const runPage = (item, hideReject = false) => layout(`<div id="workflow">${pipel
   <div class="detail-body"><section id="plan">Plan<details class="step-section"><summary>Output</summary><p>preview</p></details></section><section id="approval"><form><input name="comment" aria-label="Comment"><button type="submit" name="decision" value="approve">Approve</button>${hideReject ? '' : '<button type="submit" name="decision" value="reject">Reject</button>'}</form></section><section id="output">
     <p data-output-error hidden>Live output is unavailable. <button type="button" data-output-retry>Retry</button></p>
     <pre data-run-output></pre>
-  </section><section id="trace"><ol data-trace>
+  </section><section id="trace"><p data-trace-totals><span>Cost $<span data-trace-cost>0.0000</span></span><span>Unattributed $<span data-trace-unattributed>0.0000</span></span><span><span data-trace-llm-calls>0</span> model calls</span><span><span data-trace-input-tokens>0</span> tokens in</span><span><span data-trace-output-tokens>0</span> out</span><span><span data-trace-cache-tokens>0</span> cache read</span></p><ol data-trace>
     <li data-span-id="run" data-depth="0" data-start="1000" data-end="3000"><span class="trace-label">run</span><span class="trace-bar"></span></li>
     <li data-span-id="attempt" data-depth="1" data-start="1000" data-end="3000"><span class="trace-label">attempt</span><span class="trace-bar"></span></li>
   </ol></section><section id="step"><div class="step-panel" data-step="Implement">

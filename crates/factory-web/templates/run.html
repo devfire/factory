@@ -147,7 +147,7 @@
       </section>
       <section id="trace">
         {% if let Some(trace) = trace %}
-        <p class="detail-sub"><span>Cost ${{ trace.cost }}</span><span>Unattributed ${{ trace.unattributed }}</span><span>{{ trace.llm_calls }} model calls</span><span>{{ trace.input_tokens }} tokens in</span><span>{{ trace.output_tokens }} out</span></p>
+        <p class="detail-sub" data-trace-totals><span>Cost $<span data-trace-cost>{{ trace.cost }}</span></span><span>Unattributed $<span data-trace-unattributed>{{ trace.unattributed }}</span></span><span><span data-trace-llm-calls>{{ trace.llm_calls }}</span> model calls</span><span><span data-trace-input-tokens>{{ trace.input_tokens }}</span> tokens in</span><span><span data-trace-output-tokens>{{ trace.output_tokens }}</span> out</span><span><span data-trace-cache-tokens>{{ trace.cache_read_tokens }}</span> cache read</span></p>
         {% if trace.pruned %}<p class="step-muted">Older model, tool, MCP and git spans have been pruned.</p>{% endif %}
         {% if trace.truncated %}<p class="step-muted">Some steps were left out of this trace.</p>{% endif %}
         <p class="error-message" data-trace-error hidden>Live spans are unavailable. <button type="button" class="btn btn-ghost" data-trace-retry>Retry</button></p>

@@ -48,3 +48,60 @@ test('spans are followed while the tab shows, as text, and survive a page swap',
   await page.waitFor("document.querySelector('#workflow .status-completed')");
   await page.waitFor(`(${labels}) === 'run|attempt|tool <img src=x>|git push'`);
 });
+
+test('model call totals update from span events without a run event', async t => {
+  // #512: totals must not stay at 0 while llm spans stream in.
+  const server = await startFixtureServer([run(ID, 'running')]);
+  t.after(() => server.close());
+  const page = await browser.newPage(`${server.url}/ui/runs/${ID}`);
+  t.after(() => page.close());
+  await page.evaluate("location.hash = '#trace'");
+  const deadline = Date.now() + 5000;
+  while (!server.subscribers(PATH)) {
+    assert.ok(Date.now() < deadline, 'nothing subscribed to the spans');
+    await sleep(20);
+  }
+  const calls = "document.querySelector('[data-trace-llm-calls]').textContent";
+  assert.equal(await page.evaluate(calls), '0');
+  server.send(PATH, 'span', span(1, {
+    kind: 'llm', provider: 'anthropic', model: 'claude',
+    tokens: { input: 110, output: 5, cache_read: 100, cache_write: 0, reasoning: 0 },
+    cost_micros: 1234,
+  }));
+  await page.waitFor(`(${calls}) === '1'`);
+  assert.equal(await page.evaluate("document.querySelector('[data-trace-input-tokens]').textContent"), '110');
+  // A totals event then replaces the live figure with the server totals.
+  server.send(PATH, 'totals', {
+    seq: 1,
+    totals: {
+      cost_micros: 2000, attributed_micros: 2000, unattributed_micros: 0,
+      unrecorded_micros: 0, llm_calls: 1,
+      tokens: { input: 110, output: 5, cache_read: 100, cache_write: 0, reasoning: 0 },
+    },
+  });
+  await page.waitFor("document.querySelector('[data-trace-cost]').textContent === '0.0020'");
+  assert.equal(await page.evaluate(calls), '1');
+});
+
+test('5000 spans are laid out within a time limit', async t => {
+  // #515: layout is scheduled once per frame, not once per span.
+  const server = await startFixtureServer([run(ID, 'running')]);
+  t.after(() => server.close());
+  const page = await browser.newPage(`${server.url}/ui/runs/${ID}`);
+  t.after(() => page.close());
+  await page.evaluate("location.hash = '#trace'");
+  const deadline = Date.now() + 5000;
+  while (!server.subscribers(PATH)) {
+    assert.ok(Date.now() < deadline, 'nothing subscribed to the spans');
+    await sleep(20);
+  }
+  const started = Date.now();
+  for (let seq = 1; seq <= 5000; seq++) {
+    server.send(PATH, 'span', span(seq, { kind: 'tool', name: 'bash' }));
+  }
+  await page.waitFor(
+    "document.querySelector('[data-span-id=leaf5000] .trace-bar').style.left !== ''",
+    15000);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 15000, `layout took ${elapsed} ms`);
+});

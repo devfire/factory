@@ -4,7 +4,9 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use factory_api::dto::{RUN_SPAN_EVENT, RUN_STREAM_DONE, SpanResponse};
+use factory_api::dto::{
+    RUN_SPAN_EVENT, RUN_STREAM_DONE, RUN_TRACE_TOTALS_EVENT, SpanResponse, TraceTotalsEventResponse,
+};
 use factory_api::error::ApiError;
 use factory_api::services::run_stream::initial_cursor;
 use factory_api::services::trace_stream::TraceStreamItem;
@@ -51,6 +53,15 @@ fn frame(item: TraceStreamItem) -> Event {
                 Event::default().event(RUN_SPAN_EVENT).json_data(span),
             )
         }
+        TraceStreamItem::Totals { seq, totals } => (
+            seq,
+            Event::default()
+                .event(RUN_TRACE_TOTALS_EVENT)
+                .json_data(TraceTotalsEventResponse {
+                    seq,
+                    totals: totals.into(),
+                }),
+        ),
         TraceStreamItem::Done { seq } => {
             (seq, Ok(Event::default().event(RUN_STREAM_DONE).data("{}")))
         }

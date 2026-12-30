@@ -13,7 +13,10 @@ use crate::ids::RunId;
 pub const DEFAULT_TRACE_RETENTION_DAYS: u32 = 90;
 pub const MAX_TRACE_RETENTION_DAYS: u32 = 3_650;
 /// Most spans one page returns.
-pub const MAX_SPANS_PAGE_QUERY: u32 = 500;
+pub const MAX_SPANS_PAGE: u32 = 500;
+/// Most spans one store query returns: one more than a page, so the caller
+/// can tell an exactly-full last page from a page with more behind it.
+pub const MAX_SPANS_PAGE_QUERY: u32 = 501;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceSettings {

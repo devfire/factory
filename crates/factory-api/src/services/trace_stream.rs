@@ -6,7 +6,7 @@ use std::time::Duration;
 use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::RunId;
-use factory_core::trace::{MAX_SPANS_PAGE_QUERY, StoredSpan};
+use factory_core::trace::{MAX_SPANS_PAGE, StoredSpan, TraceTotals};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::ApiState;
@@ -22,6 +22,11 @@ const LATE_SPAN_GRACE: Duration = Duration::from_secs(6);
 #[derive(Debug)]
 pub enum TraceStreamItem {
     Span(Box<StoredSpan>),
+    /// Updated totals covering the spans delivered up to `seq`.
+    Totals {
+        seq: i64,
+        totals: TraceTotals,
+    },
     /// A read failed; the stream stays open and retries after this delay.
     Retry(Duration),
     /// The run is finished and all stored spans up to `seq` were delivered.
@@ -81,7 +86,7 @@ async fn drive_spans(
         let read = async {
             let run = runs.get(stream.auth(), id).await?;
             let page = traces
-                .spans(stream.auth(), id, cursor, MAX_SPANS_PAGE_QUERY)
+                .spans(stream.auth(), id, cursor, MAX_SPANS_PAGE)
                 .await?;
             Ok::<_, ApiError>((run, page))
         };
@@ -102,11 +107,16 @@ async fn drive_spans(
             }
         };
         stream.reset_backoff();
+        let mut delivered = false;
         for span in page.spans {
             cursor = span.seq;
+            delivered = true;
             if !stream.send(TraceStreamItem::Span(Box::new(span))).await {
                 return;
             }
+        }
+        if delivered && !send_totals(&mut stream, &traces, id, cursor).await {
+            break;
         }
         if page.has_more {
             if stream.is_stopped() {
@@ -122,6 +132,11 @@ async fn drive_spans(
                     .to_std()
                     .is_ok_and(|age| age > LATE_SPAN_GRACE));
         if settled {
+            // Final totals, after the grace wait, so late spans and the
+            // spend recorded for them are reflected before done.
+            if !send_totals(&mut stream, &traces, id, cursor).await {
+                break;
+            }
             stream.send(TraceStreamItem::Done { seq: cursor }).await;
             break;
         }
@@ -139,6 +154,30 @@ async fn drive_spans(
             break;
         }
     }
+}
+
+/// Sends the current totals, or nothing on a read failure (the next batch or
+/// the final totals will carry them). Returns false when the consumer left.
+async fn send_totals(
+    stream: &mut StreamLoop<TraceStreamItem>,
+    traces: &TraceService,
+    id: RunId,
+    seq: i64,
+) -> bool {
+    let tenant = stream.auth().tenant_id;
+    let totals = match traces.get(stream.auth(), id).await {
+        Ok(trace) => trace.totals,
+        Err(err) => {
+            tracing::warn!(
+                tenant_id = %tenant,
+                run_id = %id,
+                error = %err.detail,
+                "run span stream totals read failed"
+            );
+            return true;
+        }
+    };
+    stream.send(TraceStreamItem::Totals { seq, totals }).await
 }
 
 /// New spans, or a run change that may have finished the run.

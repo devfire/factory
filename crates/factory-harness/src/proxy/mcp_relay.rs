@@ -13,6 +13,7 @@ use super::mcp::{is_hop, jsonrpc_error};
 use super::mcp_sse::{
     SseFrameTransformer, SseTransformConfig, SseTransformError, transform_jsonrpc_payload,
 };
+use super::mcp_trace::McpPendingGuard;
 use super::server::{error_response, has_non_identity_content_encoding};
 use super::usage::try_increment_below;
 
@@ -25,6 +26,11 @@ pub(super) struct RelayContext<'a> {
     /// Concurrency slot, held until the response body is finished.
     pub(super) permit: OwnedSemaphorePermit,
     pub(super) deadline: Instant,
+    /// Guard for the forwarded request ids, unless this is a legacy SSE
+    /// message post. Returned when the response is not a stream, so the
+    /// caller can record an error status; moved into a stream body, so it
+    /// settles the ids when the stream ends or is dropped.
+    pub(super) pending: Option<McpPendingGuard>,
 }
 
 /// Takes a concurrency slot, then counts the request against the cap, so a
@@ -74,22 +80,29 @@ pub(super) async fn build_mcp_response(
     ctx: RelayContext<'_>,
     request_id: serde_json::Value,
     local_errors: Vec<serde_json::Value>,
-) -> Response<Body> {
+) -> (Response<Body>, Option<McpPendingGuard>) {
     let RelayContext {
         grant,
         config,
         permit,
         deadline,
+        pending,
     } = ctx;
     if upstream.status().as_u16() == 401 {
         grant.usage.mcp_auth_failures.fetch_add(1, Ordering::SeqCst);
         let body = jsonrpc_error(&request_id, -32001, "MCP upstream authentication failed");
-        return json_response(StatusCode::BAD_GATEWAY, body.to_string());
+        return (
+            json_response(StatusCode::BAD_GATEWAY, body.to_string()),
+            pending,
+        );
     }
     if has_non_identity_content_encoding(upstream.headers()) {
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            "MCP upstream returned an unsupported content encoding",
+        return (
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "MCP upstream returned an unsupported content encoding",
+            ),
+            pending,
         );
     }
     let status =
@@ -111,23 +124,38 @@ pub(super) async fn build_mcp_response(
     let build_failed = |_| error_response(StatusCode::BAD_GATEWAY, "MCP response build failed");
     if content_type.contains("text/event-stream") {
         let cfg = SseTransformConfig::for_server(config, grant.sse_endpoints.clone());
-        let body = sse_body(upstream, cfg, grant, permit, &local_errors);
-        return builder.body(body).unwrap_or_else(build_failed);
+        // A stream takes the guard with it, unless it already reports an
+        // error, in which case the ids are errors and there is no stream
+        // of answers to wait for.
+        let pending = match pending {
+            Some(guard) if !status.is_success() => {
+                guard.fail("MCP upstream returned an error");
+                None
+            }
+            pending => pending,
+        };
+        let body = sse_body(upstream, cfg, grant, permit, &local_errors, pending);
+        return (builder.body(body).unwrap_or_else(build_failed), None);
     }
     // Bounded JSON (or other) response.
     let read = tokio::select! {
-        () = grant.usage.cancel.cancelled() => return error_response(StatusCode::BAD_GATEWAY, "request cancelled"),
+        () = grant.usage.cancel.cancelled() => return (error_response(StatusCode::BAD_GATEWAY, "request cancelled"), pending),
         r = tokio::time::timeout_at(deadline, read_bounded(upstream)) => r,
     };
     let buf = match read {
         Ok(Ok(buf)) => buf,
-        Ok(Err(response)) => return response,
-        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out"),
+        Ok(Err(response)) => return (response, pending),
+        Err(_) => {
+            return (
+                error_response(StatusCode::GATEWAY_TIMEOUT, "MCP upstream timed out"),
+                pending,
+            );
+        }
     };
     // A bare acknowledgement of the forwarded items: the denied requests in
     // the same batch still need their answers.
     if buf.is_empty() && status.is_success() && !local_errors.is_empty() {
-        return local_response(local_errors, true);
+        return (local_response(local_errors, true), pending);
     }
     if content_type.contains("json") && !buf.is_empty() {
         // Fail closed: a JSON-typed body that does not parse or exceeds
@@ -136,17 +164,23 @@ pub(super) async fn build_mcp_response(
         let Ok(v) =
             crate::bounded_json::parse_bounded_json(&buf, crate::bounded_json::MAX_JSON_NODES)
         else {
-            return dropped_response(status, &request_id);
+            return (dropped_response(status, &request_id), pending);
         };
         grant.usage.mcp_answered(&config.name, &v);
         let Some(v) = merge_json(v, config, local_errors) else {
-            return dropped_response(status, &request_id);
+            return (dropped_response(status, &request_id), pending);
         };
-        return builder
-            .body(Body::from(serde_json::to_vec(&v).unwrap_or_default()))
-            .unwrap_or_else(build_failed);
+        return (
+            builder
+                .body(Body::from(serde_json::to_vec(&v).unwrap_or_default()))
+                .unwrap_or_else(build_failed),
+            pending,
+        );
     }
-    builder.body(Body::from(buf)).unwrap_or_else(build_failed)
+    (
+        builder.body(Body::from(buf)).unwrap_or_else(build_failed),
+        pending,
+    )
 }
 
 async fn read_bounded(upstream: reqwest::Response) -> Result<Vec<u8>, Response<Body>> {
@@ -206,6 +240,7 @@ fn sse_body(
     grant: &Grant,
     permit: OwnedSemaphorePermit,
     local_errors: &[serde_json::Value],
+    pending: Option<McpPendingGuard>,
 ) -> Body {
     let idle: Duration = grant.limits.mcp.idle_timeout;
     let preamble = local_errors.iter().fold(String::new(), |mut out, e| {
@@ -220,12 +255,13 @@ fn sse_body(
         SseFrameTransformer::new(cfg).observing(Arc::clone(&grant.usage)),
         grant.usage.cancel.clone(),
         permit,
+        pending,
     );
     let warn = |error: &SseTransformError| {
         tracing::warn!(error = %error, "MCP SSE stream ended by transform failure");
     };
     let events = futures_util::stream::unfold(Some(state), move |state| async move {
-        let (mut s, mut t, c, permit) = state?;
+        let (mut s, mut t, c, permit, pending) = state?;
         let next = tokio::select! {
             () = c.cancelled() => return None,
             next = tokio::time::timeout(idle, s.next()) => next,
@@ -233,7 +269,7 @@ fn sse_body(
         match next {
             Ok(Some(Ok(chunk))) => {
                 let out = t.feed(&chunk).inspect_err(warn).ok()?;
-                Some((Ok(Bytes::from(out)), Some((s, t, c, permit))))
+                Some((Ok(Bytes::from(out)), Some((s, t, c, permit, pending))))
             }
             Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
             Ok(None) => {

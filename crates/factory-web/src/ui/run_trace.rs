@@ -32,6 +32,8 @@ pub(super) struct TraceView {
     pub(super) llm_calls: u64,
     pub(super) input_tokens: u64,
     pub(super) output_tokens: u64,
+    /// Cache-read subset of `input_tokens`, already normalized.
+    pub(super) cache_read_tokens: u64,
     pub(super) pruned: bool,
     pub(super) truncated: bool,
 }
@@ -63,6 +65,7 @@ fn view(trace: &Trace) -> TraceView {
         llm_calls: trace.totals.llm_calls,
         input_tokens: trace.totals.tokens.input,
         output_tokens: trace.totals.tokens.output,
+        cache_read_tokens: trace.totals.tokens.cache_read,
         pruned: trace.pruned_at.is_some(),
         truncated: trace.truncated,
     }
