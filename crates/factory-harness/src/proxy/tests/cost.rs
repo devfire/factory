@@ -379,7 +379,7 @@ async fn oversized_sse_line_marks_cost_unknown_and_salvages_usage_floor() {
         .mint(
             vec![config],
             Some("gpt-5.2".to_owned()),
-            CostUsd::from_usd_whole(5),
+            CostUsd::from_usd_whole(50),
             Vec::new(),
             GrantLimits::default(),
             Duration::from_secs(60),
@@ -517,7 +517,7 @@ async fn openrouter_models_only_request_prices_from_table_without_usage_cost() {
         .mint(
             vec![config],
             Some("gpt-5.2".to_owned()),
-            CostUsd::from_usd_whole(5),
+            CostUsd::from_usd_whole(50),
             Vec::new(),
             GrantLimits::default(),
             Duration::from_secs(60),
@@ -1045,4 +1045,98 @@ async fn premium_service_tiers_and_fast_speed_are_refused() {
             socket_request(socket.path(), "POST", "/anthropic/v1/messages", body, &[]).await;
         assert_eq!(status, expected, "{body}");
     }
+}
+
+#[tokio::test]
+async fn oversized_sse_line_fragment_usage_charges_at_least_request_estimate() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Upstream sends a >256 KiB SSE line echoing a tiny inner `"usage":{"input_tokens":1}`
+    // (as in OpenAI `response.created` echoing a large tool schema), then holds the stream
+    // open until the client disconnects before `response.completed`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock upstream");
+    let addr = listener.local_addr().expect("local addr");
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut req_buf = vec![0u8; 4096];
+        let _bytes = stream.read(&mut req_buf).await.expect("read req");
+        let padding = "x".repeat(300 * 1024);
+        let sse_line = format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"tools\":[{{\"desc\":\"{padding}\"}}],\"echo\":{{\"usage\":{{\"input_tokens\":1}}}}}}}}\n\n"
+        );
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        stream
+            .write_all(headers.as_bytes())
+            .await
+            .expect("write headers");
+        let chunk = format!("{:x}\r\n{sse_line}\r\n", sse_line.len());
+        stream
+            .write_all(chunk.as_bytes())
+            .await
+            .expect("write chunk");
+        stream.flush().await.expect("flush");
+        drop(hold_rx.await);
+    });
+
+    let config = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(&format!("http://{addr}")).expect("url"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gpt-5.2".to_owned()),
+            CostUsd::from_usd_whole(50),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    // Request with max_output_tokens = 10_000 on gpt-5.2 ($14/MTok output -> >= $0.14 = 140_000 micros).
+    let body = r#"{"model":"gpt-5.2","max_output_tokens":10000,"stream":true}"#;
+    let mut client = tokio::net::UnixStream::connect(socket.path())
+        .await
+        .expect("connect");
+    let req = format!(
+        "POST /openai/v1/responses HTTP/1.1\r\nHost: proxy\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(req.as_bytes()).await.expect("write req");
+    // Read until the oversized SSE line has been streamed through the proxy, then drop the client.
+    let mut received = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    while received.len() < 300 * 1024 {
+        let n = client.read(&mut buf).await.expect("read");
+        assert!(n > 0, "unexpected EOF before oversized line arrived");
+        received.extend_from_slice(&buf[..n]);
+    }
+    drop(client);
+    hold_tx.send(()).expect("release mock server");
+    server.await.expect("mock server task");
+
+    // Wait briefly for ResponsePump::drop to settle the charge.
+    for _ in 0..100 {
+        if guard.usage_snapshot().in_flight == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let snap = guard.usage_snapshot();
+    // Estimate for 10_000 output tokens on gpt-5.2 is 140_000 micros ($0.14),
+    // far above the 1-token salvaged fragment (~2 micros).
+    assert!(
+        snap.known_cost_usd.as_micros() >= 140_000,
+        "expected charge >= estimate (140_000 micros), got {snap:?}"
+    );
+    assert!(!snap.cost_authoritative, "{snap:?}");
 }

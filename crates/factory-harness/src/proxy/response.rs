@@ -573,48 +573,48 @@ impl ResponsePump {
             &self.usage.reported_cost_micros,
             response.reported_cost_micros.unwrap_or(0),
         );
-        // OpenAI dialects report usage once, at the end. The others report
-        // running totals, so a stream cut short needs its output estimated.
-        let usage_is_final = match self.provider {
-            Provider::OpenAi | Provider::OpenRouter | Provider::Bedrock => true,
-            Provider::Anthropic | Provider::Google => response.is_final,
-        };
+        // Honour `response.is_final` for every provider: a truncated SSE
+        // fragment, Anthropic `message_start`, or incomplete Google chunk
+        // must never replace the request estimate with partial counts.
+        let usage_is_final = response.is_final;
         let mut billed = response.tokens;
+        let estimate_tokens_floor = (!usage_is_final).then(|| {
+            self.estimate
+                .map(|estimate| estimate.unreported_usage(self.relayed_bytes))
+        });
         if !usage_is_final {
-            billed.output_tokens = billed
-                .output_tokens
-                .max(estimate_tokens(self.relayed_bytes));
-        }
-        // Provider-reported USD wins; otherwise price from the table, and
-        // an unpriced model at the fallback rate.
-        let pricing = self
-            .model
-            .as_deref()
-            .and_then(|model| self.pricing.pricing_for(model));
-        let cost = match (response.reported_cost_micros, pricing) {
-            (Some(reported), _) if reported > 0 => reported,
-            (_, Some(pricing)) => price_usage_micros_with_1h(
-                self.provider,
-                pricing,
-                &billed,
-                response.cache_write_1h_tokens,
-            ),
-            (Some(_), None) => 0,
-            (None, None) => {
-                self.usage
-                    .warn_fallback_pricing_once(self.provider, self.model.as_deref());
-                price_usage_micros_with_1h(
-                    self.provider,
-                    FALLBACK_PRICING,
-                    &billed,
-                    response.cache_write_1h_tokens,
-                )
+            match estimate_tokens_floor.flatten() {
+                Some(est) => {
+                    billed.input_tokens = billed.input_tokens.max(est.input_tokens);
+                    billed.output_tokens = billed.output_tokens.max(est.output_tokens);
+                }
+                None => {
+                    billed.output_tokens = billed
+                        .output_tokens
+                        .max(estimate_tokens(self.relayed_bytes));
+                }
             }
-        };
+        }
+        // Provider-reported USD wins only for final usage; otherwise price
+        // from the table, and an unpriced model at the fallback rate.
+        let (mut cost, unpriced) = self.price_reported_or_table(
+            response.reported_cost_micros.filter(|_| usage_is_final),
+            &billed,
+            response.cache_write_1h_tokens,
+        );
+        if let Some(Some(est_tokens)) = estimate_tokens_floor {
+            let est_cost = price_estimate_micros(
+                &self.pricing,
+                Some(&self.usage),
+                self.provider,
+                self.model.as_deref(),
+                &est_tokens,
+            );
+            cost = cost.max(est_cost);
+        }
         self.usage.charge(self.provider, cost);
         // A dropped over-long line means even salvaged usage may be
         // incomplete, so the total is not authoritative either.
-        let unpriced = response.reported_cost_micros.is_none() && pricing.is_none();
         let estimated = !usage_is_final || unpriced || self.truncation.saw_truncated();
         if estimated {
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
@@ -624,6 +624,36 @@ impl ResponsePump {
             micros: cost,
             estimated,
         }
+    }
+
+    fn price_reported_or_table(
+        &self,
+        reported_cost: Option<u64>,
+        billed: &TokenUsage,
+        cache_write_1h_tokens: u64,
+    ) -> (u64, bool) {
+        let pricing = self
+            .model
+            .as_deref()
+            .and_then(|model| self.pricing.pricing_for(model));
+        let cost = match (reported_cost, pricing) {
+            (Some(reported), _) if reported > 0 => reported,
+            (_, Some(pricing)) => {
+                price_usage_micros_with_1h(self.provider, pricing, billed, cache_write_1h_tokens)
+            }
+            (Some(_), None) => 0,
+            (None, None) => {
+                self.usage
+                    .warn_fallback_pricing_once(self.provider, self.model.as_deref());
+                price_usage_micros_with_1h(
+                    self.provider,
+                    FALLBACK_PRICING,
+                    billed,
+                    cache_write_1h_tokens,
+                )
+            }
+        };
+        (cost, reported_cost.is_none() && pricing.is_none())
     }
 }
 
