@@ -34,7 +34,15 @@ const CLAIM_LIMIT: u32 = 1;
 /// finishes; on timeout the row is retried after lease expiry and the
 /// upsert converges on the existing comment once one was created.
 const SEND_TIMEOUT: Duration = Duration::from_secs(45);
-const MAX_ATTEMPTS: u32 = 10;
+/// Safety bound on transient delivery retries, in attempts. Transient
+/// failures are shared-dependency failures (`ForgeError::Api` — the
+/// `is_transient()` set: a GitHub outage or rate-limit), so the cause is
+/// the forge being down, not this item: at 10 attempts a ~30-minute outage
+/// permanently dead-lettered every queued status update. 1,008 attempts is
+/// ~7 days at the capped 600s interval (full jitter halves the average), so
+/// only a multi-day outage — not a half-hour or 1-hour one — dead-letters.
+/// Mirrors `backlog_dispatcher.rs` (#455).
+const MAX_ATTEMPTS: u32 = 1_008;
 /// Shared jittered backoff (core `RetryPolicy`) for outbox delivery retries.
 const BACKOFF_POLICY: RetryPolicy = RetryPolicy {
     max_attempts: MAX_ATTEMPTS,
@@ -138,8 +146,15 @@ impl StatusReporter {
             {
                 warn!(
                     work_item_id = %item.work_item_id,
-                    "status delivery exceeded send timeout; leaving for retry after lease expiry"
+                    "status delivery exceeded send timeout; rescheduling retry"
                 );
+                // Outside the timed future so the reschedule itself is not
+                // cancelled by `SEND_TIMEOUT` (#456). A timeout is treated as
+                // transient: the upsert may have landed, and the retry
+                // converges on the existing comment.
+                let err = factory_core::forge::ForgeError::Api;
+                let msg = err.to_string();
+                self.handle_delivery_error(&item, &msg, true).await;
             }
         }
         Ok(count)
@@ -171,6 +186,13 @@ impl StatusReporter {
             }
             Err(err) => {
                 warn!(work_item_id = %item.work_item_id, error = %err, "failed to load outbox context");
+                // Store load failures share the delivery retry budget
+                // (#456); `IntakeStoreError::is_transient()` is Backend-only,
+                // so a definite store answer dead-letters instead of
+                // retrying forever.
+                let msg = err.to_string();
+                let transient = err.is_transient();
+                self.handle_delivery_error(item, &msg, transient).await;
                 return;
             }
         };
@@ -214,7 +236,9 @@ impl StatusReporter {
                 }
             }
             Err(err) => {
-                self.handle_delivery_error(item, &err).await;
+                let msg = err.to_string();
+                let transient = err.is_transient();
+                self.handle_delivery_error(item, &msg, transient).await;
             }
         }
     }
@@ -239,21 +263,27 @@ impl StatusReporter {
         }
     }
 
-    async fn handle_delivery_error(
-        &self,
-        item: &ClaimedOutboxItem,
-        err: &factory_core::forge::ForgeError,
-    ) {
+    /// Reschedules a failed delivery with jittered backoff, or dead-letters
+    /// it once the transient retry budget is exhausted (#455, #456). Single
+    /// source for the budget/backoff/dead-letter decision shared by forge
+    /// errors, render-context load errors, and send timeouts.
+    async fn handle_delivery_error(&self, item: &ClaimedOutboxItem, msg: &str, transient: bool) {
         let finished_at = self.clock.now();
-        let msg = err.to_string();
-        if !err.is_transient() || item.attempts >= MAX_ATTEMPTS {
+        if !transient || item.attempts >= MAX_ATTEMPTS {
+            warn!(
+                work_item_id = %item.work_item_id,
+                error = %msg,
+                attempts = item.attempts,
+                "status outbox dead-lettered; issue comment will not be updated"
+            );
+            metrics::counter!("factory_status_outbox_dead_letter_total").increment(1);
             if let Err(store_err) = self
                 .outbox
                 .mark_dead_letter(
                     item.work_item_id,
                     item.claim_token,
                     item.generation,
-                    &msg,
+                    msg,
                     finished_at,
                 )
                 .await
@@ -272,7 +302,7 @@ impl StatusReporter {
                 item.claim_token,
                 item.generation,
                 next_at,
-                &msg,
+                msg,
                 finished_at,
             )
             .await
@@ -380,10 +410,9 @@ mod tests {
     use factory_core::model::LimitCeiling;
     use uuid::Uuid;
 
-    #[test]
-    fn failed_comment_omits_run_output() {
+    fn render_context() -> OutboxRenderContext {
         let run_id = RunId::from_uuid(Uuid::from_u128(7));
-        let ctx = OutboxRenderContext {
+        OutboxRenderContext {
             work_item: WorkItem {
                 id: WorkItemId::from_uuid(Uuid::from_u128(3)),
                 tenant_id: Uuid::from_u128(1),
@@ -434,7 +463,13 @@ mod tests {
                 name: "widget".to_owned(),
             },
             change_request_url: None,
-        };
+        }
+    }
+
+    #[test]
+    fn failed_comment_omits_run_output() {
+        let run_id = RunId::from_uuid(Uuid::from_u128(7));
+        let ctx = render_context();
         let base = Url::parse("https://factory.example.com").unwrap();
         let comment = render_status_comment(&ctx, Some(&base));
         assert!(!comment.contains("internal-db-42"));
@@ -447,6 +482,10 @@ mod tests {
     struct FakeOutbox {
         claim_limits: std::sync::Mutex<Vec<u32>>,
         delivered: std::sync::Mutex<usize>,
+        rescheduled: std::sync::Mutex<usize>,
+        dead_lettered: std::sync::Mutex<usize>,
+        /// Attempts stamped on claimed rows (default 0).
+        claim_attempts: u32,
         /// Claim nothing, and fail the first next-due lookup.
         idle: bool,
         due_lookups: std::sync::Mutex<usize>,
@@ -469,7 +508,7 @@ mod tests {
                     tenant_id: Uuid::from_u128(1),
                     generation: 1,
                     claim_token: Uuid::from_u128(100 + u128::from(i)),
-                    attempts: 0,
+                    attempts: self.claim_attempts,
                 })
                 .collect())
         }
@@ -510,6 +549,7 @@ mod tests {
             _error: &str,
             _now: chrono::DateTime<chrono::Utc>,
         ) -> Result<(), factory_core::error::IntakeStoreError> {
+            *self.rescheduled.lock().unwrap() += 1;
             Ok(())
         }
 
@@ -521,11 +561,17 @@ mod tests {
             _error: &str,
             _now: chrono::DateTime<chrono::Utc>,
         ) -> Result<(), factory_core::error::IntakeStoreError> {
+            *self.dead_lettered.lock().unwrap() += 1;
             Ok(())
         }
     }
 
-    struct FakeWebhooks;
+    struct FakeWebhooks {
+        /// When true, `load_outbox_render_context` pends forever, so only
+        /// the send timeout can end the tick.
+        pending_context: bool,
+        render_context: Option<OutboxRenderContext>,
+    }
 
     #[async_trait::async_trait]
     impl WebhookDeliveryStore for FakeWebhooks {
@@ -580,7 +626,11 @@ mod tests {
             _tenant_id: Uuid,
             _work_item_id: WorkItemId,
         ) -> Result<Option<OutboxRenderContext>, factory_core::error::IntakeStoreError> {
-            std::future::pending().await
+            if self.pending_context {
+                std::future::pending().await
+            } else {
+                Ok(self.render_context.clone())
+            }
         }
     }
 
@@ -610,6 +660,31 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct FakeForgeIssuesFailing;
+
+    #[async_trait::async_trait]
+    impl factory_core::forge::ForgeIssueApi for FakeForgeIssuesFailing {
+        async fn upsert_issue_comment(
+            &self,
+            _grant: &RepositoryGrant,
+            _issue_number: u64,
+            _work_item_id: WorkItemId,
+            _existing_comment_id: Option<i64>,
+            _body: &str,
+        ) -> Result<i64, factory_core::forge::ForgeError> {
+            Err(factory_core::forge::ForgeError::Api)
+        }
+
+        async fn sender_has_repo_write_access(
+            &self,
+            _grant: &RepositoryGrant,
+            _username: &str,
+        ) -> Result<bool, factory_core::forge::ForgeError> {
+            Ok(true)
+        }
+    }
+
+    #[derive(Debug)]
     struct FakeClock;
 
     impl Clock for FakeClock {
@@ -626,7 +701,10 @@ mod tests {
         });
         let reporter = StatusReporter::new(
             outbox.clone(),
-            Arc::new(FakeWebhooks),
+            Arc::new(FakeWebhooks {
+                pending_context: true,
+                render_context: None,
+            }),
             Some(Arc::new(FakeForgeIssues)),
             None,
             Arc::new(FakeClock),
@@ -649,10 +727,16 @@ mod tests {
     // time makes that timeout elapse without real waiting.
     #[tokio::test(start_paused = true)]
     async fn tick_claims_one_row_and_bounds_the_send_below_the_lease() {
-        let outbox = Arc::new(FakeOutbox::default());
+        let outbox = Arc::new(FakeOutbox {
+            claim_attempts: 10,
+            ..FakeOutbox::default()
+        });
         let reporter = StatusReporter::new(
             outbox.clone(),
-            Arc::new(FakeWebhooks),
+            Arc::new(FakeWebhooks {
+                pending_context: true,
+                render_context: None,
+            }),
             Some(Arc::new(FakeForgeIssues)),
             None,
             Arc::new(FakeClock),
@@ -661,5 +745,33 @@ mod tests {
         assert_eq!(claimed, 1);
         assert_eq!(outbox.claim_limits.lock().unwrap().as_slice(), [1]);
         assert_eq!(*outbox.delivered.lock().unwrap(), 0);
+        // #456: the timed-out send is rescheduled (not abandoned), even at
+        // the old 10-attempt ceiling.
+        assert_eq!(*outbox.rescheduled.lock().unwrap(), 1);
+        assert_eq!(*outbox.dead_lettered.lock().unwrap(), 0);
+    }
+
+    // #455: a transient forge error at the old 10-attempt ceiling must
+    // reschedule (not dead-letter): the retry budget now covers a
+    // multi-day GitHub outage.
+    #[tokio::test]
+    async fn transient_error_at_old_ceiling_reschedules() {
+        let outbox = Arc::new(FakeOutbox {
+            claim_attempts: 10,
+            ..FakeOutbox::default()
+        });
+        let reporter = StatusReporter::new(
+            outbox.clone(),
+            Arc::new(FakeWebhooks {
+                pending_context: false,
+                render_context: Some(render_context()),
+            }),
+            Some(Arc::new(FakeForgeIssuesFailing)),
+            None,
+            Arc::new(FakeClock),
+        );
+        reporter.tick_once(&CancellationToken::new()).await.unwrap();
+        assert_eq!(*outbox.rescheduled.lock().unwrap(), 1);
+        assert_eq!(*outbox.dead_lettered.lock().unwrap(), 0);
     }
 }

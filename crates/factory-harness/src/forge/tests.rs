@@ -434,6 +434,70 @@ async fn status_comment_marker_on_second_page_is_updated_not_duplicated() {
     );
 }
 
+/// #457: a page of max-size comments can exceed the scan cap; the scan
+/// must halve the page size and restart from page 1, still finding the
+/// marker, instead of failing transiently and never commenting.
+#[tokio::test]
+async fn oversized_comment_page_halves_and_restarts_scan() {
+    use factory_core::forge::ForgeIssueApi;
+    use factory_core::ids::WorkItemId;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/7/access_tokens"))
+        .and(body_json(json!({
+            "repository_ids": [99],
+            "permissions": { "issues": "write" },
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ghs_x" })))
+        .mount(&server)
+        .await;
+    let work_item_id = WorkItemId::from_uuid(uuid::Uuid::from_u128(3));
+    let marker = format!("<!-- factory:work-item:{work_item_id} -->");
+    // 30 comments of 70_000 chars exceed the 2 MiB scan cap; at per_page=15
+    // the first page carries the marker.
+    let oversized: Vec<Value> = (0_i64..30)
+        .map(|i| {
+            json!({ "id": i + 1, "body": "x".repeat(70_000), "performed_via_github_app": { "id": 42 } })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/repositories/99/issues/5/comments"))
+        .and(query_param("per_page", "30"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(oversized)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repositories/99/issues/5/comments"))
+        .and(query_param("per_page", "15"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 777, "body": marker, "performed_via_github_app": { "id": 42 } }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repositories/99/issues/comments/777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 777, "body": "new" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    respond(&server, "DELETE", "/installation/token", 204, json!(null)).await;
+
+    let id = app(&server)
+        .upsert_issue_comment(&grant(), 5, work_item_id, None, "new body")
+        .await
+        .unwrap();
+    assert_eq!(id, 777);
+    let requests = server.received_requests().await.unwrap();
+    let created = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/comments"))
+        .count();
+    assert_eq!(created, 0, "marker must be updated, not duplicated");
+}
+
 /// #314: a secondary rate limit (403 + Retry-After, or its body wording)
 /// is transient, not revoked access.
 #[tokio::test]

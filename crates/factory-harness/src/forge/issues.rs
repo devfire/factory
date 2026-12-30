@@ -10,13 +10,16 @@ use serde_json::json;
 
 use super::{Failed, GitHubApp, decode, is_path_segment, send, send_capped};
 
-/// Issue-comment scan page size. A comment body may be 64 KiB, so 100
-/// comments can exceed even a large cap; 30 fit under `SCAN_CAP_BYTES`.
+/// Initial issue-comment scan page size; halved on response-cap overflow
+/// (see the scan loop) down to 1, where any single comment fits the cap.
 const COMMENT_PAGE_SIZE: usize = 30;
 /// Scan cap, in pages: bounds the marker search on very busy issues instead
-/// of paging without limit (100 pages still cover ~3000 comments).
+/// of paging without limit.
 const MAX_COMMENT_PAGES: u32 = 100;
-/// Response cap for one scan page: 30 comments at the 64 KiB maximum.
+/// Response cap for one scan page. A GitHub comment body may be 65,536
+/// chars, up to 256 KiB of 4-byte chars plus JSON overhead, so a page of
+/// 30 such comments can exceed even 2 MiB. At page size 1 a single worst-
+/// case comment fits comfortably, which bounds the halving restart below.
 const SCAN_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -142,44 +145,60 @@ impl GitHubApp {
         // Follow pagination: on a busy issue the marker can sit past the
         // first 100 (oldest) comments; stopping there would create a
         // second status comment instead of updating the existing one.
-        for page in 1..=MAX_COMMENT_PAGES {
-            let list_req = self
-                .request(Method::GET, &list_path)
-                .query(&[
-                    ("per_page", COMMENT_PAGE_SIZE.to_string()),
-                    ("page", page.to_string()),
-                ])
-                .bearer_auth(token);
-            let comments: Vec<IssueComment> = decode(
-                &send_capped(list_req, SCAN_CAP_BYTES)
-                    .await
-                    .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
-            )?;
-            let page_len = comments.len();
-            if let Some(found) = comments.into_iter().rev().find(|c| {
-                c.performed_via_github_app
-                    .as_ref()
-                    .is_some_and(|app| app.id == self.app_id)
-                    && c.body.contains(&marker)
-            }) {
-                let patch_path = format!(
-                    "/repositories/{}/issues/comments/{}",
-                    grant.forge_repository_id, found.id
-                );
-                let req = self
-                    .request(Method::PATCH, &patch_path)
-                    .bearer_auth(token)
-                    .json(&json!({ "body": body }));
-                let updated: IssueComment = decode(
-                    &send(req)
-                        .await
-                        .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
-                )?;
-                return Ok(updated.id);
+        // A page of max-size (256 KiB) comments can exceed SCAN_CAP_BYTES;
+        // that surfaces as a status-less Failed (overflow, transport, or
+        // rate limit — all bounded here), so halve the page size and restart
+        // the scan from page 1: GitHub pagination is in per_page units, so
+        // continuing mid-scan at a new size would skip or overlap comments.
+        // HTTP-status refusals are real errors, not size problems: no halving.
+        let mut page_size = COMMENT_PAGE_SIZE;
+        'scan: loop {
+            for page in 1..=MAX_COMMENT_PAGES {
+                let list_req = self
+                    .request(Method::GET, &list_path)
+                    .query(&[
+                        ("per_page", page_size.to_string()),
+                        ("page", page.to_string()),
+                    ])
+                    .bearer_auth(token);
+                let bytes = match send_capped(list_req, SCAN_CAP_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(failed) if failed.status.is_none() && page_size > 1 => {
+                        page_size /= 2;
+                        continue 'scan;
+                    }
+                    Err(failed) => {
+                        return Err(failed.into_error(ForgeError::AccessRevoked));
+                    }
+                };
+                let comments: Vec<IssueComment> = decode(&bytes)?;
+                let page_len = comments.len();
+                if let Some(found) = comments.into_iter().rev().find(|c| {
+                    c.performed_via_github_app
+                        .as_ref()
+                        .is_some_and(|app| app.id == self.app_id)
+                        && c.body.contains(&marker)
+                }) {
+                    let patch_path = format!(
+                        "/repositories/{}/issues/comments/{}",
+                        grant.forge_repository_id, found.id
+                    );
+                    let req = self
+                        .request(Method::PATCH, &patch_path)
+                        .bearer_auth(token)
+                        .json(&json!({ "body": body }));
+                    let updated: IssueComment = decode(
+                        &send(req)
+                            .await
+                            .map_err(|e| e.into_error(ForgeError::AccessRevoked))?,
+                    )?;
+                    return Ok(updated.id);
+                }
+                if page_len < page_size {
+                    break;
+                }
             }
-            if page_len < COMMENT_PAGE_SIZE {
-                break;
-            }
+            break;
         }
 
         // 3. Create a fresh status comment.
