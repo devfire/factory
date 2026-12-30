@@ -29,16 +29,33 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn with_lock<T>(path: &Path, update: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+/// Creates the missing parent directories of `path` with mode `0700` on
+/// unix; an existing directory keeps its mode (it may be shared, so its
+/// permissions are not ours to change).
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
     }
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path(path))?;
+    Ok(())
+}
+
+fn with_lock<T>(path: &Path, update: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    ensure_parent_dir(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock_file = options.open(lock_path(path))?;
     let _locked = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive)
         .map_err(|(_, err)| std::io::Error::other(format!("flock: {err}")))?;
     update()
@@ -111,18 +128,7 @@ fn write_entries(path: &Path, entries: &Entries) -> std::io::Result<()> {
     let bytes = serde_json::to_string(entries)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(parent) = parent {
-        // The mode applies only to directories created here: an existing
-        // one may be shared, so its permissions are not ours to change.
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(parent)?;
-    }
+    ensure_parent_dir(path)?;
     let dir = parent.map_or_else(
         || std::path::PathBuf::from("."),
         std::path::Path::to_path_buf,
@@ -317,5 +323,30 @@ mod tests {
                 Some(format!("token-{i}"))
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_parent_dir_and_lock_file_get_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        let path = nested.join("credentials");
+        save_at(
+            &path,
+            &SecretString::from("token".to_owned()),
+            "http://a.example:8080",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let lock = super::lock_path(&path);
+        assert_eq!(
+            std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

@@ -36,7 +36,9 @@ pub use repositories::{
 pub use run_detail::{UiDecisionForm, cancel_run, decide_approval, run_detail};
 pub use run_start::{UiCreateRunForm, create_run, run_new};
 pub use runs::index;
-pub use schedules::{create_schedule, delete_schedule, list_schedules, set_schedule_enabled};
+pub use schedules::{
+    create_schedule, delete_schedule, list_schedules, set_schedule_enabled, update_schedule,
+};
 pub use skills::{create_skill, delete_skill, list_skills, parse_skill_import, skill_new};
 pub use task_logs::download_task_log;
 pub use trace_destinations::{

@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::ApiClientArgs;
 use crate::client_cmds::{build_client, print_json};
 use crate::secret_input::{read_new_password, read_password};
+use crate::terminal::print_untrusted;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum UserCommand {
@@ -139,7 +140,7 @@ pub(crate) async fn cmd_user(api: &ApiClientArgs, command: UserCommand) -> Resul
         UserCommand::ResetPassword { username } => {
             let password = read_new_password()?;
             client.reset_local_password(&username, &password).await?;
-            println!("Password reset; the account is signed out everywhere.");
+            print_untrusted("Password reset; the account is signed out everywhere.\n")?;
             Ok(())
         }
         UserCommand::Disable { username } => {
@@ -161,6 +162,6 @@ pub(crate) async fn cmd_password(api: &ApiClientArgs) -> Result<()> {
         .context("password change failed")?;
     crate::credentials::clear(&api.resolved_api_url())
         .context("failed to remove stored CLI credentials")?;
-    println!("Password changed; all sessions ended. Run `factory login --local` again.");
+    print_untrusted("Password changed; all sessions ended. Run `factory login --local` again.\n")?;
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::process::Output;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// `factory args…` with a stored session token and `api` as the server.
@@ -505,5 +505,94 @@ async fn intake_rule_assignee_filter_and_set_enabled_value() {
     assert_eq!(
         sent(&api, &format!("/v1/intake-rules/{rule}")).await["enabled"],
         false
+    );
+}
+
+#[tokio::test]
+async fn skill_get_finds_a_skill_on_the_second_list_page() {
+    let api = MockServer::start().await;
+    let wanted = Uuid::from_u128(2);
+    let skill = |name: &str, id: Uuid| {
+        json!({
+            "id": id,
+            "name": name,
+            "description": "d",
+            "markdown": "# d",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/v1/skills"))
+        .and(query_param_is_missing("cursor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "skills": [skill("alpha", Uuid::from_u128(1))],
+            "next_cursor": "page2",
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/skills"))
+        .and(query_param("cursor", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "skills": [skill("zeta", wanted)],
+            "next_cursor": null,
+        })))
+        .mount(&api)
+        .await;
+    answer(
+        &api,
+        "GET",
+        &format!("/v1/skills/{wanted}"),
+        skill("zeta", wanted),
+    )
+    .await;
+
+    let out = factory(&api, &["skill", "get", "zeta"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["id"], json!(wanted.to_string()));
+    assert_eq!(body["name"], "zeta");
+}
+
+#[tokio::test]
+async fn skill_delete_with_closed_stdout_exits_zero() {
+    let api = MockServer::start().await;
+    let id = Uuid::from_u128(3);
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/skills/{id}")))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&api)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = dir.path().join("credentials");
+    std::fs::write(
+        &credentials,
+        json!({ api.uri(): "session-token" }).to_string(),
+    )
+    .unwrap();
+    // Stdout is a pipe whose read end is already closed: the confirmation
+    // write hits a closed pipe instead of a reader.
+    let (rx, tx) = nix::unistd::pipe().unwrap();
+    drop(rx);
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_factory"))
+        .args(["skill", "delete", &id.to_string()])
+        .env_clear()
+        .env("FACTORY_API_URL", api.uri())
+        .env("FACTORY_CREDENTIALS_FILE", &credentials)
+        .stdout(std::process::Stdio::from(tx))
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "exit {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
 }

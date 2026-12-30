@@ -8,6 +8,17 @@ use uuid::Uuid;
 use crate::client::{ClientError, FactoryClient};
 use crate::dto::TaskLogListResponse;
 
+/// One page of a task log download, with the server's paging headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLogDownload {
+    /// Raw log bytes in this page.
+    pub bytes: Vec<u8>,
+    /// Whether more bytes follow this page (`X-Has-More: true`).
+    pub has_more: bool,
+    /// Offset of the next page (`X-Next-Offset`), when the server sent it.
+    pub next_offset: Option<u64>,
+}
+
 impl FactoryClient {
     /// Lists downloadable log metadata for a task via `GET /v1/runs/{run_id}/tasks/{task_id}/logs`.
     ///
@@ -37,7 +48,7 @@ impl FactoryClient {
         log_id: &str,
         offset: Option<u64>,
         limit: Option<u64>,
-    ) -> Result<Vec<u8>, ClientError> {
+    ) -> Result<TaskLogDownload, ClientError> {
         // `log_id` is caller-supplied: never interpolate it into the URL
         // string, where `../`, `?`, or `#` would traverse or inject a
         // query/fragment. Push it as a single (percent-encoded) segment.
@@ -62,9 +73,26 @@ impl FactoryClient {
         let resp = self
             .execute_with_retry(Method::GET, &url, None, None::<&()>)
             .await?;
-        factory_egress::read_body_capped(resp, MAX_ARTIFACT_BYTES)
+        // Read the paging headers before the body is consumed. Absent
+        // headers mean the whole log fit in this page.
+        let has_more = resp
+            .headers()
+            .get("x-has-more")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let next_offset = resp
+            .headers()
+            .get("x-next-offset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let bytes = factory_egress::read_body_capped(resp, MAX_ARTIFACT_BYTES)
             .await
-            .map_err(|e| crate::client::map_body_error(MAX_ARTIFACT_BYTES, e))
+            .map_err(|e| crate::client::map_body_error(MAX_ARTIFACT_BYTES, e))?;
+        Ok(TaskLogDownload {
+            bytes,
+            has_more,
+            next_offset,
+        })
     }
 }
 

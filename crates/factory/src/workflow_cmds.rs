@@ -473,7 +473,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .delete_workflow(id)
                 .await
                 .context("failed to archive workflow")?;
-            println!("archived workflow {id}");
+            print_untrusted(&format!("archived workflow {id}\n"))?;
         }
         WorkflowCommand::Revisions { target, limit } => {
             let id = resolve_workflow_id(&client, &target).await?;
@@ -502,7 +502,9 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .unbind_workflow_llm_provider(workflow_id, provider_id)
                 .await
                 .context("failed to unbind LLM provider from workflow (tenant admin required)")?;
-            println!("unbound connection {provider_id} from workflow {workflow_id}");
+            print_untrusted(&format!(
+                "unbound connection {provider_id} from workflow {workflow_id}\n"
+            ))?;
         }
         WorkflowCommand::LlmBindings { target } => {
             let id = resolve_workflow_id(&client, &target).await?;
@@ -540,7 +542,9 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .unbind_workflow_mcp_server(workflow_id, server_id)
                 .await
                 .context("failed to unbind MCP server from workflow (tenant admin required)")?;
-            println!("unbound MCP server {server_id} from workflow {workflow_id}");
+            print_untrusted(&format!(
+                "unbound MCP server {server_id} from workflow {workflow_id}\n"
+            ))?;
         }
         WorkflowCommand::McpBindings { target } => {
             let id = resolve_workflow_id(&client, &target).await?;

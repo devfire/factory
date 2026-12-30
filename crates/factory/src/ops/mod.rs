@@ -119,9 +119,9 @@ pub(crate) async fn run_tenant_grant(
         )
         .await
         .context("tenant grant failed; if the schema is too old, run factory migrate first")?;
-    println!(
-        "Granted {role:?} on tenant `{tenant_ref}` to {provider} user {subject} (user_id {user_id})"
-    );
+    crate::terminal::print_untrusted(&format!(
+        "Granted {role:?} on tenant `{tenant_ref}` to {provider} user {subject} (user_id {user_id})\n"
+    ))?;
     Ok(())
 }
 

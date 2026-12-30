@@ -153,7 +153,7 @@ pub(crate) async fn cmd_tenant_use(api: &ApiClientArgs, slug: &str) -> Result<()
         .context("tenant switch failed")?;
     crate::credentials::save(&token, &api.resolved_api_url())
         .context("failed to store credentials")?;
-    println!("Active tenant: {slug}");
+    print_untrusted(&format!("Active tenant: {slug}\n"))?;
     Ok(())
 }
 

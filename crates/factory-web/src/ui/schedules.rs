@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use factory_api::dto::{CreateScheduleRequest, OverlapPolicyDto, WorkPriorityDto};
+use factory_api::dto::{
+    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, UpdateScheduleRequest,
+    WorkPriorityDto,
+};
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::ScheduleId;
@@ -28,6 +31,11 @@ struct ScheduleRowView {
     workflow_id: Uuid,
     workflow_name: String,
     cron_expr: String,
+    target_ref: String,
+    prompt: String,
+    priority: WorkPriorityDto,
+    overlap_policy: OverlapPolicyDto,
+    misfire_policy: MisfirePolicyDto,
     enabled: bool,
     next_fire: String,
     retry_at: Option<String>,
@@ -58,6 +66,11 @@ impl ScheduleRowView {
             workflow_id,
             workflow_name,
             cron_expr: schedule.spec.cron_expr,
+            target_ref: schedule.spec.target_ref,
+            prompt: schedule.spec.prompt,
+            priority: WorkPriorityDto::from(schedule.spec.priority),
+            overlap_policy: OverlapPolicyDto::from(schedule.spec.overlap_policy),
+            misfire_policy: MisfirePolicyDto::from(schedule.spec.misfire_policy),
             enabled: schedule.spec.enabled,
             next_fire: fmt_ts(schedule.next_fire_at),
             retry_at: schedule.retry_at.map(fmt_ts),
@@ -222,6 +235,56 @@ pub async fn set_schedule_enabled(
         enabled: Some(form.enabled),
         ..SchedulePatch::default()
     };
+    state
+        .api
+        .schedules()
+        .update(&auth, ScheduleId::from_uuid(id), &patch)
+        .await?;
+    Ok(Redirect::to("/ui/schedules").into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduleUpdateForm {
+    pub csrf_token: String,
+    pub name: String,
+    pub cron_expr: String,
+    pub prompt: String,
+    pub target_ref: String,
+    pub priority: WorkPriorityDto,
+    pub overlap_policy: OverlapPolicyDto,
+    pub misfire_policy: MisfirePolicyDto,
+    pub workflow_id: String,
+}
+
+/// `POST /ui/schedules/{id}/update` — edit a schedule.
+///
+/// # Errors
+///
+/// Returns `ApiError` on CSRF, authz, validation, or store failure.
+pub async fn update_schedule(
+    State(state): State<WebState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(csrf): Extension<CsrfToken>,
+    Path(id): Path<Uuid>,
+    Form(form): Form<ScheduleUpdateForm>,
+) -> Result<Response, ApiError> {
+    require_csrf(&csrf, Some(&form.csrf_token))?;
+    auth.require_admin("updating schedules")?;
+    let workflow_id = parse_required_uuid(&form.workflow_id, "workflow_id")?;
+    let patch = UpdateScheduleRequest {
+        name: Some(form.name),
+        enabled: None,
+        cron_expr: Some(form.cron_expr),
+        target_ref: Some(form.target_ref),
+        prompt: Some(form.prompt),
+        workflow_id: Some(workflow_id),
+        verify_command: None,
+        limits: None,
+        priority: Some(form.priority),
+        overlap_policy: Some(form.overlap_policy),
+        misfire_policy: Some(form.misfire_policy),
+    }
+    .into_patch()?;
     state
         .api
         .schedules()

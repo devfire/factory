@@ -893,6 +893,56 @@ async fn client_treats_404_after_a_retryable_delete_attempt_as_success() {
     client.delete_skill(skill_id).await.unwrap();
 }
 
+#[tokio::test]
+async fn json_returning_delete_reports_unknown_outcome_when_retry_answers_404() {
+    let mock_server = MockServer::start().await;
+    let server_id = uuid::Uuid::new_v4();
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/mcp-servers/{server_id}")))
+        .respond_with(ResponseTemplate::new(504).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/v1/mcp-servers/{server_id}")))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "type": "urn:factory:error:not-found",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "mcp server not found"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let client = FactoryClient::with_policy(
+        &mock_server.uri(),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
+        ClientRetryPolicy {
+            max_attempts: 3,
+            initial_interval: Duration::from_millis(10),
+            max_interval: Duration::from_millis(50),
+            connect_timeout: Duration::from_secs(2),
+            per_attempt_timeout: Duration::from_secs(2),
+            overall_deadline: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+
+    let err = client.delete_mcp_server(server_id).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(err, ClientError::RetryDeleteOutcomeUnknown { .. }),
+        "expected RetryDeleteOutcomeUnknown, got: {err:?}"
+    );
+    assert!(
+        msg.contains("may have succeeded") && msg.contains("outcome is unknown"),
+        "message must name the unknown outcome: {msg}"
+    );
+    assert!(!matches!(err, ClientError::Decode(_)), "got: {err:?}");
+}
+
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]
 async fn cancel_run_endpoint_is_idempotent(pool: PgPool) {
     let store = common::pg_store(pool);

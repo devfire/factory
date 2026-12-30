@@ -1,10 +1,11 @@
 //! CLI subcommands for `/v1/schedules`.
 
 use anyhow::{Context, Result};
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use factory_api::client::FactoryClient;
 use factory_api::dto::{
-    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, UpdateScheduleRequest,
+    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, RunLimitsPatchDto,
+    UpdateScheduleRequest,
 };
 use uuid::Uuid;
 
@@ -24,6 +25,24 @@ pub(crate) enum CliOverlap {
 pub(crate) enum CliMisfire {
     FireOnce,
     Skip,
+}
+
+impl From<CliOverlap> for OverlapPolicyDto {
+    fn from(cli: CliOverlap) -> Self {
+        match cli {
+            CliOverlap::Skip => Self::Skip,
+            CliOverlap::Queue => Self::Queue,
+        }
+    }
+}
+
+impl From<CliMisfire> for MisfirePolicyDto {
+    fn from(cli: CliMisfire) -> Self {
+        match cli {
+            CliMisfire::FireOnce => Self::FireOnce,
+            CliMisfire::Skip => Self::Skip,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -69,15 +88,8 @@ pub(crate) enum ScheduleCommand {
     /// Change a schedule (tenant admin).
     Update {
         id: Uuid,
-        #[arg(long)]
-        enabled: Option<bool>,
-        #[arg(long)]
-        cron: Option<String>,
-        #[arg(long)]
-        prompt: Option<String>,
-        /// Saved workflow UUID or exact active name.
-        #[arg(long)]
-        workflow: Option<String>,
+        #[command(flatten)]
+        args: UpdateArgs,
     },
     /// Delete a schedule (tenant admin).
     Delete { id: Uuid },
@@ -103,6 +115,86 @@ async fn list_schedules(
         .await
         .context("failed to list schedules")?;
     print_json(&list)
+}
+
+/// Patch fields of [`ScheduleCommand::Update`].
+#[derive(Debug, Args)]
+pub(crate) struct UpdateArgs {
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    enabled: Option<bool>,
+    #[arg(long)]
+    cron: Option<String>,
+    /// Git ref the fired runs execute against.
+    #[arg(long)]
+    target_ref: Option<String>,
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Saved workflow UUID or exact active name.
+    #[arg(long)]
+    workflow: Option<String>,
+    /// Verify command for fired runs; repeat to add more.
+    #[arg(long)]
+    verify_command: Option<Vec<String>>,
+    #[arg(long = "limit-max-transitions")]
+    limit_max_transitions: Option<u32>,
+    #[arg(long = "limit-max-agent-invocations")]
+    limit_max_agent_invocations: Option<u32>,
+    #[arg(long = "limit-max-repair-iterations")]
+    limit_max_repair_iterations: Option<u32>,
+    #[arg(long = "limit-max-cost-micros-usd")]
+    limit_max_cost_micros_usd: Option<i64>,
+    #[arg(long = "limit-max-active-seconds")]
+    limit_max_active_seconds: Option<u64>,
+    #[arg(long = "limit-max-wall-clock-seconds")]
+    limit_max_wall_clock_seconds: Option<u64>,
+    #[arg(long, value_enum)]
+    priority: Option<CliPriority>,
+    #[arg(long, value_enum)]
+    overlap: Option<CliOverlap>,
+    #[arg(long, value_enum)]
+    misfire: Option<CliMisfire>,
+}
+
+async fn update_schedule(client: &FactoryClient, id: Uuid, args: UpdateArgs) -> Result<()> {
+    let workflow_id = match args.workflow {
+        Some(target) => Some(resolve_workflow_id(client, &target).await?),
+        None => None,
+    };
+    let limits = RunLimitsPatchDto {
+        max_transitions: args.limit_max_transitions.map(Some),
+        max_agent_invocations: args.limit_max_agent_invocations.map(Some),
+        max_repair_iterations: args.limit_max_repair_iterations.map(Some),
+        max_cost_micros_usd: args.limit_max_cost_micros_usd.map(Some),
+        max_active_seconds: args.limit_max_active_seconds.map(Some),
+        max_wall_clock_seconds: args.limit_max_wall_clock_seconds.map(Some),
+    };
+    let limits = (args.limit_max_transitions.is_some()
+        || args.limit_max_agent_invocations.is_some()
+        || args.limit_max_repair_iterations.is_some()
+        || args.limit_max_cost_micros_usd.is_some()
+        || args.limit_max_active_seconds.is_some()
+        || args.limit_max_wall_clock_seconds.is_some())
+    .then_some(limits);
+    let request = UpdateScheduleRequest {
+        name: args.name,
+        enabled: args.enabled,
+        cron_expr: args.cron,
+        target_ref: args.target_ref,
+        prompt: args.prompt,
+        workflow_id,
+        verify_command: args.verify_command,
+        limits,
+        priority: args.priority.map(Into::into),
+        overlap_policy: args.overlap.map(Into::into),
+        misfire_policy: args.misfire.map(Into::into),
+    };
+    let schedule = client
+        .update_schedule(id, &request)
+        .await
+        .context("failed to update schedule")?;
+    print_json(&schedule)
 }
 
 pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) -> Result<()> {
@@ -131,14 +223,8 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 verify_command: Vec::new(),
                 limits: None,
                 priority: priority.into(),
-                overlap_policy: match overlap {
-                    CliOverlap::Skip => OverlapPolicyDto::Skip,
-                    CliOverlap::Queue => OverlapPolicyDto::Queue,
-                },
-                misfire_policy: match misfire {
-                    CliMisfire::FireOnce => MisfirePolicyDto::FireOnce,
-                    CliMisfire::Skip => MisfirePolicyDto::Skip,
-                },
+                overlap_policy: overlap.into(),
+                misfire_policy: misfire.into(),
             };
             let schedule = client
                 .create_schedule(&request)
@@ -159,29 +245,8 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
                 .context("failed to get schedule")?;
             print_json(&schedule)?;
         }
-        ScheduleCommand::Update {
-            id,
-            enabled,
-            cron,
-            prompt,
-            workflow,
-        } => {
-            let workflow_id = match workflow {
-                Some(target) => Some(resolve_workflow_id(&client, &target).await?),
-                None => None,
-            };
-            let request = UpdateScheduleRequest {
-                enabled,
-                cron_expr: cron,
-                prompt,
-                workflow_id,
-                ..UpdateScheduleRequest::default()
-            };
-            let schedule = client
-                .update_schedule(id, &request)
-                .await
-                .context("failed to update schedule")?;
-            print_json(&schedule)?;
+        ScheduleCommand::Update { id, args } => {
+            update_schedule(&client, id, args).await?;
         }
         ScheduleCommand::Delete { id } => {
             client
@@ -192,4 +257,71 @@ pub(crate) async fn cmd_schedule(api: &ApiClientArgs, command: ScheduleCommand) 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    #[command(name = "factory")]
+    struct TestCli {
+        #[command(subcommand)]
+        command: ScheduleCommand,
+    }
+
+    #[test]
+    fn update_parses_all_patch_flags() {
+        let id = Uuid::new_v4().to_string();
+        let cli = TestCli::try_parse_from([
+            "factory",
+            "update",
+            &id,
+            "--name",
+            "nightly",
+            "--overlap",
+            "queue",
+            "--priority",
+            "high",
+            "--misfire",
+            "skip",
+            "--verify-command",
+            "cargo test",
+            "--verify-command",
+            "cargo clippy",
+            "--limit-max-transitions",
+            "50",
+        ])
+        .expect("schedule update args should parse");
+        let ScheduleCommand::Update {
+            args:
+                UpdateArgs {
+                    name,
+                    overlap,
+                    priority,
+                    misfire,
+                    verify_command,
+                    limit_max_transitions,
+                    ..
+                },
+            ..
+        } = cli.command
+        else {
+            panic!("expected the Update variant");
+        };
+        assert_eq!(name.as_deref(), Some("nightly"));
+        assert!(matches!(overlap, Some(CliOverlap::Queue)));
+        assert!(matches!(priority, Some(CliPriority::High)));
+        assert!(matches!(misfire, Some(CliMisfire::Skip)));
+        assert_eq!(
+            verify_command.as_deref(),
+            Some(["cargo test".to_owned(), "cargo clippy".to_owned()].as_slice())
+        );
+        assert_eq!(limit_max_transitions, Some(50));
+        assert_eq!(
+            OverlapPolicyDto::from(CliOverlap::Queue),
+            OverlapPolicyDto::Queue
+        );
+    }
 }

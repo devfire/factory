@@ -118,6 +118,18 @@ pub enum ClientError {
     Decode(#[from] serde_json::Error),
     #[error("overall request deadline exceeded")]
     DeadlineExceeded,
+    /// A `DELETE` that failed retryably on an earlier attempt answered `404`
+    /// on the retry. `execute_with_retry` returns that `404` as `Ok` because
+    /// it may be reporting the earlier attempt's own success (the resource
+    /// is gone), so a JSON-returning `DELETE` cannot decode it as its success
+    /// body. The delete may have succeeded; the outcome is unknown. Void
+    /// `DELETE`s (`request_empty`) never reach this variant: they
+    /// treat the retried `404` as success.
+    #[error(
+        "{method} {url}: the first attempt failed retryably and this attempt answered 404; \
+         the first attempt may have succeeded, so the delete outcome is unknown"
+    )]
+    RetryDeleteOutcomeUnknown { method: String, url: String },
     #[error("event stream closed before the run finished")]
     StreamClosed,
 }
@@ -629,8 +641,18 @@ impl FactoryClient {
         Resp: DeserializeOwned,
     {
         let resp = self
-            .execute_with_retry(method, url, idempotency_key, body)
+            .execute_with_retry(method.clone(), url, idempotency_key, body)
             .await?;
+        // `execute_with_retry` only returns a `404` as `Ok` for a `DELETE`
+        // whose earlier attempt failed retryably; that body is a problem
+        // document, not this call's success body, so decoding it would fail
+        // with a misleading serde error. Report the unknown outcome instead.
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(ClientError::RetryDeleteOutcomeUnknown {
+                method: method.as_str().to_owned(),
+                url: redacted_url(url),
+            });
+        }
         let bytes = factory_egress::read_body_capped(resp, max_bytes)
             .await
             .map_err(|e| map_body_error(max_bytes, e))?;

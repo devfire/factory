@@ -36,6 +36,76 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <button class="btn btn-ghost" type="submit">Delete</button>
                   </form>
+                  <details>
+                    <summary class="btn btn-ghost">Edit</summary>
+                    <form method="post" action="/ui/schedules/{{ s.id }}/update">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                      <div class="form-row">
+                        <div class="form-field">
+                          <label class="form-label" for="edit-name-{{ s.id }}">Name</label>
+                          <input class="form-input" id="edit-name-{{ s.id }}" name="name" type="text" maxlength="128" value="{{ s.name }}" required />
+                        </div>
+                        <div class="form-field">
+                          <label class="form-label" for="edit-cron_expr-{{ s.id }}">Cron <span class="form-optional">(minute hour day month weekday)</span></label>
+                          <input class="form-input font-mono" id="edit-cron_expr-{{ s.id }}" name="cron_expr" type="text" maxlength="128" value="{{ s.cron_expr }}" required />
+                        </div>
+                      </div>
+                      <div class="form-row">
+                        <div class="form-field">
+                          <label class="form-label" for="edit-target_ref-{{ s.id }}">Target ref</label>
+                          <input class="form-input font-mono" id="edit-target_ref-{{ s.id }}" name="target_ref" type="text" maxlength="255" value="{{ s.target_ref }}" required />
+                        </div>
+                        <div class="form-field">
+                          <label class="form-label" for="edit-workflow_id-{{ s.id }}">Saved workflow</label>
+                          <span class="form-select-wrap">
+                            <select class="form-input" id="edit-workflow_id-{{ s.id }}" name="workflow_id" required>
+                              {% for wf in workflows %}
+                              <option value="{{ wf.id }}"{% if wf.id == s.workflow_id %} selected{% endif %}>{{ wf.name }}</option>
+                              {% endfor %}
+                            </select>
+                          </span>
+                        </div>
+                      </div>
+                      <div class="form-field">
+                        <label class="form-label" for="edit-prompt-{{ s.id }}">Prompt</label>
+                        <textarea class="form-input" id="edit-prompt-{{ s.id }}" name="prompt" rows="4" required>{{ s.prompt }}</textarea>
+                      </div>
+                      <div class="form-row">
+                        <div class="form-field">
+                          <label class="form-label" for="edit-priority-{{ s.id }}">Priority</label>
+                          <span class="form-select-wrap">
+                            <select class="form-input" id="edit-priority-{{ s.id }}" name="priority">
+                              <option value="low"{% if s.priority == WorkPriorityDto::Low %} selected{% endif %}>Low</option>
+                              <option value="normal"{% if s.priority == WorkPriorityDto::Normal %} selected{% endif %}>Normal</option>
+                              <option value="high"{% if s.priority == WorkPriorityDto::High %} selected{% endif %}>High</option>
+                              <option value="urgent"{% if s.priority == WorkPriorityDto::Urgent %} selected{% endif %}>Urgent</option>
+                            </select>
+                          </span>
+                        </div>
+                        <div class="form-field">
+                          <label class="form-label" for="edit-overlap_policy-{{ s.id }}">If the previous run is still active</label>
+                          <span class="form-select-wrap">
+                            <select class="form-input" id="edit-overlap_policy-{{ s.id }}" name="overlap_policy">
+                              <option value="skip"{% if s.overlap_policy == OverlapPolicyDto::Skip %} selected{% endif %}>Skip this firing</option>
+                              <option value="queue"{% if s.overlap_policy == OverlapPolicyDto::Queue %} selected{% endif %}>Queue another</option>
+                            </select>
+                          </span>
+                        </div>
+                        <div class="form-field">
+                          <label class="form-label" for="edit-misfire_policy-{{ s.id }}">If a firing is overdue</label>
+                          <span class="form-select-wrap">
+                            <select class="form-input" id="edit-misfire_policy-{{ s.id }}" name="misfire_policy">
+                              <option value="fire_once"{% if s.misfire_policy == MisfirePolicyDto::FireOnce %} selected{% endif %}>Fire once to catch up</option>
+                              <option value="skip"{% if s.misfire_policy == MisfirePolicyDto::Skip %} selected{% endif %}>Drop it if too late</option>
+                            </select>
+                          </span>
+                        </div>
+                      </div>
+                      <div class="form-foot">
+                        <button class="btn btn-primary" type="submit">Save schedule</button>
+                      </div>
+                    </form>
+                  </details>
                   {% endif %}
                 </td>
               </tr>

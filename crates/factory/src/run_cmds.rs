@@ -76,7 +76,9 @@ pub(crate) enum LogCommand {
         run_id: Uuid,
         task_id: Uuid,
         log_id: String,
-        /// First byte to return.
+        /// First byte to return. Without `--limit`, all remaining pages are
+        /// fetched automatically; with `--limit`, more bytes may follow and
+        /// the next offset to continue from is reported on stderr.
         #[arg(long)]
         offset: Option<u64>,
         /// Maximum number of bytes.
@@ -146,12 +148,49 @@ pub(crate) async fn cmd_logs(api: &ApiClientArgs, command: LogCommand) -> Result
             offset,
             limit,
             output,
-        } => output.write(
-            &client
+        } => {
+            let page = client
                 .download_task_log(run_id, task_id, &log_id, offset, limit)
                 .await
-                .context("failed to download the task log")?,
-        ),
+                .context("failed to download the task log")?;
+            if limit.is_none() {
+                // No explicit bound: the server may have capped this page
+                // at its default limit, so keep fetching pages until the
+                // server reports no more bytes.
+                let mut bytes = page.bytes;
+                let mut has_more = page.has_more;
+                let mut next_offset = page.next_offset;
+                let mut cursor = offset.unwrap_or(0);
+                while has_more {
+                    let Some(next) = next_offset else { break };
+                    // A non-advancing offset would loop forever.
+                    if next <= cursor {
+                        break;
+                    }
+                    cursor = next;
+                    let next_page = client
+                        .download_task_log(run_id, task_id, &log_id, Some(next), None)
+                        .await
+                        .context("failed to download the task log")?;
+                    bytes.extend(next_page.bytes);
+                    has_more = next_page.has_more;
+                    next_offset = next_page.next_offset;
+                }
+                output.write(&bytes)
+            } else {
+                output.write(&page.bytes)?;
+                if page.has_more {
+                    let note = match page.next_offset {
+                        Some(next) => {
+                            format!("more bytes follow; re-run with --offset {next} to continue\n")
+                        }
+                        None => "more bytes follow; re-run with --offset to continue\n".to_owned(),
+                    };
+                    write_untrusted_stderr(&note).context("failed to write to stderr")?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 

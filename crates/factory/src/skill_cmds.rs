@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::ApiClientArgs;
 use crate::client_cmds::{build_client, print_json, print_snapshots, read_bounded_file};
+use crate::terminal::print_untrusted;
 
 /// Largest `SKILL.md` the API accepts.
 const MAX_SKILL_BYTES: usize = 131_072;
@@ -17,6 +18,12 @@ const MAX_SKILL_BYTES: usize = 131_072;
 pub(crate) enum SkillCommand {
     /// List the tenant's skills.
     List {
+        /// Maximum skills to return (1..=200).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long, conflicts_with = "watch")]
+        cursor: Option<String>,
         /// Keep running and print the list again each time it changes.
         #[arg(long)]
         watch: bool,
@@ -62,22 +69,35 @@ async fn resolve_skill_id(client: &FactoryClient, target: &str) -> Result<Uuid> 
     if let Ok(id) = Uuid::parse_str(target) {
         return Ok(id);
     }
-    client
-        .list_skills(None, None)
-        .await
-        .context("failed to list skills")?
-        .skills
-        .iter()
-        .find(|skill| skill.name == target)
-        .map(|skill| skill.id)
-        .with_context(|| format!("no skill named `{target}`"))
+    // The list endpoint is paged (50 by default): a skill past the first
+    // page must still resolve by name, so follow `next_cursor` to the end.
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = client
+            .list_skills(None, cursor.as_deref())
+            .await
+            .context("failed to list skills")?;
+        if let Some(skill) = page.skills.iter().find(|skill| skill.name == target) {
+            return Ok(skill.id);
+        }
+        match page.next_cursor {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => bail!("no skill named `{target}`"),
+        }
+    }
 }
 
 pub(crate) async fn cmd_skill(api: &ApiClientArgs, command: SkillCommand) -> Result<()> {
     let client = build_client(api)?;
     match command {
-        SkillCommand::List { watch: false } => print_json(&client.list_skills(None, None).await?),
-        SkillCommand::List { watch: true } => print_snapshots(client.stream_skills().await?).await,
+        SkillCommand::List {
+            limit,
+            cursor,
+            watch: false,
+        } => print_json(&client.list_skills(limit, cursor.as_deref()).await?),
+        SkillCommand::List { watch: true, .. } => {
+            print_snapshots(client.stream_skills().await?).await
+        }
         SkillCommand::Get { target } => {
             let id = resolve_skill_id(&client, &target).await?;
             print_json(&client.get_skill(id).await?)
@@ -119,7 +139,7 @@ pub(crate) async fn cmd_skill(api: &ApiClientArgs, command: SkillCommand) -> Res
                 .delete_skill(id)
                 .await
                 .context("failed to delete the skill")?;
-            println!("deleted skill {id}");
+            print_untrusted(&format!("deleted skill {id}\n"))?;
             Ok(())
         }
         SkillCommand::Parse { file } => print_json(

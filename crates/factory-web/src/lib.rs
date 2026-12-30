@@ -344,6 +344,10 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
                     post(ui::set_schedule_enabled),
                 )
                 .ui_route(
+                    "/ui/schedules/{schedule_id}/update",
+                    post(ui::update_schedule),
+                )
+                .ui_route(
                     "/ui/schedules/{schedule_id}/delete",
                     post(ui::delete_schedule),
                 )
