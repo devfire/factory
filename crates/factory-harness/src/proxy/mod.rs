@@ -183,12 +183,14 @@ impl CredentialProxy {
             // injected real provider key to an attacker-chosen host.
             client: factory_egress::outbound_client(&factory_egress::ClientTimeouts {
                 connect: Duration::from_secs(10),
-                // Idle bound only (headers and each body chunk). No total
-                // timeout: it would cut off an active generation and lose
-                // its final usage event. The grant's `cancel` token (TTL or
-                // revocation) bounds the whole request instead.
+                // No total or client-level read timeout: reqwest's `read_timeout`
+                // also applies while waiting for response headers, which would cut
+                // off non-streaming generations and silent reasoning models. Waiting
+                // for headers is bounded by the grant's `cancel` token (TTL or
+                // revocation); once headers arrive, `ResponsePump` enforces
+                // `STREAM_IDLE_TIMEOUT` between body chunks.
                 total: None,
-                read: Some(Duration::from_secs(60)),
+                read: None,
             })
             .build()?,
         });

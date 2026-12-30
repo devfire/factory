@@ -22,6 +22,11 @@ const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 /// Overlap retained when sliding a truncated SSE line window so a trailing
 /// `"usage":{...}` object straddling `MAX_SSE_LINE_BYTES` stays intact.
 const TRUNCATED_LINE_OVERLAP_BYTES: usize = 4 * 1024;
+/// Longest silence tolerated between upstream response body chunks once
+/// headers have arrived. Waiting for headers is bounded by the grant
+/// deadline instead so non-streaming calls and silent reasoning models
+/// are not cut off prematurely.
+const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 const USAGE_FIELDS: &[&str] = &[
     "input_tokens",
@@ -660,8 +665,8 @@ pub(crate) fn pump_body(
                 pump.finish();
                 None
             }
-            item = pump.stream.next() => match item {
-                Some(Ok(chunk)) => {
+            timed = tokio::time::timeout(STREAM_IDLE_TIMEOUT, pump.stream.next()) => match timed {
+                Ok(Some(Ok(chunk))) => {
                     // Price SSE usage incrementally as chunks arrive, and
                     // retain a rolling tail: usage is reported in final
                     // chunks, however long the stream runs.
@@ -676,15 +681,26 @@ pub(crate) fn pump_body(
                     }
                     Some((Ok(chunk), pump))
                 }
-                Some(Err(err)) => {
+                Ok(Some(Err(err))) => {
                     pump.end = Some(StreamEnd::Broken);
                     pump.finish();
-                    Some((Err(err), pump))
+                    Some((Err(std::io::Error::other(err)), pump))
                 }
-                None => {
+                Ok(None) => {
                     pump.end = Some(StreamEnd::Complete);
                     pump.finish();
                     None
+                }
+                Err(_elapsed) => {
+                    pump.end = Some(StreamEnd::Broken);
+                    pump.finish();
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream response stream idle timeout",
+                        )),
+                        pump,
+                    ))
                 }
             },
         }
