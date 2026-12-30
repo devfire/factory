@@ -6,6 +6,7 @@ use axum::http::{Response, StatusCode};
 
 use super::billing::RequestEstimate;
 use super::grant::Grant;
+use super::pricing::PricingTable;
 use super::provider::Provider;
 use super::response::estimate_charge_micros;
 use super::server::error_response;
@@ -73,6 +74,7 @@ fn record_send_failure(
 /// `server`): returns the guard that owns the pre-charge until the
 /// pump replaces it with the real usage or an early refund applies.
 fn pre_charge_estimate(
+    pricing: &PricingTable,
     grant: &Grant,
     provider: Provider,
     request_model: Option<&str>,
@@ -82,7 +84,7 @@ fn pre_charge_estimate(
         EstimateChargeGuard::charge(
             &grant.usage,
             provider,
-            estimate_charge_micros(provider, request_model, estimate, 0),
+            estimate_charge_micros(pricing, provider, request_model, estimate, 0),
         )
     })
 }
@@ -100,6 +102,7 @@ pub(super) type Sent = (
 /// refunded only on a failed connect or an error status. A request that gets
 /// no response is recorded here.
 pub(super) async fn send_traced(
+    pricing: &PricingTable,
     grant: &Grant,
     provider: Provider,
     model: Option<&str>,
@@ -108,7 +111,7 @@ pub(super) async fn send_traced(
 ) -> Result<Sent, Response<Body>> {
     let record = estimate.map(|_| LlmRecord::new(provider, model.map(str::to_owned)));
     let mut pending = PendingCall::new(&grant.usage, record);
-    let mut estimate_guard = pre_charge_estimate(grant, provider, model, estimate);
+    let mut estimate_guard = pre_charge_estimate(pricing, grant, provider, model, estimate);
     pending.standing_micros = estimate_guard
         .as_ref()
         .map_or(0, EstimateChargeGuard::standing_micros);

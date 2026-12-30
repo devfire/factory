@@ -1,9 +1,12 @@
 //! Conservative billing for responses that do not report their usage.
 
-use axum::http::Method;
+use axum::body::Body;
+use axum::http::{Method, Response, StatusCode};
 use serde_json::Value;
 
+use super::grant::Grant;
 use super::provider::Provider;
+use super::server::error_response;
 use super::usage::TokenUsage;
 
 /// Prose and code run at 3 to 4 bytes per token; the low end overestimates.
@@ -216,6 +219,79 @@ fn requested_output_tokens(provider: Provider, rest: &str, body_json: Option<&Va
     per_choice.saturating_mul(choices).min(MAX_OUTPUT_TOKENS)
 }
 
+/// Enforces billing-critical request parameters regardless of whether
+/// hosted tools are enabled for the provider:
+/// - Rejects premium or unrecognized `service_tier` values (e.g. `"priority"`,
+///   `"scale"`) that bill above standard list prices.
+/// - Rejects Anthropic `"speed"` modes other than `"standard"` (e.g. `"fast"`).
+/// - Rejects `"background": true` (finishes asynchronously out of proxy view).
+pub(crate) fn enforce_billing_policy(
+    provider: Provider,
+    body_json: Option<&Value>,
+    grant: &Grant,
+) -> Result<(), Response<Body>> {
+    let Some(object) = body_json.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(tier) = object.get("service_tier")
+        && !tier.is_null()
+    {
+        let Some(tier_str) = tier.as_str() else {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "service_tier must be a string",
+            ));
+        };
+        if !matches!(tier_str, "auto" | "default" | "standard_only" | "flex") {
+            tracing::warn!(
+                provider = provider.segment(),
+                task = %grant.task_label,
+                service_tier = tier_str,
+                "credential proxy rejected unsupported service_tier"
+            );
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "unsupported service_tier not allowed for this task",
+            ));
+        }
+    }
+    if provider == Provider::Anthropic
+        && let Some(speed) = object.get("speed")
+        && !speed.is_null()
+    {
+        let Some(speed_str) = speed.as_str() else {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "speed must be a string",
+            ));
+        };
+        if speed_str != "standard" {
+            tracing::warn!(
+                provider = provider.segment(),
+                task = %grant.task_label,
+                speed = speed_str,
+                "credential proxy rejected unsupported Anthropic speed tier"
+            );
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "unsupported speed tier not allowed for this task",
+            ));
+        }
+    }
+    if object.get("background") == Some(&Value::Bool(true)) {
+        tracing::warn!(
+            provider = provider.segment(),
+            task = %grant.task_label,
+            "credential proxy rejected background generation"
+        );
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "background generation not allowed for this task",
+        ));
+    }
+    Ok(())
+}
+
 /// Makes a chat-completions stream end with a usage chunk. That chunk is
 /// opt-in, so the sandbox could otherwise stream without reporting spend.
 pub(crate) fn request_stream_usage(rest: &str, body: &mut Value) {
@@ -249,14 +325,9 @@ mod tests {
             (Provider::OpenAi, "v1/chat/completions"),
             (Provider::Bedrock, "openai/v1/chat/completions"),
         ] {
-            let est = RequestEstimate::for_request(
-                provider,
-                &Method::POST,
-                rest,
-                b"{}",
-                Some(&body),
-            )
-            .expect("billable chat route");
+            let est =
+                RequestEstimate::for_request(provider, &Method::POST, rest, b"{}", Some(&body))
+                    .expect("billable chat route");
             assert_eq!(
                 est.unreported_usage(0).output_tokens,
                 MAX_OUTPUT_TOKENS,

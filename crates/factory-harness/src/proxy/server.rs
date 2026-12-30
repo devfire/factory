@@ -3,10 +3,11 @@ use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use std::sync::Arc;
 
 use super::ProxyState;
-use super::billing::{RequestEstimate, request_stream_usage};
+use super::billing::{RequestEstimate, enforce_billing_policy, request_stream_usage};
 use super::egress::handle_connect;
 use super::grant::{ConnectionPermitSlot, Grant, grant_for};
 use super::hosted;
+use super::pricing::PricingTable;
 use super::provider::Provider;
 use super::response::{charge_unreported, estimate_charge_micros, pump_body};
 use super::send::send_traced;
@@ -203,6 +204,12 @@ pub(crate) async fn process_request(
         return refuse(request_model, err_resp);
     }
 
+    if parts.method == Method::POST
+        && let Err(err_resp) = enforce_billing_policy(provider, body_json.as_ref(), &grant)
+    {
+        return refuse(request_model, err_resp);
+    }
+
     let inspected = parts.method == Method::POST && !state.hosted_tools.contains(&provider);
     if inspected && let Err(err_resp) = hosted::enforce(provider, body_json.as_ref(), &grant) {
         return refuse(request_model, err_resp);
@@ -230,7 +237,7 @@ pub(crate) async fn process_request(
         .body(body_bytes);
     let model = request_model.as_deref();
     let (upstream, estimate_guard, record) =
-        match send_traced(&grant, provider, model, estimate, request).await {
+        match send_traced(&state.pricing, &grant, provider, model, estimate, request).await {
             Ok(sent) => sent,
             Err(err_resp) => return err_resp,
         };
@@ -238,6 +245,7 @@ pub(crate) async fn process_request(
     build_upstream_response(
         upstream,
         &grant,
+        Arc::clone(&state.pricing),
         provider,
         request_model,
         estimate,
@@ -290,6 +298,7 @@ pub(super) fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
 fn build_upstream_response(
     upstream: reqwest::Response,
     grant: &Grant,
+    pricing: Arc<PricingTable>,
     provider: Provider,
     request_model: Option<String>,
     estimate: Option<RequestEstimate>,
@@ -321,10 +330,10 @@ fn build_upstream_response(
             let mut charged = Charged::default();
             if let Some(estimate) = estimate {
                 let model = request_model.as_deref();
-                charge_unreported(&grant.usage, provider, model, estimate, 0);
+                charge_unreported(&pricing, &grant.usage, provider, model, estimate, 0);
                 charged = Charged {
                     tokens: estimate.unreported_usage(0).into(),
-                    micros: estimate_charge_micros(provider, model, estimate, 0),
+                    micros: estimate_charge_micros(&pricing, provider, model, estimate, 0),
                     estimated: true,
                 };
             }
@@ -364,6 +373,7 @@ fn build_upstream_response(
         .body(pump_body(
             upstream,
             Arc::clone(&grant.usage),
+            pricing,
             provider,
             request_model,
             estimate,

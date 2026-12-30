@@ -6,12 +6,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::billing::{RequestEstimate, estimate_tokens, is_error_only_body};
+use super::pricing::{
+    FALLBACK_PRICING, PricingTable, price_usage_micros_with_1h, usd_f64_to_micros,
+};
 use super::provider::Provider;
 use super::trace::{Charged, LlmRecord};
 use super::usage::{
     EstimateChargeGuard, GrantUsage, GrantUsageSnapshot, InFlightGuard, TokenUsage, add_saturating,
 };
 use factory_core::trace::SpanStatus;
+
+#[cfg(test)]
+pub(crate) use super::pricing::{price_usage_micros, pricing_for};
 
 /// Cap on response bytes retained (rolling tail) for usage/cost extraction.
 /// Final SSE usage chunks live at the end; streaming is never buffered whole.
@@ -152,6 +158,9 @@ fn usage_from_data_line(line: &[u8]) -> ResponseUsage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResponseUsage {
     pub(crate) tokens: TokenUsage,
+    /// Subset of `tokens.cache_write_tokens` written with Anthropic's 1-hour
+    /// TTL (billed at 2x input instead of the 1.25x 5-minute rate).
+    pub(crate) cache_write_1h_tokens: u64,
     /// Provider-reported USD; `Some(0)` is a free response.
     pub(crate) reported_cost_micros: Option<u64>,
     pub(crate) has_usage: bool,
@@ -173,6 +182,7 @@ impl ResponseUsage {
             .tokens
             .cache_write_tokens
             .max(other.tokens.cache_write_tokens);
+        self.cache_write_1h_tokens = self.cache_write_1h_tokens.max(other.cache_write_1h_tokens);
         self.tokens.reasoning_tokens = self
             .tokens
             .reasoning_tokens
@@ -227,6 +237,7 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                 cache_write_tokens: 0,
                 reasoning_tokens: json_u64(meta.get("thoughtsTokenCount")),
             },
+            cache_write_1h_tokens: 0,
             reported_cost_micros: None,
             has_usage: true,
             // Every streamed chunk counts so far; the one that finishes a
@@ -268,6 +279,11 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
         return ResponseUsage::default();
     };
     let detail = |key: &str| usage.get(key);
+    let cache_creation = detail("cache_creation");
+    let standard_writes = json_u64(cache_creation.and_then(|c| c.get("ephemeral_5m_input_tokens")));
+    let hourly_writes = json_u64(cache_creation.and_then(|c| c.get("ephemeral_1h_input_tokens")));
+    let cache_write_tokens = json_u64(usage.get("cache_creation_input_tokens"))
+        .max(standard_writes.saturating_add(hourly_writes));
     ResponseUsage {
         tokens: TokenUsage {
             input_tokens: json_u64(
@@ -285,13 +301,14 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
                     .or_else(|| detail("input_tokens_details"))
                     .and_then(|d| d.get("cached_tokens")),
             )),
-            cache_write_tokens: json_u64(usage.get("cache_creation_input_tokens")),
+            cache_write_tokens,
             reasoning_tokens: json_u64(
                 detail("completion_tokens_details")
                     .or_else(|| detail("output_tokens_details"))
                     .and_then(|d| d.get("reasoning_tokens")),
             ),
         },
+        cache_write_1h_tokens: hourly_writes,
         reported_cost_micros: reported_cost_micros(usage),
         has_usage: true,
         is_final,
@@ -333,15 +350,6 @@ pub(crate) fn extract_response_usage(body: &[u8]) -> ResponseUsage {
     merged
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn usd_f64_to_micros(usd: f64) -> u64 {
-    if usd.is_finite() && usd > 0.0 {
-        (usd * 1_000_000.0).round() as u64
-    } else {
-        0
-    }
-}
-
 /// State for the response pump: streams upstream chunks to the sandbox
 /// without buffering the body, holding the grant's in-flight slot until
 /// the stream ends, aborting promptly on grant cancellation, and retaining
@@ -352,6 +360,7 @@ fn usd_f64_to_micros(usd: f64) -> u64 {
 struct ResponsePump {
     stream: Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     usage: Arc<GrantUsage>,
+    pricing: Arc<PricingTable>,
     provider: Provider,
     model: Option<String>,
     _in_flight: InFlightGuard,
@@ -531,7 +540,13 @@ impl ResponsePump {
             } else {
                 estimate.unreported_usage(self.relayed_bytes)
             };
-            let micros = price_estimate_micros(self.provider, self.model.as_deref(), &tokens);
+            let micros = price_estimate_micros(
+                &self.pricing,
+                Some(&self.usage),
+                self.provider,
+                self.model.as_deref(),
+                &tokens,
+            );
             self.usage.charge(self.provider, micros);
             self.usage.cost_unknown.store(true, Ordering::SeqCst);
             return Charged {
@@ -572,12 +587,29 @@ impl ResponsePump {
         }
         // Provider-reported USD wins; otherwise price from the table, and
         // an unpriced model at the fallback rate.
-        let pricing = self.model.as_deref().and_then(pricing_for);
+        let pricing = self
+            .model
+            .as_deref()
+            .and_then(|model| self.pricing.pricing_for(model));
         let cost = match (response.reported_cost_micros, pricing) {
             (Some(reported), _) if reported > 0 => reported,
-            (_, Some(pricing)) => price_usage_micros(self.provider, pricing, &billed),
+            (_, Some(pricing)) => price_usage_micros_with_1h(
+                self.provider,
+                pricing,
+                &billed,
+                response.cache_write_1h_tokens,
+            ),
             (Some(_), None) => 0,
-            (None, None) => price_usage_micros(self.provider, FALLBACK_PRICING, &billed),
+            (None, None) => {
+                self.usage
+                    .warn_fallback_pricing_once(self.provider, self.model.as_deref());
+                price_usage_micros_with_1h(
+                    self.provider,
+                    FALLBACK_PRICING,
+                    &billed,
+                    response.cache_write_1h_tokens,
+                )
+            }
         };
         self.usage.charge(self.provider, cost);
         // A dropped over-long line means even salvaged usage may be
@@ -595,33 +627,49 @@ impl ResponsePump {
     }
 }
 
-fn price_estimate_micros(provider: Provider, model: Option<&str>, tokens: &TokenUsage) -> u64 {
-    let pricing = model.and_then(pricing_for).unwrap_or(FALLBACK_PRICING);
-    price_usage_micros(provider, pricing, tokens)
+fn price_estimate_micros(
+    table: &PricingTable,
+    usage: Option<&GrantUsage>,
+    provider: Provider,
+    model: Option<&str>,
+    tokens: &TokenUsage,
+) -> u64 {
+    let pricing = if let Some(pricing) = model.and_then(|m| table.pricing_for(m)) {
+        pricing
+    } else {
+        if let Some(usage) = usage {
+            usage.warn_fallback_pricing_once(provider, model);
+        }
+        FALLBACK_PRICING
+    };
+    price_usage_micros_with_1h(provider, pricing, tokens, 0)
 }
 
 /// Micro-USD charge for an estimate: the model price (or fallback rate)
 /// applied to the estimated usage after `relayed_bytes` of response.
 pub(crate) fn estimate_charge_micros(
+    table: &PricingTable,
     provider: Provider,
     model: Option<&str>,
     estimate: RequestEstimate,
     relayed_bytes: u64,
 ) -> u64 {
     let tokens = estimate.unreported_usage(relayed_bytes);
-    price_estimate_micros(provider, model, &tokens)
+    price_estimate_micros(table, None, provider, model, &tokens)
 }
 
 pub(crate) fn charge_unreported(
+    table: &PricingTable,
     usage: &GrantUsage,
     provider: Provider,
     model: Option<&str>,
     estimate: RequestEstimate,
     relayed_bytes: u64,
 ) {
+    let tokens = estimate.unreported_usage(relayed_bytes);
     usage.charge(
         provider,
-        estimate_charge_micros(provider, model, estimate, relayed_bytes),
+        price_estimate_micros(table, Some(usage), provider, model, &tokens),
     );
     usage.cost_unknown.store(true, Ordering::SeqCst);
 }
@@ -631,6 +679,7 @@ pub(crate) fn charge_unreported(
 pub(crate) fn pump_body(
     upstream: reqwest::Response,
     usage: Arc<GrantUsage>,
+    pricing: Arc<PricingTable>,
     provider: Provider,
     model: Option<String>,
     estimate: Option<RequestEstimate>,
@@ -641,6 +690,7 @@ pub(crate) fn pump_body(
     let initial = ResponsePump {
         stream: Box::pin(upstream.bytes_stream()),
         usage,
+        pricing,
         provider,
         model,
         _in_flight: in_flight,
@@ -740,222 +790,11 @@ pub fn reconcile_task_cost(
     }
 }
 
-/// Per-model pricing in micro-USD per million tokens. Cache-write rates
-/// follow each provider's convention (Anthropic 5-minute cache writes bill
-/// at 1.25x input; OpenAI/Google cache writes bill at the input rate).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ModelPricing {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
-}
-
-const fn price(input: u64, output: u64, cache_read: u64, cache_write: u64) -> ModelPricing {
-    ModelPricing {
-        input,
-        output,
-        cache_read,
-        cache_write,
-    }
-}
-
-/// Rate for models missing from [`PRICING_TABLE`]: Claude Opus 4 list price
-/// ($15/$75 per `MTok`), above every table entry so that an unpriced model
-/// exhausts its budget early rather than never.
-const FALLBACK_PRICING: ModelPricing = price(15_000_000, 75_000_000, 1_500_000, 18_750_000);
-
-/// List-price table used to price token usage the provider did not already
-/// price itself (only `OpenRouter` reports USD). **Drifts**: providers change
-/// prices and add models — review against provider pricing pages when
-/// adding models; unpriced models are charged at [`FALLBACK_PRICING`]
-/// (flagged via `GrantUsageSnapshot::cost_authoritative`).
-/// Keys match the id after any provider prefix (`anthropic/claude-…`,
-/// `models/gemini-…` are normalized before lookup).
-const PRICING_TABLE: &[(&str, ModelPricing)] = &[
-    // Anthropic (USD/MTok: $3/$15 Sonnet, $5/$25 Opus, $1/$5 Haiku).
-    (
-        "claude-sonnet-4-5",
-        price(3_000_000, 15_000_000, 300_000, 3_750_000),
-    ),
-    (
-        "claude-sonnet-4.5",
-        price(3_000_000, 15_000_000, 300_000, 3_750_000),
-    ),
-    (
-        "claude-opus-4-5",
-        price(5_000_000, 25_000_000, 500_000, 6_250_000),
-    ),
-    (
-        "claude-opus-4.5",
-        price(5_000_000, 25_000_000, 500_000, 6_250_000),
-    ),
-    (
-        "claude-haiku-4-5",
-        price(1_000_000, 5_000_000, 100_000, 1_250_000),
-    ),
-    (
-        "claude-haiku-4.5",
-        price(1_000_000, 5_000_000, 100_000, 1_250_000),
-    ),
-    // OpenAI ($1.75/$14 GPT-5.2, $0.25/$2 mini, $2.50/$10 4o, $0.15/$0.60 4o-mini).
-    ("gpt-5.2", price(1_750_000, 14_000_000, 175_000, 1_750_000)),
-    ("gpt-5-mini", price(250_000, 2_000_000, 25_000, 250_000)),
-    ("gpt-4o", price(2_500_000, 10_000_000, 1_250_000, 2_500_000)),
-    ("gpt-4o-mini", price(150_000, 600_000, 75_000, 150_000)),
-    // Google ($0.30/$2.50 Flash, $1.25/$10 Pro, $0.10/$0.40 2.0 Flash).
-    (
-        "gemini-2.5-flash",
-        price(300_000, 2_500_000, 30_000, 300_000),
-    ),
-    (
-        "gemini-2.5-pro",
-        price(1_250_000, 10_000_000, 125_000, 1_250_000),
-    ),
-    ("gemini-2.0-flash", price(100_000, 400_000, 25_000, 100_000)),
-    // Bedrock (same list prices as direct Anthropic for Claude;
-    // Nova: pro $0.80/$3.20, lite $0.06/$0.24, micro $0.035/$0.14).
-    (
-        "anthropic.claude-sonnet-4-5",
-        price(3_000_000, 15_000_000, 300_000, 3_750_000),
-    ),
-    (
-        "anthropic.claude-opus-4-5",
-        price(5_000_000, 25_000_000, 500_000, 6_250_000),
-    ),
-    (
-        "anthropic.claude-haiku-4-5",
-        price(1_000_000, 5_000_000, 100_000, 1_250_000),
-    ),
-    (
-        "amazon.nova-pro-v1:0",
-        price(800_000, 3_200_000, 800_000, 800_000),
-    ),
-    (
-        "amazon.nova-lite-v1:0",
-        price(60_000, 240_000, 60_000, 60_000),
-    ),
-    (
-        "amazon.nova-micro-v1:0",
-        price(35_000, 140_000, 35_000, 35_000),
-    ),
-];
-
-/// Strips a trailing dated-snapshot suffix (`-20250929`, `-2025-09-29`)
-/// so dated pins price like their base model.
-fn strip_date_suffix(model: &str) -> &str {
-    // `-YYYY-MM-DD` (11 chars incl. the leading dash). `get`, not
-    // `split_at`: a multibyte char straddling the cut is not a char
-    // boundary and `split_at` would panic on untrusted model ids.
-    if model.len() > 11
-        && let Some((base, suffix)) = model.split_at_checked(model.len() - 11)
-    {
-        let bytes = suffix.as_bytes();
-        let dashed = bytes.first() == Some(&b'-')
-            && bytes.get(5) == Some(&b'-')
-            && bytes.get(8) == Some(&b'-');
-        let numeric = [1, 2, 3, 4, 6, 7, 9, 10]
-            .iter()
-            .all(|i| bytes.get(*i).is_some_and(u8::is_ascii_digit));
-        if dashed && numeric {
-            return base;
-        }
-    }
-    // `-YYYYMMDD`.
-    if let Some((base, suffix)) = model.rsplit_once('-')
-        && suffix.len() == 8
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-    {
-        return base;
-    }
-    model
-}
-
-/// Geography prefixes Bedrock puts on cross-Region inference profile ids
-/// (`us.anthropic.claude-…`).
-const BEDROCK_GEO_PREFIXES: &[&str] = &[
-    "global.", "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "in.",
-];
-
-fn strip_bedrock_geo_prefix(model: &str) -> &str {
-    BEDROCK_GEO_PREFIXES
-        .iter()
-        .find_map(|prefix| model.strip_prefix(prefix))
-        .unwrap_or(model)
-}
-
-/// Strips Bedrock's trailing `-vN:M` model version.
-fn strip_bedrock_version(model: &str) -> &str {
-    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match model.rsplit_once("-v") {
-        Some((base, version))
-            if version
-                .split_once(':')
-                .is_some_and(|(major, minor)| is_number(major) && is_number(minor)) =>
-        {
-            base
-        }
-        Some(_) | None => model,
-    }
-}
-
-/// Table pricing for a request model id, tolerating provider prefixes
-/// (`openrouter/anthropic/claude-sonnet-4.5`, `models/gemini-2.5-flash`),
-/// dated snapshot suffixes (`claude-sonnet-4-5-20250929`), and Bedrock's
-/// geography prefix and version suffix
-/// (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`).
-pub(crate) fn pricing_for(model: &str) -> Option<ModelPricing> {
-    let normalized = model.trim().to_ascii_lowercase();
-    let id = normalized
-        .rsplit_once('/')
-        .map_or(normalized.as_str(), |(_, id)| id);
-    let id = strip_bedrock_geo_prefix(id);
-    let lookup = |id: &str| {
-        PRICING_TABLE
-            .iter()
-            .find_map(|(key, pricing)| (*key == id).then_some(*pricing))
-    };
-    // Exact id first: Nova's table keys carry their version, so another
-    // Nova version stays unpriced rather than borrowing v1 rates.
-    lookup(id).or_else(|| lookup(strip_date_suffix(strip_bedrock_version(id))))
-}
-
-/// Prices one response's token usage in micro-USD, honouring each
-/// provider's cache accounting: Anthropic reports uncached input apart
-/// from cache tokens; OpenAI/Google input counts include the cached
-/// subset, and Google bills thought tokens as output on top of candidates.
-pub(crate) fn price_usage_micros(
-    provider: Provider,
-    pricing: ModelPricing,
-    usage: &TokenUsage,
-) -> u64 {
-    let bill = |tokens: u64, per_mtok_micros: u64| -> u64 {
-        u64::try_from(u128::from(tokens) * u128::from(per_mtok_micros) / 1_000_000)
-            .unwrap_or(u64::MAX)
-    };
-    let (uncached_input, billable_output) = match provider {
-        Provider::Anthropic => (usage.input_tokens, usage.output_tokens),
-        Provider::OpenAi | Provider::OpenRouter | Provider::Bedrock => (
-            // Bedrock's OpenAI-compatible usage mirrors OpenAI's
-            // (prompt tokens include the cached subset).
-            usage.input_tokens.saturating_sub(usage.cache_read_tokens),
-            usage.output_tokens,
-        ),
-        Provider::Google => (
-            usage.input_tokens.saturating_sub(usage.cache_read_tokens),
-            usage.output_tokens.saturating_add(usage.reasoning_tokens),
-        ),
-    };
-    bill(uncached_input, pricing.input)
-        .saturating_add(bill(usage.cache_read_tokens, pricing.cache_read))
-        .saturating_add(bill(usage.cache_write_tokens, pricing.cache_write))
-        .saturating_add(bill(billable_output, pricing.output))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::pricing::{strip_date_suffix, usd_f64_to_micros};
     use super::super::provider::Provider;
-    use super::{extract_response_usage, strip_date_suffix, usd_f64_to_micros};
+    use super::extract_response_usage;
 
     #[test]
     fn strip_date_suffix_never_panics_on_multibyte_input() {

@@ -87,6 +87,8 @@ pub(crate) struct GrantUsage {
     /// Some response lacked final usage or a known price, so
     /// `known_cost_micros` includes an estimate.
     pub(crate) cost_unknown: AtomicBool,
+    /// Ensures the fallback-pricing warning is emitted at most once per grant.
+    pub(crate) fallback_pricing_warned: AtomicBool,
     pub(crate) input_tokens: AtomicU64,
     pub(crate) output_tokens: AtomicU64,
     pub(crate) cache_read_tokens: AtomicU64,
@@ -118,6 +120,7 @@ impl GrantUsage {
             reserved_cost_micros: AtomicU64::new(0),
             reserved_cost_micros_by_provider: std::array::from_fn(|_| AtomicU64::new(0)),
             cost_unknown: AtomicBool::new(false),
+            fallback_pricing_warned: AtomicBool::new(false),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             cache_read_tokens: AtomicU64::new(0),
@@ -249,6 +252,17 @@ impl GrantUsage {
     /// of calls still in flight.
     pub(crate) fn settled_cost_usd(&self) -> CostUsd {
         micros_to_cost(self.known_cost_micros.load(Ordering::SeqCst))
+    }
+
+    /// Logs once per grant when a model falls back to `FALLBACK_PRICING`.
+    pub(crate) fn warn_fallback_pricing_once(&self, provider: Provider, model: Option<&str>) {
+        if !self.fallback_pricing_warned.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                provider = provider.segment(),
+                model = model.unwrap_or("<unknown>"),
+                "model not found in pricing table; charging fallback rate (set FACTORY_PRICING_JSON to override)"
+            );
+        }
     }
 
     /// Charges `micros` to the grant's settled spend and to `provider`'s share.

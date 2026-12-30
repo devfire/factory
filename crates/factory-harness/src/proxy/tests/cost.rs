@@ -763,3 +763,286 @@ async fn in_flight_estimate_does_not_refuse_parallel_request_under_budget() {
     );
     assert!(!final_snap.cost_authoritative, "{final_snap:?}");
 }
+
+#[test]
+fn pricing_covers_documented_and_current_direct_provider_models() {
+    let models = [
+        // Documented / example models and current Claude 4.6 / 4.5 / 4.x.
+        "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-opus-4-5",
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-sonnet-4",
+        "anthropic/claude-opus-4-1",
+        // Current OpenAI models.
+        "openai/gpt-5.4",
+        "openai/gpt-5.4-mini",
+        "openai/gpt-5.4-nano",
+        "openai/gpt-5.3-codex",
+        "openai/gpt-5.2",
+        "openai/gpt-5.1",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "openai/gpt-5-nano",
+        "openai/gpt-4.1",
+        "openai/gpt-4o",
+        "openai/gpt-4o-mini",
+        "openai/o3",
+        "openai/o4-mini",
+        // Current Google Gemini models.
+        "google/gemini-3.1-pro-preview",
+        "google/gemini-3-flash-preview",
+        "google/gemini-2.5-pro",
+        "google/gemini-2.5-flash",
+        "google/gemini-2.5-flash-lite",
+        "google/gemini-2.0-flash",
+        // Bedrock models (with and without cross-region geo prefix / version).
+        "bedrock/us.anthropic.claude-sonnet-4-6-v1:0",
+        "bedrock/us.anthropic.claude-opus-4-6-v1:0",
+        "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "bedrock/amazon.nova-pro-v1:0",
+        "bedrock/amazon.nova-lite-v1:0",
+        "bedrock/amazon.nova-micro-v1:0",
+        "bedrock/amazon.nova-2-pro-v1:0",
+        "bedrock/amazon.nova-2-lite-v1:0",
+        "bedrock/deepseek.r1-v1:0",
+    ];
+    for model in models {
+        assert!(
+            pricing_for(model).is_some(),
+            "expected built-in pricing for {model}"
+        );
+    }
+}
+
+#[test]
+fn pricing_table_operator_overrides_validate_and_take_precedence() {
+    use crate::proxy::pricing::PricingTable;
+
+    let table = PricingTable::from_json(
+        r#"{
+            "custom-model-v1": {"input": 2.0, "output": 8.0, "cache_read": 0.2, "cache_write": 2.5, "cache_write_1h": 4.0},
+            "anthropic/claude-sonnet-4-6": {"input": 1.0, "output": 5.0}
+        }"#,
+    )
+    .expect("valid override JSON");
+
+    let custom = table.pricing_for("custom-model-v1").expect("custom priced");
+    assert_eq!(custom.input, 2_000_000);
+    assert_eq!(custom.output, 8_000_000);
+    assert_eq!(custom.cache_read, 200_000);
+    assert_eq!(custom.cache_write, 2_500_000);
+    assert_eq!(custom.cache_write_1h, 4_000_000);
+
+    // Override takes precedence over built-in pricing.
+    let overridden = table
+        .pricing_for("claude-sonnet-4-6")
+        .expect("overridden priced");
+    assert_eq!(overridden.input, 1_000_000);
+    assert_eq!(overridden.output, 5_000_000);
+    assert_eq!(overridden.cache_write_1h, 2_000_000);
+
+    // Built-in entries remain available for non-overridden models.
+    assert!(table.pricing_for("gpt-5.2").is_some());
+
+    // Invalid overrides fail closed.
+    assert!(PricingTable::from_json(r#"{"m":{"input":-1.0,"output":1.0}}"#).is_err());
+    assert!(PricingTable::from_json(r#"{"m":{"input":1.0,"output":1.0,"unknown":2.0}}"#).is_err());
+    assert!(PricingTable::from_json(r#"{"":{"input":1.0,"output":1.0}}"#).is_err());
+}
+
+#[tokio::test]
+async fn operator_pricing_override_prices_custom_model_authoritatively() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": { "input_tokens": 1_000_000, "output_tokens": 1_000_000 }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy =
+        CredentialProxy::with_pricing_json(r#"{"brand-new-model": {"input": 2.0, "output": 6.0}}"#)
+            .expect("proxy with custom pricing");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("brand-new-model".to_owned()),
+            CostUsd::from_usd_whole(20),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"brand-new-model"}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    // $2 + $6 = $8 (not $15 + $75 = $90 fallback).
+    assert_eq!(snap.known_cost_usd, CostUsd::from_usd_whole(8));
+    assert!(snap.cost_authoritative);
+}
+
+#[tokio::test]
+async fn anthropic_one_hour_cache_writes_are_priced_at_2x_input() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": {
+                "input_tokens": 1000,
+                "cache_creation_input_tokens": 1500,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 500,
+                    "ephemeral_1h_input_tokens": 1000
+                },
+                "cache_read_input_tokens": 0,
+                "output_tokens": 100
+            }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::Anthropic,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("claude-sonnet-4-6".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/anthropic/v1/messages",
+        r#"{"model":"claude-sonnet-4-6","max_tokens":100,"messages":[]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    // Sonnet 4.6: 1000 in @ $3 = 3000 + 500 5m write @ $3.75 = 1875
+    // + 1000 1h write @ $6 = 6000 + 100 out @ $15 = 1500 -> 12_375 micros.
+    assert_eq!(
+        snap.known_cost_usd,
+        CostUsd::try_from_micros(12_375).expect("cost")
+    );
+    assert!(snap.cost_authoritative);
+}
+
+#[tokio::test]
+async fn premium_service_tiers_and_fast_speed_are_refused() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let openai = ProviderConfig {
+        provider: Provider::OpenAi,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let anthropic = ProviderConfig {
+        provider: Provider::Anthropic,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![openai, anthropic],
+            None,
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    // OpenAI priority / scale tiers refused; auto allowed.
+    for (body, expected) in [
+        (
+            r#"{"model":"gpt-5.2","service_tier":"priority"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"model":"gpt-5.2","service_tier":"scale"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"model":"gpt-5.2","service_tier":123}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            r#"{"model":"gpt-5.2","service_tier":"auto"}"#,
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, _) =
+            socket_request(socket.path(), "POST", "/openai/v1/responses", body, &[]).await;
+        assert_eq!(status, expected, "{body}");
+    }
+
+    // Anthropic fast speed refused; standard allowed.
+    for (body, expected) in [
+        (
+            r#"{"model":"claude-sonnet-4-6","speed":"fast","max_tokens":10,"messages":[]}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-6","service_tier":"priority","max_tokens":10,"messages":[]}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"model":"claude-sonnet-4-6","speed":"standard","service_tier":"standard_only","max_tokens":10,"messages":[]}"#,
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, _) =
+            socket_request(socket.path(), "POST", "/anthropic/v1/messages", body, &[]).await;
+        assert_eq!(status, expected, "{body}");
+    }
+}

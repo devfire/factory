@@ -67,6 +67,8 @@ services:
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      # Optional: JSON map of per-model USD/MTok pricing overrides.
+      FACTORY_PRICING_JSON: "${FACTORY_PRICING_JSON:-}"
       # Optional GitHub App, needed to push and open pull requests (see README).
       FACTORY_GITHUB_APP_ID: "${FACTORY_GITHUB_APP_ID:-}"
       FACTORY_GITHUB_APP_SLUG: "${FACTORY_GITHUB_APP_SLUG:-}"

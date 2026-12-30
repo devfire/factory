@@ -51,6 +51,7 @@ mod mcp_preflight;
 mod mcp_relay;
 pub(crate) mod mcp_sse;
 mod mcp_trace;
+mod pricing;
 mod provider;
 mod response;
 mod response_meta;
@@ -71,6 +72,7 @@ pub use mcp_preflight::{PreflightError, preflight_check_mcp_server};
 pub use mcp_sse::{
     MAX_SSE_EVENT_BYTES, SseEndpoints, SseFrameTransformer, SseTransformConfig, SseTransformError,
 };
+pub use pricing::{PRICING_ENV_VAR, PricingConfigError};
 pub use provider::{
     BedrockAuth, GrantScopeError, Provider, ProviderConfig, redact_bytes, redact_json_value,
     redact_secrets, render_models_yml, resolve_grant_scope,
@@ -97,6 +99,7 @@ pub(crate) struct ProxyState {
     pub(crate) client: reqwest::Client,
     /// Providers the operator exempts from the hosted-tool policy.
     pub(crate) hosted_tools: Vec<Provider>,
+    pub(crate) pricing: Arc<pricing::PricingTable>,
     pub(crate) mcp_client: McpHttpClient,
     // Write-only handle: registrations insert into the shared map the MCP
     // resolver already cloned; kept so late registrations stay visible.
@@ -126,6 +129,8 @@ pub enum ProxyError {
     },
     #[error("proxy grants mutex poisoned")]
     Poisoned,
+    #[error("invalid pricing configuration: {0}")]
+    Pricing(#[from] pricing::PricingConfigError),
 }
 
 /// Host-side credential proxy state. No listener of its own: each grant is
@@ -170,6 +175,21 @@ impl CredentialProxy {
         mcp_policy: &EgressNetworkPolicy,
         hosted_tools: Vec<Provider>,
     ) -> Result<Self, ProxyError> {
+        let pricing = Arc::new(pricing::PricingTable::from_env()?);
+        Self::with_policy_and_pricing(mcp_policy, hosted_tools, pricing)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pricing_json(raw: &str) -> Result<Self, ProxyError> {
+        let pricing = Arc::new(pricing::PricingTable::from_json(raw)?);
+        Self::with_policy_and_pricing(&EgressNetworkPolicy::default(), Vec::new(), pricing)
+    }
+
+    fn with_policy_and_pricing(
+        mcp_policy: &EgressNetworkPolicy,
+        hosted_tools: Vec<Provider>,
+        pricing: Arc<pricing::PricingTable>,
+    ) -> Result<Self, ProxyError> {
         let mcp_overrides: egress::SharedOverrides = Arc::new(Mutex::new(HashMap::new()));
         let mcp_client = McpHttpClient::new(mcp_policy.clone(), &mcp_overrides)?;
         let state = Arc::new(ProxyState {
@@ -177,6 +197,7 @@ impl CredentialProxy {
             mcp_client,
             mcp_overrides,
             hosted_tools,
+            pricing,
             #[cfg(test)]
             test_egress_dial: Mutex::new(HashMap::new()),
             // Never follow redirects: a redirected request would carry the
