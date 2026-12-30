@@ -118,6 +118,54 @@ impl ApiState {
         .await
     }
 
+    /// Signals changes to the schedules page without snapshotting a
+    /// truncated page (see [`ApiState::follow_signal`]).
+    ///
+    /// `503` when a stream cap is reached.
+    pub async fn signal_schedules(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+    ) -> Result<SnapshotStream<()>, ApiError> {
+        let tenant = auth.tenant_id;
+        self.follow_signal(auth, session, move |event| {
+            matches_resource(event, tenant, ResourceKind::Schedule)
+        })
+        .await
+    }
+
+    /// Signals changes to the repositories page without snapshotting a
+    /// truncated page (see [`ApiState::follow_signal`]).
+    ///
+    /// `503` when a stream cap is reached.
+    pub async fn signal_repositories(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+    ) -> Result<SnapshotStream<()>, ApiError> {
+        let tenant = auth.tenant_id;
+        self.follow_signal(auth, session, move |event| {
+            matches_resource(event, tenant, ResourceKind::Repository)
+        })
+        .await
+    }
+
+    /// Signals changes to the skills page without snapshotting a
+    /// truncated page (see [`ApiState::follow_signal`]).
+    ///
+    /// `503` when a stream cap is reached.
+    pub async fn signal_skills(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+    ) -> Result<SnapshotStream<()>, ApiError> {
+        let tenant = auth.tenant_id;
+        self.follow_signal(auth, session, move |event| {
+            matches_resource(event, tenant, ResourceKind::Skill)
+        })
+        .await
+    }
+
     /// Follows the registered repositories.
     ///
     /// `503` when a stream cap is reached.

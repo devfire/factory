@@ -7,8 +7,6 @@ use axum::response::IntoResponse;
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
-use factory_core::intake::MAX_SCHEDULES_PAGE;
-use factory_core::repository::MAX_REPOSITORIES_PAGE;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
@@ -79,7 +77,7 @@ pub async fn stream_schedules(
 ) -> Result<impl IntoResponse, ApiError> {
     let items = state
         .api
-        .follow_schedules(auth, session_ref(&headers)?, None, MAX_SCHEDULES_PAGE)
+        .signal_schedules(auth, session_ref(&headers)?)
         .await?;
     Ok(signal(items))
 }
@@ -98,9 +96,8 @@ pub async fn stream_repositories(
     let session = session_ref(&headers)?;
     let repositories = state
         .api
-        .follow_repositories(auth.clone(), session.clone(), MAX_REPOSITORIES_PAGE)
-        .await?
-        .map(|item| item.map(|_| ()));
+        .signal_repositories(auth.clone(), session.clone())
+        .await?;
     let connections = if auth.role.is_admin() {
         let connections = state
             .api
@@ -164,7 +161,7 @@ pub async fn stream_skills(
 ) -> Result<impl IntoResponse, ApiError> {
     let items = state
         .api
-        .follow_skills(auth, session_ref(&headers)?)
+        .signal_skills(auth, session_ref(&headers)?)
         .await?;
     Ok(signal(items))
 }

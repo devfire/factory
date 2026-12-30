@@ -44,7 +44,7 @@ fn parse_timestamp(raw: &str) -> Result<DateTime<Utc>, ApiError> {
         .map_err(|_| invalid_cursor())
 }
 
-/// Decodes a workflow list cursor (`"{updated_at_rfc3339_nanos}|{id}"`).
+/// Decodes a workflow list cursor (`"{created_at_rfc3339_nanos}|{id}"`).
 pub(crate) fn decode_workflow_cursor(
     cursor: Option<&str>,
 ) -> Result<Option<WorkflowListCursor>, ApiError> {
@@ -52,11 +52,11 @@ pub(crate) fn decode_workflow_cursor(
         return Ok(None);
     };
     let (at, id) = raw.split_once('|').ok_or_else(invalid_cursor)?;
-    let updated_at = parse_timestamp(at)?;
+    let created_at = parse_timestamp(at)?;
     let id = Uuid::parse_str(id)
         .map(WorkflowId::from_uuid)
         .map_err(|_| invalid_cursor())?;
-    Ok(Some(WorkflowListCursor { updated_at, id }))
+    Ok(Some(WorkflowListCursor { created_at, id }))
 }
 
 /// Encodes a workflow list cursor from the last row of a page.
@@ -64,7 +64,7 @@ pub(crate) fn encode_workflow_cursor(workflow: &Workflow) -> String {
     format!(
         "{}|{}",
         workflow
-            .updated_at
+            .created_at
             .to_rfc3339_opts(SecondsFormat::Nanos, true),
         workflow.id.as_uuid()
     )
@@ -267,7 +267,7 @@ mod tests {
     fn workflow_cursor_round_trips() {
         let at = Utc.timestamp_nanos(1_700_000_000_123_456_789);
         let cursor = WorkflowListCursor {
-            updated_at: at,
+            created_at: at,
             id: WorkflowId::from_uuid(
                 Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
             ),

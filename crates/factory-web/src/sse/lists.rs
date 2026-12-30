@@ -117,10 +117,28 @@ impl List {
                 Ok(ListSnapshot { signature, json })
             }
             Self::Workflows(workflows) => {
-                let saved = workflows
-                    .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT, None)
-                    .await
-                    .map_err(|err| failed("list_workflows")(err.detail))?;
+                // Every saved workflow, paging past the single-page
+                // limit, like the page itself renders.
+                let mut saved = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = workflows
+                        .list(sse.auth(), None, MAX_WORKFLOWS_LIST_LIMIT, after)
+                        .await
+                        .map_err(|err| failed("list_workflows")(err.detail))?;
+                    let done = page.len()
+                        < usize::try_from(MAX_WORKFLOWS_LIST_LIMIT).unwrap_or(usize::MAX);
+                    after = page
+                        .last()
+                        .map(|wf| factory_core::ports::WorkflowListCursor {
+                            created_at: wf.created_at,
+                            id: wf.id,
+                        });
+                    saved.extend(page);
+                    if done {
+                        break;
+                    }
+                }
                 // Snapshots come from the one distinct-inline query the SSR
                 // page renders from, so the live count and the page rows
                 // describe the same set, without loading every run's

@@ -8,7 +8,9 @@ use factory_api::dto::WorkPriorityDto;
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkItemId;
-use factory_core::intake::{WorkItem, WorkItemFilter, WorkItemPatch, WorkItemStatus, WorkPriority};
+use factory_core::intake::{
+    WorkItem, WorkItemFilter, WorkItemListCursor, WorkItemPatch, WorkItemStatus, WorkPriority,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -94,6 +96,9 @@ struct WorkItemsTemplate {
     /// the active backlog alone would make a failed item unreachable
     /// except by typing its UUID, and its Retry button with it.
     finished_items: Vec<WorkItemRowView>,
+    /// More finished items exist beyond the ones shown; the finished
+    /// list is a recent window, unlike the full active backlog.
+    finished_has_more: bool,
 }
 
 #[derive(Template)]
@@ -113,7 +118,7 @@ struct WorkItemDetailTemplate {
 /// What the backlog page lists and its live stream follows: active work only,
 /// so finished items can never push queued work off the page. Dispatch order
 /// comes from the store.
-pub(crate) fn backlog_filter() -> WorkItemFilter {
+fn backlog_filter() -> WorkItemFilter {
     WorkItemFilter {
         statuses: WorkItemStatus::ACTIVE.to_vec(),
         limit: 100,
@@ -138,6 +143,36 @@ pub(crate) fn finished_filter() -> WorkItemFilter {
     }
 }
 
+/// Every item matching `filter`, paging past the single-page limit.
+/// The active backlog is capped per tenant, so this stays bounded;
+/// finished work is not read this way (see the caller).
+async fn list_all_work_items(
+    service: &factory_api::services::work_items::WorkItemService,
+    auth: &AuthContext,
+    filter: &WorkItemFilter,
+) -> Result<Vec<WorkItem>, ApiError> {
+    let page_size = usize::try_from(filter.limit).unwrap_or(usize::MAX);
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let page_filter = WorkItemFilter {
+            after,
+            ..filter.clone()
+        };
+        let page = service.list(auth, &page_filter).await?;
+        let done = page.len() < page_size;
+        after = page.last().map(|item| WorkItemListCursor {
+            priority: item.priority.as_score(),
+            created_at: item.created_at,
+            id: item.id,
+        });
+        all.extend(page);
+        if done {
+            return Ok(all);
+        }
+    }
+}
+
 /// `GET /ui/work-items` — prioritised backlog list.
 ///
 /// # Errors
@@ -150,12 +185,21 @@ pub async fn list_work_items(
 ) -> Result<Response, ApiError> {
     let service = state.api.work_items();
     let mut items = Vec::new();
-    for item in service.list(&auth, &backlog_filter()).await? {
+    for item in list_all_work_items(&service, &auth, &backlog_filter()).await? {
         let may_modify = service.may_modify(&auth, &item).await;
         items.push(WorkItemRowView::from_item(item, may_modify));
     }
+    // Finished work is a recent window, not the whole history: read one
+    // extra row so the page can say more exist instead of ending in
+    // silence at the limit.
+    let finished = finished_filter();
+    let finished_limit = usize::try_from(finished.limit).unwrap_or(usize::MAX);
+    let mut finished_probe = finished.clone();
+    finished_probe.limit = finished.limit.saturating_add(1);
+    let probed = service.list(&auth, &finished_probe).await?;
+    let finished_has_more = probed.len() > finished_limit;
     let mut finished_items = Vec::new();
-    for item in service.list(&auth, &finished_filter()).await? {
+    for item in probed.into_iter().take(finished_limit) {
         let may_modify = service.may_modify(&auth, &item).await;
         finished_items.push(WorkItemRowView::from_item(item, may_modify));
     }
@@ -164,6 +208,7 @@ pub async fn list_work_items(
         tenant_switcher: tenant_switcher(&state, &auth).await,
         items,
         finished_items,
+        finished_has_more,
     })
 }
 

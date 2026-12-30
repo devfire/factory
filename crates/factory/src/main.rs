@@ -589,6 +589,9 @@ pub(crate) enum TenantCommand {
         api: ApiClientArgs,
         #[arg(long)]
         limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Sign a member of the active tenant out of every session (tenant admin).
     RevokeSessions {
@@ -730,7 +733,9 @@ async fn run() -> Result<()> {
             TenantCommand::Members { api, command } => {
                 identity_cmds::cmd_members(&api, command).await
             }
-            TenantCommand::Audit { api, limit } => identity_cmds::cmd_audit(&api, limit).await,
+            TenantCommand::Audit { api, limit, cursor } => {
+                identity_cmds::cmd_audit(&api, limit, cursor.as_deref()).await
+            }
             TenantCommand::RevokeSessions { api, user_id } => {
                 identity_cmds::cmd_revoke_sessions(&api, user_id).await
             }

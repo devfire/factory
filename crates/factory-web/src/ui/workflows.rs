@@ -286,10 +286,9 @@ pub async fn workflows(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let saved = state
-        .api
-        .workflows()
-        .list(&auth, None, MAX_WORKFLOWS_LIST_LIMIT, None)
+    // Every saved workflow, not one page of 200: the KPI below is the
+    // length of this list, so a cut list would under-report it too.
+    let saved = super::common::all_workflows(state.api.workflows(), &auth)
         .await?
         .into_iter()
         .map(|w| SavedRow {
@@ -505,11 +504,23 @@ pub async fn workflow_detail(
 ) -> Result<Response, ApiError> {
     let wf_id = WorkflowId::from_uuid(id);
     let (detail, rev) = load_revision(&state, &auth, wf_id, query.revision).await?;
-    let revisions = state
-        .api
-        .workflows()
-        .revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT, None)
-        .await?
+    // Every revision, paging past the single-page limit.
+    let mut revision_summaries = Vec::new();
+    let mut after = None;
+    loop {
+        let page = state
+            .api
+            .workflows()
+            .revisions(&auth, wf_id, MAX_WORKFLOWS_LIST_LIMIT, after)
+            .await?;
+        let done = page.len() < usize::try_from(MAX_WORKFLOWS_LIST_LIMIT).unwrap_or(usize::MAX);
+        after = page.last().map(|r| r.revision);
+        revision_summaries.extend(page);
+        if done {
+            break;
+        }
+    }
+    let revisions = revision_summaries
         .into_iter()
         .map(|r| RevisionRow {
             revision: r.revision,

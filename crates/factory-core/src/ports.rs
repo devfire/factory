@@ -231,11 +231,13 @@ pub trait WorkflowStore: Send + Sync + 'static {
     ) -> Result<Vec<RunSummary>, RunStoreError>;
 }
 
-/// Keyset cursor for workflow lists ordered by `updated_at DESC, id ASC`:
-/// the sort key and id of the last row of the previous page.
+/// Keyset cursor for workflow lists ordered by `created_at DESC, id ASC`:
+/// the sort key and id of the last row of the previous page. `created_at`
+/// never changes, so publishing a revision cannot move a workflow across
+/// a page boundary and make a paged reader skip it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkflowListCursor {
-    pub updated_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
     pub id: WorkflowId,
 }
 

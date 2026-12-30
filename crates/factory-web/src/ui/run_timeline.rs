@@ -56,12 +56,19 @@ pub(super) struct TimelineSources<'a> {
     pub(super) run_started_at: DateTime<Utc>,
 }
 
+/// How many of a run's events [`timeline`] leaves out: everything
+/// before the most recent [`MAX_UI_EVENTS`], so the page can say so
+/// instead of starting mid-run in silence.
+pub(super) fn hidden_events(total: usize) -> usize {
+    let window = usize::try_from(MAX_UI_EVENTS).unwrap_or(usize::MAX);
+    total.saturating_sub(window)
+}
+
 /// Rows for the most recent [`MAX_UI_EVENTS`] events, oldest first.
 pub(super) fn timeline(sources: &TimelineSources<'_>) -> Vec<TimelineRow> {
     let tasks: HashMap<TaskId, &WorkflowTask> =
         sources.tasks.iter().map(|task| (task.id, task)).collect();
-    let window = usize::try_from(MAX_UI_EVENTS).unwrap_or(usize::MAX);
-    let start = sources.events.len().saturating_sub(window);
+    let start = hidden_events(sources.events.len());
     sources
         .events
         .iter()
@@ -479,6 +486,36 @@ mod tests {
         });
         assert_eq!(rows[0].summary, "by bob · add a migration");
         assert_eq!(rows[1].summary, "by carol");
+    }
+
+    #[test]
+    fn timeline_window_hides_earlier_events_and_counts_them() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let task = TaskId::new();
+        // One event past the window: the first event is hidden, the
+        // rows start at seq 2, and the page can count the hidden one.
+        let events: Vec<_> = (1..=101)
+            .map(|seq| {
+                event(
+                    seq,
+                    task,
+                    RunEventKind::TaskClaimed,
+                    start,
+                    serde_json::json!({ "worker_id": "w1" }),
+                )
+            })
+            .collect();
+        let rows = timeline(&TimelineSources {
+            events: &events,
+            tasks: &[],
+            attempts: &[],
+            artifacts: &[],
+            run_started_at: start,
+        });
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[0].seq, 2);
+        assert_eq!(hidden_events(events.len()), 1);
+        assert_eq!(hidden_events(0), 0);
     }
 
     #[test]

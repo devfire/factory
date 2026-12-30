@@ -13,7 +13,7 @@ use factory_api::dto::{
 use factory_api::error::ApiError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::ScheduleId;
-use factory_core::intake::{MAX_SCHEDULES_PAGE, Schedule, SchedulePatch};
+use factory_core::intake::{MAX_SCHEDULES_PAGE, Schedule, ScheduleListCursor, SchedulePatch};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -115,11 +115,27 @@ pub async fn list_schedules(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let raw_schedules = state
-        .api
-        .schedules()
-        .list(&auth, None, MAX_SCHEDULES_PAGE, None)
-        .await?;
+    // Page through every schedule: one page is 200, and a tenant may
+    // hold more; the ones left out could not be seen, disabled or
+    // deleted here, with nothing saying they existed.
+    let mut raw_schedules = Vec::new();
+    let mut after = None;
+    loop {
+        let page = state
+            .api
+            .schedules()
+            .list(&auth, None, MAX_SCHEDULES_PAGE, after)
+            .await?;
+        let done = page.len() < usize::try_from(MAX_SCHEDULES_PAGE).unwrap_or(usize::MAX);
+        after = page.last().map(|schedule| ScheduleListCursor {
+            created_at: schedule.created_at,
+            id: schedule.id,
+        });
+        raw_schedules.extend(page);
+        if done {
+            break;
+        }
+    }
     let repositories: Vec<RepoOption> = all_repositories(state.api.repositories(), &auth)
         .await?
         .into_iter()

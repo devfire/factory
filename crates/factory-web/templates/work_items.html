@@ -116,6 +116,11 @@
                 <td colspan="8" class="empty-state">No finished work items yet.</td>
               </tr>
               {% endif %}
+              {% if finished_has_more %}
+              <tr>
+                <td colspan="8" class="empty-state">Showing the most recent {{ finished_items.len() }} finished items; older finished items exist.</td>
+              </tr>
+              {% endif %}
             </tbody>
           </table>
         </div>

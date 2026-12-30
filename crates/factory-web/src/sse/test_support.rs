@@ -333,15 +333,15 @@ impl WorkflowStore for FakeStore {
             .iter()
             .filter(|w| {
                 after.is_none_or(|c| {
-                    (w.updated_at, std::cmp::Reverse(w.id))
-                        < (c.updated_at, std::cmp::Reverse(c.id))
+                    (w.created_at, std::cmp::Reverse(w.id))
+                        < (c.created_at, std::cmp::Reverse(c.id))
                 })
             })
             .cloned()
             .collect();
         workflows.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.created_at
+                .cmp(&a.created_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
         workflows.truncate(limit);

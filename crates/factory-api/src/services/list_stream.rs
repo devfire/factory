@@ -68,6 +68,22 @@ impl ApiState {
         .await
     }
 
+    /// Signals changes to the backlog page without snapshotting a
+    /// truncated page (see [`ApiState::follow_signal`]).
+    ///
+    /// `503` when a stream cap is reached.
+    pub async fn signal_work_items(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+    ) -> Result<SnapshotStream<()>, ApiError> {
+        let tenant = auth.tenant_id;
+        self.follow_signal(auth, session, move |event| {
+            matches_work_item(event, tenant, None)
+        })
+        .await
+    }
+
     /// Follows one work item.
     ///
     /// `404` for an item the tenant cannot see, `503` when a stream cap is
@@ -132,6 +148,42 @@ impl ApiState {
         .await
     }
 
+    /// Signals matching changes without re-reading any list: every matching
+    /// [`ChangeEvent`] becomes one `Snapshot(())` item.
+    ///
+    /// For consumers that refetch their own content on a signal (the Web
+    /// UI pages), a snapshot comparison can only report changes inside
+    /// the page it happens to read, so an entry beyond that page would
+    /// never signal — the list is then correct on the page itself, which
+    /// pages through everything, while the stream stays silent.
+    ///
+    /// `503` when a stream cap is reached.
+    // No `.await` in the body: it subscribes and spawns synchronously so
+    // the caller can hold the stream before the first change can land.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn follow_signal(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+        matches: impl Fn(&ChangeEvent) -> bool + Send + Sync + 'static,
+    ) -> Result<SnapshotStream<()>, ApiError> {
+        let permit = self.streams.quota.try_acquire(&auth, &session)?;
+        // Subscribes before the (non-existent) first read, so no change
+        // can fall between them.
+        let (stream, items) = self.stream_loop(StreamScope {
+            auth,
+            session,
+            run_id: None,
+            min_read_gap: SSE_MIN_READ_GAP,
+        });
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = ActiveSseGuard::enter();
+            drive_signal(stream, matches).await;
+        });
+        Ok(items)
+    }
+
     pub(crate) async fn follow_snapshots<T, M, R, F>(
         &self,
         auth: AuthContext,
@@ -179,6 +231,27 @@ fn matches_work_item(event: &ChangeEvent, tenant: uuid::Uuid, id: Option<WorkIte
         | ChangeEvent::TaskOutput { .. }
         | ChangeEvent::TraceSpans { .. }
         | ChangeEvent::TraceExport => false,
+    }
+}
+
+async fn drive_signal<M>(mut stream: StreamLoop<SnapshotItem<()>>, matches: M)
+where
+    M: Fn(&ChangeEvent) -> bool + Send + Sync,
+{
+    // One initial signal, like the snapshot streams' first snapshot, so
+    // the consumer's first refetch is not special.
+    if !stream.send(SnapshotItem::Snapshot(())).await {
+        return;
+    }
+    loop {
+        match stream.wait_for_change(&matches).await {
+            WaitOutcome::Changed => {
+                if !stream.send(SnapshotItem::Snapshot(())).await {
+                    return;
+                }
+            }
+            WaitOutcome::Stopped => return,
+        }
     }
 }
 

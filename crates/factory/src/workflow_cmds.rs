@@ -25,8 +25,11 @@ pub(crate) enum WorkflowCommand {
         /// Maximum workflows to return (1..=200).
         #[arg(long)]
         limit: Option<u32>,
-        /// Keep running and print the list again each time it changes.
+        /// Pagination cursor from a previous page's `next_cursor`.
         #[arg(long)]
+        cursor: Option<String>,
+        /// Keep running and print the list again each time it changes.
+        #[arg(long, conflicts_with = "cursor")]
         watch: bool,
     },
     /// Fetch a saved workflow by UUID or active name (optionally a specific revision).
@@ -132,6 +135,9 @@ pub(crate) enum WorkflowCommand {
         /// Maximum revisions to return (1..=200).
         #[arg(long)]
         limit: Option<u32>,
+        /// Pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     /// Bind an LLM provider connection to a workflow (tenant admin).
     /// `--provider` accepts a connection UUID, its provider ref
@@ -299,6 +305,7 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             name,
             limit,
             watch: true,
+            ..
         } => {
             let stream = client
                 .stream_workflows(name.as_deref(), limit)
@@ -309,10 +316,11 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
         WorkflowCommand::List {
             name,
             limit,
+            cursor,
             watch: false,
         } => {
             let resp = client
-                .list_workflows(name.as_deref(), limit, None)
+                .list_workflows(name.as_deref(), limit, cursor.as_deref())
                 .await
                 .context("failed to list workflows")?;
             print_json(&resp)?;
@@ -475,10 +483,14 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
                 .context("failed to archive workflow")?;
             print_untrusted(&format!("archived workflow {id}\n"))?;
         }
-        WorkflowCommand::Revisions { target, limit } => {
+        WorkflowCommand::Revisions {
+            target,
+            limit,
+            cursor,
+        } => {
             let id = resolve_workflow_id(&client, &target).await?;
             let resp = client
-                .list_workflow_revisions(id, limit, None)
+                .list_workflow_revisions(id, limit, cursor.as_deref())
                 .await
                 .context("failed to list workflow revisions")?;
             print_json(&resp)?;

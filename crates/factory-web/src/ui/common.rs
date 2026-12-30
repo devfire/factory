@@ -111,7 +111,7 @@ pub(super) async fn all_workflows(
         after = page
             .last()
             .map(|wf| factory_core::ports::WorkflowListCursor {
-                updated_at: wf.updated_at,
+                created_at: wf.created_at,
                 id: wf.id,
             });
         all.extend(page);

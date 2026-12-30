@@ -11,7 +11,6 @@ use uuid::Uuid;
 
 use super::{session_ref, signal as sse};
 use crate::WebState;
-use crate::ui::backlog_filter;
 
 /// Signals changes to the items the backlog page lists.
 ///
@@ -26,7 +25,7 @@ pub async fn stream_work_items(
 ) -> Result<impl IntoResponse, ApiError> {
     let items = state
         .api
-        .follow_work_items(auth, session_ref(&headers)?, backlog_filter())
+        .signal_work_items(auth, session_ref(&headers)?)
         .await?;
     Ok(sse(items))
 }

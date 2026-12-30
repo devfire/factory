@@ -45,7 +45,6 @@ pub use trace_destinations::{
     create_trace_destination, delete_trace_destination, list_trace_destinations,
     requeue_trace_exports, update_trace_destination,
 };
-pub(crate) use work_items::backlog_filter;
 pub use work_items::{
     cancel_work_item, list_work_items, retry_work_item, update_work_item_priority, work_item_detail,
 };

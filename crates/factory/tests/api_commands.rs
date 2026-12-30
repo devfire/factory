@@ -559,6 +559,124 @@ async fn skill_get_finds_a_skill_on_the_second_list_page() {
     assert_eq!(body["name"], "zeta");
 }
 
+async fn query_value(api: &MockServer, path: &str, key: &str) -> Option<String> {
+    let requests = api.received_requests().await.unwrap();
+    let request = requests
+        .iter()
+        .find(|r| r.url.path() == path)
+        .unwrap_or_else(|| panic!("no request to {path}"));
+    request
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+#[tokio::test]
+async fn tenant_audit_sends_cursor() {
+    let api = MockServer::start().await;
+    let tenant = Uuid::from_u128(7);
+    let user = Uuid::from_u128(9);
+    answer(
+        &api,
+        "GET",
+        "/v1/me",
+        json!({
+            "user_id": user,
+            "login": "alice",
+            "tenant_id": tenant,
+            "tenant_slug": "t",
+            "role": "owner",
+        }),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/tenants/{tenant}/membership-audit")))
+        .and(query_param("cursor", "audit-cursor"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "events": [], "next_cursor": null })),
+        )
+        .mount(&api)
+        .await;
+
+    let out = factory(&api, &["tenant", "audit", "--cursor", "audit-cursor"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        query_value(
+            &api,
+            &format!("/v1/tenants/{tenant}/membership-audit"),
+            "cursor"
+        )
+        .await,
+        Some("audit-cursor".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn workflow_list_and_revisions_send_cursor() {
+    let api = MockServer::start().await;
+    let workflow = Uuid::from_u128(11);
+    Mock::given(method("GET"))
+        .and(path("/v1/workflows"))
+        .and(query_param("cursor", "wf-cursor"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "workflows": [], "next_cursor": null })),
+        )
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workflows/{workflow}/revisions")))
+        .and(query_param("cursor", "rev-cursor"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "revisions": [], "next_cursor": null })),
+        )
+        .mount(&api)
+        .await;
+
+    let listed = factory(&api, &["workflow", "list", "--cursor", "wf-cursor"]).await;
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert_eq!(
+        query_value(&api, "/v1/workflows", "cursor").await,
+        Some("wf-cursor".to_owned())
+    );
+
+    let revisions = factory(
+        &api,
+        &[
+            "workflow",
+            "revisions",
+            &workflow.to_string(),
+            "--cursor",
+            "rev-cursor",
+        ],
+    )
+    .await;
+    assert!(
+        revisions.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revisions.stderr)
+    );
+    assert_eq!(
+        query_value(
+            &api,
+            &format!("/v1/workflows/{workflow}/revisions"),
+            "cursor"
+        )
+        .await,
+        Some("rev-cursor".to_owned())
+    );
+}
+
 #[tokio::test]
 async fn skill_delete_with_closed_stdout_exits_zero() {
     let api = MockServer::start().await;

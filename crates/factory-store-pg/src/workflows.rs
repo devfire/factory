@@ -382,12 +382,15 @@ impl WorkflowStore for PgStore {
     ) -> Result<Vec<Workflow>, RunStoreError> {
         let limit_i64 = i64::from(limit.clamp(1, MAX_WORKFLOWS_PAGE_QUERY));
         let (after_at, after_id) =
-            after.map_or((None, None), |c| (Some(c.updated_at), Some(c.id.as_uuid())));
+            after.map_or((None, None), |c| (Some(c.created_at), Some(c.id.as_uuid())));
+        // Ordered by the immutable `created_at`, not `updated_at`: a
+        // revision bumps `updated_at` and would move the row in front of
+        // an in-flight cursor, so a paged reader skipped it entirely.
         let rows = sqlx::query_as::<_, WorkflowRow>(
             "SELECT id, name, description, latest_revision, archived_at, created_by, created_at, updated_at \
              FROM workflows WHERE archived_at IS NULL AND tenant_id = $1 AND ($2::text IS NULL OR name = $2) \
-             AND ($3::timestamptz IS NULL OR updated_at < $3 OR (updated_at = $3 AND id > $4)) \
-             ORDER BY updated_at DESC, id ASC LIMIT $5",
+             AND ($3::timestamptz IS NULL OR created_at < $3 OR (created_at = $3 AND id > $4)) \
+             ORDER BY created_at DESC, id ASC LIMIT $5",
         )
         .bind(auth.tenant_id)
         .bind(name)

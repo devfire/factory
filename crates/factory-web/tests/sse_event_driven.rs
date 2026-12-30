@@ -12,6 +12,7 @@ use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_api::github::GithubProvider;
 use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck, build_router};
 use factory_core::error::StoreError;
+use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
@@ -27,6 +28,7 @@ use factory_core::ports::{
     Clock, CompleteTaskTransition, LeaseFence, NextRunAction, RunControlStore, RunWorkerStore,
     WorkflowStore,
 };
+use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
 use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;
 use sqlx::PgPool;
@@ -512,6 +514,117 @@ async fn workflow_page_stream_pushes_on_revision_and_binding(pool: PgPool) {
         .await
         .unwrap();
     read_changes(&mut page, &mut buf, 4).await;
+
+    cancel.cancel();
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn repositories_stream_signals_for_an_entry_beyond_the_first_page(pool: PgPool) {
+    // The skills list cannot reach a second page through the store —
+    // a tenant holds at most MAX_SNAPSHOT_SKILLS skills — so the same
+    // signal-only path is proven with repositories, whose first page
+    // is 500 rows. A snapshot comparison of that page sees nothing
+    // when an entry sorting after it changes.
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let now = FixedClock.now();
+
+    let connection = store
+        .insert_connection(
+            &alice,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 77,
+                account_id: 77,
+                account_login: "acme".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    for i in 0..501 {
+        store
+            .create_repository(
+                &alice,
+                &NewRepository {
+                    connection_id: connection.id,
+                    forge_repository_id: i,
+                    owner: "acme".to_owned(),
+                    name: format!("repo-{i:03}"),
+                    clone_url: format!("https://github.com/acme/repo-{i:03}.git"),
+                    settings: RepositorySettings::default(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+    }
+
+    let cancel = CancellationToken::new();
+    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .unwrap();
+    let state = ApiState::new(ApiStateDeps {
+        run_control: store.clone(),
+        run_store: store.clone(),
+        artifact_store: store.clone(),
+        identity_store: store.clone(),
+        identity_provider: Arc::new(
+            GithubProvider::new(
+                "test-client-id".to_owned(),
+                SecretString::from("test-client-secret"),
+            )
+            .expect("build GitHub provider"),
+        ),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        workflow_store: store.clone(),
+        repository_store: store.clone(),
+        work_item_store: store.clone(),
+        intake_rule_store: store.clone(),
+        schedule_store: store.clone(),
+        webhook_store: store.clone(),
+        forge: None,
+        forge_issues: None,
+        webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
+        skill_store: store.clone(),
+        trace_store: store.clone(),
+        trace_destination_store: store.clone(),
+        llm_provider_store: store.clone(),
+        mcp_store: store.clone(),
+        mcp_oauth: None,
+        llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+        secret_sealer: None,
+        clock: Arc::new(FixedClock),
+        readiness: Arc::new(ReadyNow),
+        config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
+        draining: Arc::new(AtomicBool::new(false)),
+    });
+    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+
+    let mut page = open_sse(&router, "/ui/repositories/events", ALICE_BROWSER).await;
+    let mut buf = String::new();
+    // Two initial signals: repositories and forge connections.
+    read_changes(&mut page, &mut buf, 2).await;
+
+    // `zeta` sorts after every `repo-NNN`, i.e. beyond the first 500.
+    store
+        .create_repository(
+            &alice,
+            &NewRepository {
+                connection_id: connection.id,
+                forge_repository_id: 999,
+                owner: "acme".to_owned(),
+                name: "zeta".to_owned(),
+                clone_url: "https://github.com/acme/zeta.git".to_owned(),
+                settings: RepositorySettings::default(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    read_changes(&mut page, &mut buf, 3).await;
 
     cancel.cancel();
 }

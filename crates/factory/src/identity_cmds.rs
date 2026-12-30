@@ -117,10 +117,14 @@ pub(crate) async fn cmd_members(api: &ApiClientArgs, command: MemberCommand) -> 
     }
 }
 
-pub(crate) async fn cmd_audit(api: &ApiClientArgs, limit: Option<u32>) -> Result<()> {
+pub(crate) async fn cmd_audit(
+    api: &ApiClientArgs,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<()> {
     let client = build_client(api)?;
     let tenant = active_tenant(&client).await?;
-    print_json(&client.list_membership_audit(tenant, limit, None).await?)
+    print_json(&client.list_membership_audit(tenant, limit, cursor).await?)
 }
 
 pub(crate) async fn cmd_revoke_sessions(api: &ApiClientArgs, user_id: Uuid) -> Result<()> {

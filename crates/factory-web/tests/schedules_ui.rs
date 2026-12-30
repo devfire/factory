@@ -21,8 +21,11 @@ use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
 use factory_core::ids::IdempotencyKey;
-use factory_core::intake::{WorkItemFilter, WorkItemStore};
-use factory_core::model::CreateWorkflowRequest;
+use factory_core::intake::{
+    MisfirePolicy, NewWorkItem, OverlapPolicy, ScheduleSpec, ScheduleStore, WorkItemCreator,
+    WorkItemFilter, WorkItemStatus, WorkItemStore, WorkPriority,
+};
+use factory_core::model::{CreateWorkflowRequest, LimitCeiling};
 use factory_core::ports::{Clock, WorkflowStore};
 use factory_core::repository::{NewRepository, RepositorySettings, RepositoryStore};
 use factory_store_pg::PgStore;
@@ -313,4 +316,229 @@ async fn schedules_ui_requires_explicit_workflow_and_enqueues_it(pool: PgPool) {
         .unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].workflow_id, wf.workflow.id);
+}
+
+/// A tenant with a browser session, a registered repository and a saved
+/// workflow, for the list-completeness tests below.
+async fn seed_tenant(
+    pool: PgPool,
+) -> (
+    Arc<PgStore>,
+    AuthContext,
+    factory_core::ids::RepositoryId,
+    factory_core::ids::WorkflowId,
+) {
+    let store = Arc::new(PgStore::new(pool));
+    let now = t0();
+    let outcome = store
+        .sync_login(
+            "github",
+            &ExternalIdentity {
+                subject: "42".to_owned(),
+                login: "alice".to_owned(),
+                email: None,
+            },
+            &[],
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .create_session(&NewSession {
+            token_sha256: hash_session_token(ALICE_BROWSER),
+            user_id: outcome.user_id,
+            tenant_id: outcome.personal_tenant_id,
+            kind: SessionKind::Browser,
+            expires_at: now + chrono::Duration::days(7),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    let auth = AuthContext {
+        user_id: outcome.user_id,
+        tenant_id: outcome.personal_tenant_id,
+        tenant_slug: "github-user-42".to_owned(),
+        role: TenantRole::Owner,
+        login: "alice".to_owned(),
+    };
+    let connection = store
+        .insert_connection(
+            &auth,
+            "github.com",
+            &VerifiedInstallation {
+                installation_id: 77,
+                account_id: 77,
+                account_login: "acme".to_owned(),
+                account_type: ForgeAccountType::Organization,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let repo = store
+        .create_repository(
+            &auth,
+            &NewRepository {
+                connection_id: connection.id,
+                forge_repository_id: 770,
+                owner: "acme".to_owned(),
+                name: "service".to_owned(),
+                clone_url: "https://github.com/acme/service.git".to_owned(),
+                settings: RepositorySettings::default(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let (_, sha) = parse_workflow(WORKFLOW_YAML).unwrap();
+    let wf = store
+        .create_workflow_idempotent(
+            &auth,
+            &IdempotencyKey::parse("list-wf").unwrap(),
+            &CreateWorkflowRequest {
+                name: "nightly-audit".to_owned(),
+                description: String::new(),
+                workflow_yaml: WORKFLOW_YAML.to_owned(),
+                workflow_sha256: sha,
+                layout: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    (store, auth, repo.id, wf.workflow.id)
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn schedules_page_lists_every_schedule_beyond_the_first_page(pool: PgPool) {
+    let (store, auth, repository_id, workflow_id) = seed_tenant(pool).await;
+    let now = t0();
+    // The store caps a tenant at 100 schedules, so seed those through
+    // it and bulk-insert the rest directly: the page must still list
+    // every row past the first 200, whatever created them.
+    for i in 0..100 {
+        store
+            .create_schedule(
+                &auth,
+                &ScheduleSpec {
+                    repository_id,
+                    name: format!("sched-{i:03}"),
+                    enabled: true,
+                    cron_expr: "0 3 * * *".to_owned(),
+                    target_ref: "main".to_owned(),
+                    prompt: "Audit".to_owned(),
+                    workflow_id,
+                    verify_command: vec![],
+                    limits: LimitCeiling::default(),
+                    priority: WorkPriority::Normal,
+                    overlap_policy: OverlapPolicy::Skip,
+                    misfire_policy: MisfirePolicy::FireOnce,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO schedules (id, tenant_id, repository_id, workflow_id, name, cron_expr, \
+         target_ref, prompt, overlap_policy, misfire_policy, created_by_login, next_fire_at, \
+         created_at, updated_at) \
+         SELECT gen_random_uuid(), $1, $2, $3, 'sql-' || g, '0 3 * * *', 'main', 'Audit', \
+         'skip', 'fire_once', 'alice', $4, $4, $4 FROM generate_series(101, 201) g",
+    )
+    .bind(auth.tenant_id)
+    .bind(repository_id.as_uuid())
+    .bind(workflow_id.as_uuid())
+    .bind(now)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let app = build_app(&store, Arc::new(FixedClock(now)));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui/schedules")
+                .header(header::COOKIE, format!("factory_session={ALICE_BROWSER}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html =
+        String::from_utf8(to_bytes(res.into_body(), 16 << 20).await.unwrap().to_vec()).unwrap();
+    for i in 0..100 {
+        assert!(
+            html.contains(&format!("sched-{i:03}")),
+            "schedule sched-{i:03} missing from the page"
+        );
+    }
+    for i in 101..=201 {
+        assert!(
+            html.contains(&format!("sql-{i}")),
+            "schedule sql-{i} missing from the page"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn backlog_page_lists_every_active_item_beyond_the_first_page(pool: PgPool) {
+    let (store, auth, repository_id, workflow_id) = seed_tenant(pool).await;
+    let now = t0();
+    for i in 0..101 {
+        store
+            .enqueue_work_item(
+                &NewWorkItem {
+                    tenant_id: auth.tenant_id,
+                    repository_id,
+                    rule_id: None,
+                    schedule_id: None,
+                    source_id: None,
+                    source_kind: factory_core::intake::WorkSourceKind::Manual,
+                    external_dedup_key: None,
+                    external_id: None,
+                    external_url: None,
+                    external_issue_number: None,
+                    trigger_comment_id: None,
+                    title: format!("queued-{i:03}"),
+                    body: String::new(),
+                    prompt: "Do it".to_owned(),
+                    target_ref: "main".to_owned(),
+                    workflow_id,
+                    verify_command: vec![],
+                    limits: LimitCeiling::default(),
+                    priority: WorkPriority::Normal,
+                    initial_status: WorkItemStatus::Queued,
+                    triage_required: false,
+                    creator: WorkItemCreator::User {
+                        user_id: auth.user_id,
+                        login: "alice".to_owned(),
+                    },
+                },
+                now,
+            )
+            .await
+            .unwrap();
+    }
+    let app = build_app(&store, Arc::new(FixedClock(now)));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui/work-items")
+                .header(header::COOKIE, format!("factory_session={ALICE_BROWSER}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html =
+        String::from_utf8(to_bytes(res.into_body(), 16 << 20).await.unwrap().to_vec()).unwrap();
+    for i in 0..101 {
+        assert!(
+            html.contains(&format!("queued-{i:03}")),
+            "work item queued-{i:03} missing from the backlog page"
+        );
+    }
 }

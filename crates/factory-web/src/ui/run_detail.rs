@@ -22,7 +22,7 @@ use super::common::{
     tenant_switcher,
 };
 use super::rows::{StepRow, TaskRow};
-use super::run_timeline::{TimelineRow, TimelineSources, timeline};
+use super::run_timeline::{TimelineRow, TimelineSources, hidden_events, timeline};
 use super::run_trace::{self, TraceView};
 use super::runs::load_run_events;
 use super::task_logs::{MAX_UI_ARTIFACT_PREVIEW_BYTES, build_artifact_preview};
@@ -87,6 +87,9 @@ struct RunTemplate {
     approval_workflow_yaml: String,
     steps: Vec<StepRow>,
     events: Vec<TimelineRow>,
+    /// Events before the timeline window, counted so the page can say
+    /// earlier events are not shown.
+    hidden_events: usize,
     trace: Option<TraceView>,
 }
 
@@ -376,6 +379,7 @@ pub async fn run_detail(
         approval_workflow_yaml: workflow_view.yaml,
         steps,
         events: event_rows,
+        hidden_events: hidden_events(events.len()),
         trace,
     })
 }
@@ -630,6 +634,7 @@ mod tests {
             approval_workflow_yaml: String::new(),
             steps: Vec::new(),
             events: Vec::new(),
+            hidden_events: 0,
             trace: None,
         }
         .render()
@@ -714,6 +719,7 @@ mod tests {
             approval_workflow_yaml: String::new(),
             steps: Vec::new(),
             events: Vec::new(),
+            hidden_events: 0,
             trace: None,
         }
         .render()
@@ -797,6 +803,7 @@ mod tests {
             approval_workflow_yaml: String::new(),
             steps: Vec::new(),
             events: Vec::new(),
+            hidden_events: 0,
             trace: None,
         }
         .render()

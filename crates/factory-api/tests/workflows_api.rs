@@ -200,3 +200,99 @@ async fn workflows_end_to_end_via_client(pool: PgPool) {
 
     server.abort();
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn workflow_list_paging_does_not_skip_a_workflow_edited_between_pages(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let router = common::build_router(common::api_state_pg(store.clone(), false).await);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let client = factory_api::client::FactoryClient::new(
+        &format!("http://{addr}"),
+        SecretString::from("alice-secret-token-12345678".to_owned()),
+    )
+    .unwrap();
+
+    let mut ids = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    for (i, name) in ["wf-one", "wf-two", "wf-three"].iter().enumerate() {
+        let yaml = format!(
+            "version: \"1\"\nname: {name}\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n"
+        );
+        let created = client
+            .create_workflow(
+                &IdempotencyKey::parse(&format!("paged-wf-{i}")).unwrap(),
+                &CreateWorkflowApiRequest {
+                    workflow_yaml: yaml,
+                    description: String::new(),
+                    layout: None,
+                },
+            )
+            .await
+            .unwrap();
+        names.insert(created.workflow.id, (*name).to_owned());
+        ids.push(created.workflow.id);
+    }
+
+    let page1 = client.list_workflows(None, Some(2), None).await.unwrap();
+    assert_eq!(page1.workflows.len(), 2);
+    let cursor = page1
+        .next_cursor
+        .clone()
+        .expect("first page must have a cursor");
+    let on_page_two = ids
+        .iter()
+        .find(|id| !page1.workflows.iter().any(|wf| wf.id == **id))
+        .copied()
+        .expect("one workflow is on page two");
+
+    // Between the two pages the page-two workflow is edited: a new
+    // revision bumps `updated_at`. The test clock is fixed, so advance
+    // the row's `updated_at` the way wall-clock time would between the
+    // two reads — under the old `updated_at` ordering the row moved in
+    // front of the cursor and appeared on neither page.
+    let edited_name = names[&on_page_two].clone();
+    client
+        .create_workflow_revision(
+            on_page_two,
+            &IdempotencyKey::parse("paged-wf-rev").unwrap(),
+            &CreateWorkflowRevisionApiRequest {
+                workflow_yaml: format!(
+                    "version: \"1\"\nname: {edited_name}\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n"
+                ),
+                layout: None,
+                expected_revision: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflows SET updated_at = NOW() + INTERVAL '1 hour' WHERE id = $1")
+        .bind(on_page_two)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let page2 = client
+        .list_workflows(None, Some(2), Some(&cursor))
+        .await
+        .unwrap();
+    assert!(
+        page2.workflows.iter().any(|wf| wf.id == on_page_two),
+        "edited workflow must still be on page two: {:?}",
+        page2.workflows.iter().map(|wf| wf.id).collect::<Vec<_>>()
+    );
+    let mut seen: Vec<Uuid> = page1
+        .workflows
+        .iter()
+        .map(|wf| wf.id)
+        .chain(page2.workflows.iter().map(|wf| wf.id))
+        .collect();
+    seen.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(seen, want, "no workflow skipped or repeated across pages");
+
+    server.abort();
+}
