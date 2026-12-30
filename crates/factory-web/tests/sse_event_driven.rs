@@ -15,9 +15,13 @@ use factory_core::error::StoreError;
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
-use factory_core::ids::{IdempotencyKey, Sha256Hex, WorkerId};
+use factory_core::ids::{IdempotencyKey, McpServerId, Sha256Hex, WorkerId};
+use factory_core::mcp::{
+    McpAdminStore, McpAuthMode, McpEndpointUrl, McpServerName, McpTransport, NewMcpServer,
+};
 use factory_core::model::{
-    CreateRunRequest, CreateWorkflowRequest, RunLimits, RunStatus, RunWorkflowSource,
+    CreateRunRequest, CreateWorkflowRequest, CreateWorkflowRevisionRequest, RunLimits, RunStatus,
+    RunWorkflowSource,
 };
 use factory_core::ports::{
     Clock, CompleteTaskTransition, LeaseFence, NextRunAction, RunControlStore, RunWorkerStore,
@@ -350,4 +354,164 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
     })
     .await;
     assert!(ended.is_ok(), "cancel must close open SSE streams promptly");
+}
+
+/// Counts `change` events seen so far in `buf`.
+fn changes(buf: &str) -> usize {
+    buf.matches("event: change").count()
+}
+
+async fn read_changes(
+    stream: &mut (impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+    buf: &mut String,
+    want: usize,
+) {
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        while changes(buf) < want {
+            match stream.next().await {
+                Some(Ok(chunk)) => buf.push_str(&String::from_utf8_lossy(&chunk)),
+                other => {
+                    panic!("stream ended before {want} changes; got {other:?}; buffer={buf:?}")
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        res.is_ok(),
+        "timed out waiting for {want} changes; buffer={buf:?}"
+    );
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn workflow_page_stream_pushes_on_revision_and_binding(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+
+    let cancel = CancellationToken::new();
+    let event_bus = PgEventBus::connect(store.pool().clone(), cancel.clone())
+        .await
+        .unwrap();
+    let state = ApiState::new(ApiStateDeps {
+        run_control: store.clone(),
+        run_store: store.clone(),
+        artifact_store: store.clone(),
+        identity_store: store.clone(),
+        identity_provider: Arc::new(
+            GithubProvider::new(
+                "test-client-id".to_owned(),
+                SecretString::from("test-client-secret"),
+            )
+            .expect("build GitHub provider"),
+        ),
+        allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
+        workflow_store: store.clone(),
+        repository_store: store.clone(),
+        work_item_store: store.clone(),
+        intake_rule_store: store.clone(),
+        schedule_store: store.clone(),
+        webhook_store: store.clone(),
+        forge: None,
+        forge_issues: None,
+        webhook_limiter: factory_api::webhook_verify::WebhookTriggerRateLimiter::default(),
+        skill_store: store.clone(),
+        trace_store: store.clone(),
+        trace_destination_store: store.clone(),
+        llm_provider_store: store.clone(),
+        mcp_store: store.clone(),
+        mcp_oauth: None,
+        llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
+        secret_sealer: None,
+        clock: Arc::new(FixedClock),
+        readiness: Arc::new(ReadyNow),
+        config: ApiConfig::default(),
+        streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
+        draining: Arc::new(AtomicBool::new(false)),
+    });
+    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+
+    let yaml_v1 =
+        "version: \"1\"\nname: live-page-wf\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
+    let def = factory_dsl::parse_and_validate(yaml_v1).unwrap();
+    let sha = Sha256Hex::parse(&factory_dsl::canonical_sha256(&def).unwrap()).unwrap();
+    let detail = store
+        .create_workflow_idempotent(
+            &alice,
+            &IdempotencyKey::parse("page-wf-1").unwrap(),
+            &CreateWorkflowRequest {
+                name: "live-page-wf".to_owned(),
+                description: "page stream".to_owned(),
+                workflow_yaml: yaml_v1.to_owned(),
+                workflow_sha256: sha,
+                layout: None,
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let workflow_id = detail.workflow.id;
+
+    let mut page = open_sse(
+        &router,
+        &format!("/ui/workflows/{}/events", workflow_id.as_uuid()),
+        ALICE_BROWSER,
+    )
+    .await;
+    let mut buf = String::new();
+    // Two initial snapshots: one per merged follow (runs, workflow).
+    read_changes(&mut page, &mut buf, 2).await;
+
+    // Publishing r2 must push a change, not wait for a run event.
+    let yaml_v2 = yaml_v1;
+    let def = factory_dsl::parse_and_validate(yaml_v2).unwrap();
+    let sha = Sha256Hex::parse(&factory_dsl::canonical_sha256(&def).unwrap()).unwrap();
+    store
+        .create_workflow_revision_idempotent(
+            &alice,
+            workflow_id,
+            &IdempotencyKey::parse("page-wf-r2").unwrap(),
+            &CreateWorkflowRevisionRequest {
+                name: "live-page-wf".to_owned(),
+                workflow_yaml: yaml_v2.to_owned(),
+                workflow_sha256: sha,
+                layout: None,
+                expected_revision: Some(1),
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+    read_changes(&mut page, &mut buf, 3).await;
+
+    // Binding an MCP server must push a change too.
+    let server = store
+        .create_mcp_server(
+            &alice,
+            &NewMcpServer {
+                id: McpServerId::from_uuid(uuid::Uuid::new_v4()),
+                name: McpServerName::parse("page-mcp").unwrap(),
+                transport: McpTransport::Http,
+                endpoint_url: McpEndpointUrl::parse("https://mcp.example.com/mcp").unwrap(),
+                auth_mode: McpAuthMode::None,
+                oauth_scopes: None,
+                oauth_client_profile: None,
+            },
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+    store
+        .bind_workflow_mcp_server(
+            &alice,
+            workflow_id.as_uuid(),
+            server.id,
+            None,
+            FixedClock.now(),
+        )
+        .await
+        .unwrap();
+    read_changes(&mut page, &mut buf, 4).await;
+
+    cancel.cancel();
 }

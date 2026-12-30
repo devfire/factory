@@ -15,8 +15,12 @@ use uuid::Uuid;
 
 use crate::dto::RunStatusResponse;
 use crate::dto::requests::reject_nul;
-use crate::dto::{MAX_WORKFLOW_NAME_BYTES, MAX_WORKFLOW_YAML_BYTES, ValidationError};
+use crate::dto::{
+    LlmProviderBindingResponse, MAX_WORKFLOW_NAME_BYTES, MAX_WORKFLOW_YAML_BYTES,
+    McpBindingResponse, ValidationError,
+};
 use crate::error::ProblemDetails;
+use crate::services::resource_stream::WorkflowPageSnapshot;
 use crate::services::runs::WorkflowSnapshot;
 use crate::services::workflows::{RevisionDraft, WorkflowDraft};
 
@@ -321,6 +325,33 @@ impl From<WorkflowDetail> for WorkflowDetailResponse {
         Self {
             workflow: WorkflowResponse::from(d.workflow),
             revision: WorkflowRevisionResponse::from(d.revision),
+        }
+    }
+}
+
+/// Response body for `GET /v1/workflows/{workflow_id}/events/stream` snapshots:
+/// one saved workflow with its bindings, as its page renders them.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowPageResponse {
+    pub detail: WorkflowDetailResponse,
+    pub mcp_bindings: Vec<McpBindingResponse>,
+    pub llm_bindings: Vec<LlmProviderBindingResponse>,
+}
+
+impl From<WorkflowPageSnapshot> for WorkflowPageResponse {
+    fn from(s: WorkflowPageSnapshot) -> Self {
+        Self {
+            detail: WorkflowDetailResponse::from(s.detail),
+            mcp_bindings: s
+                .mcp_bindings
+                .iter()
+                .map(McpBindingResponse::from)
+                .collect(),
+            llm_bindings: s
+                .llm_bindings
+                .iter()
+                .map(LlmProviderBindingResponse::from)
+                .collect(),
         }
     }
 }

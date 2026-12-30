@@ -12,11 +12,14 @@ use factory_api::client::{
     ClientError, ClientRetryPolicy, FactoryClient, RunStreamMessage, SnapshotStream,
 };
 use factory_api::client_intake::ListWorkItemsParams;
-use factory_api::dto::{ProcessStreamDto, RunStatusResponse, WorkItemStatusDto};
+use factory_api::dto::{
+    CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, ProcessStreamDto,
+    RunStatusResponse, WorkItemStatusDto,
+};
 use factory_api::services::stream::{MAX_SSE_PER_SESSION, StreamHub};
 use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
 use factory_core::identity::{AuthContext, TenantRole};
-use factory_core::ids::{CommitSha, ExternalExecutionId, WorkerId, WorkflowId};
+use factory_core::ids::{CommitSha, ExternalExecutionId, IdempotencyKey, WorkerId, WorkflowId};
 use factory_core::intake::{
     DispatchCandidate, DispatchOutcome, EnqueueOutcome, NewWorkItem, WorkItemCreator,
     WorkItemStore, WorkPriority, WorkSourceKind,
@@ -371,6 +374,60 @@ async fn resource_lists_follow_writes(pool: PgPool) {
     let (status, workflow) = create.send(&w.router).await;
     assert_eq!(status, 201, "{workflow}");
     until(&mut workflows, |list| list.workflows.len() == 1).await;
+    cancel.cancel();
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn workflow_stream_follows_revision_and_refuses_unknown(pool: PgPool) {
+    let cancel = CancellationToken::new();
+    let bus = PgEventBus::connect(pool.clone(), cancel.clone())
+        .await
+        .unwrap();
+    let streams = StreamHub::new(bus, cancel.clone());
+    let w = world(pool.clone(), |state| state.set_streams(streams)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = w.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = FactoryClient::new(&base, SecretString::from(w.admin.clone())).unwrap();
+
+    let created = client
+        .create_workflow(
+            &IdempotencyKey::parse("stream-wf-1").unwrap(),
+            &CreateWorkflowApiRequest {
+                workflow_yaml: include_str!("../../../examples/walking-skeleton.yaml").to_owned(),
+                description: "streamed".to_owned(),
+                layout: None,
+            },
+        )
+        .await
+        .unwrap();
+    let workflow_id = created.workflow.id;
+
+    let mut page = client.stream_workflow(workflow_id).await.unwrap();
+    until(&mut page, |snap| snap.detail.revision.revision == 1).await;
+    client
+        .create_workflow_revision(
+            workflow_id,
+            &IdempotencyKey::parse("stream-wf-r2").unwrap(),
+            &CreateWorkflowRevisionApiRequest {
+                workflow_yaml: "version: \"1\"\nname: walking-skeleton\nstart_at: DraftPlan\nstates:\n  DraftPlan:\n    type: succeed\n"
+                    .to_owned(),
+                layout: None,
+                expected_revision: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    until(&mut page, |snap| snap.detail.revision.revision == 2).await;
+
+    let get = Call::new(
+        axum::http::Method::GET,
+        format!("/v1/workflows/{}/events/stream", Uuid::new_v4()),
+        &w.admin,
+    );
+    let (status, body) = get.send(&w.router).await;
+    assert_eq!(status, 404, "{body}");
     cancel.cancel();
 }
 

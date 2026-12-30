@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use factory_core::error::{DomainError, LlmProviderStoreError, RunStoreError, SharedStoreError};
+use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::WorkflowId;
 use factory_core::llm_provider::{
@@ -17,11 +18,29 @@ use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::map_sqlx_err;
+use crate::db::{map_sqlx_err, notify_change_tx};
 use crate::llm_providers::{
     ConnectionRow, PREFIXED_CONNECTION_COLUMNS, insert_audit_tx, parse_llm_kind,
 };
 use crate::workflow_rows::{ensure_workflow_exists, lock_workflow_tx};
+
+/// Wakes the workflow page's live stream: a binding change alters what it
+/// renders, so it is published as a workflow change, not a bare audit row.
+async fn notify_workflow(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    workflow_id: Uuid,
+) -> Result<(), LlmProviderStoreError> {
+    notify_change_tx(
+        tx,
+        &ChangeEvent::Workflow {
+            tenant_id,
+            workflow_id: WorkflowId::from_uuid(workflow_id),
+        },
+    )
+    .await?;
+    Ok(())
+}
 
 async fn connection_kind_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -221,6 +240,7 @@ impl PgStore {
                 .await?;
             }
         }
+        notify_workflow(&mut tx, auth.tenant_id, workflow_id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         into_binding(&BindingRow {
             llm_provider_id,
@@ -261,6 +281,7 @@ impl PgStore {
             now,
         )
         .await?;
+        notify_workflow(&mut tx, auth.tenant_id, workflow_id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(true)
     }
@@ -331,6 +352,7 @@ impl PgStore {
             now,
         )
         .await?;
+        notify_workflow(&mut tx, auth.tenant_id, workflow_id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         kinds
             .into_iter()

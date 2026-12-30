@@ -16,7 +16,9 @@ use super::{session_ref, signal};
 use crate::WebState;
 use crate::ui::MAX_UI_RUNS;
 
-/// Signals changes to the runs listed on a saved workflow's page.
+/// Signals changes to a saved workflow's page: its runs, and the workflow
+/// itself — a published revision, metadata or archive change, or a binding
+/// change — so the page never shows a new revision above the old definition.
 ///
 /// # Errors
 ///
@@ -28,16 +30,24 @@ pub async fn stream_workflow_runs(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let items = state
+    let session = session_ref(&headers)?;
+    let workflow_id = WorkflowId::from_uuid(id);
+    let runs = state
         .api
         .follow_runs(
-            auth,
-            session_ref(&headers)?,
-            Some(WorkflowId::from_uuid(id)),
+            auth.clone(),
+            session.clone(),
+            Some(workflow_id),
             MAX_UI_RUNS,
         )
-        .await?;
-    Ok(signal(items))
+        .await?
+        .map(|item| item.map(|_| ()));
+    let workflow = state
+        .api
+        .follow_workflow(auth, session, workflow_id)
+        .await?
+        .map(|item| item.map(|_| ()));
+    Ok(signal(runs.merge(workflow)))
 }
 
 /// Signals changes to the trace export page, including delivery health.

@@ -1212,6 +1212,8 @@
         }
       });
       restoreSwapState([...liveRegions], swapState);
+      // Fresh diagram nodes need their drag/zoom handlers and saved positions.
+      liveRegions.forEach(region => enhanceFsmCanvases(region));
       // The swap reset the indicator to its server-rendered state.
       if (state) updateLiveIndicator(state);
     };

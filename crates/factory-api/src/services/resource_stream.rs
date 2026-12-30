@@ -5,11 +5,11 @@
 
 use factory_core::events::{ChangeEvent, ResourceKind};
 use factory_core::identity::AuthContext;
-use factory_core::ids::RepositoryId;
+use factory_core::ids::{RepositoryId, WorkflowId};
 use factory_core::intake::Schedule;
-use factory_core::llm_provider::LlmProviderConnection;
-use factory_core::mcp::McpServerRecord;
-use factory_core::model::Workflow;
+use factory_core::llm_provider::{LlmProviderBinding, LlmProviderConnection};
+use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
+use factory_core::model::{Workflow, WorkflowDetail};
 use factory_core::repository::{ForgeConnection, Repository};
 use factory_core::skill::Skill;
 use factory_core::trace::TraceDestination;
@@ -19,7 +19,57 @@ use crate::error::ApiError;
 use crate::services::list_stream::SnapshotStream;
 use crate::services::stream::SessionRef;
 
+/// One saved workflow with its bindings: what its page renders, so a
+/// revision, archive, metadata or binding change produces a new snapshot
+/// while an unrelated workflow's change does not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowPageSnapshot {
+    pub detail: WorkflowDetail,
+    pub mcp_bindings: Vec<WorkflowMcpBinding>,
+    pub llm_bindings: Vec<LlmProviderBinding>,
+}
+
 impl ApiState {
+    /// Follows one saved workflow with its bindings.
+    ///
+    /// `404` for an unknown workflow, `503` when a stream cap is reached.
+    pub async fn follow_workflow(
+        &self,
+        auth: AuthContext,
+        session: SessionRef,
+        id: WorkflowId,
+    ) -> Result<SnapshotStream<WorkflowPageSnapshot>, ApiError> {
+        let workflows = self.workflows();
+        let mcp_servers = self.mcp_servers();
+        let llm_providers = self.llm_providers();
+        let tenant = auth.tenant_id;
+        let workflow_id = id.as_uuid();
+        self.follow_snapshots(
+            auth.clone(),
+            session,
+            move |event| matches_workflow_id(event, tenant, id),
+            move || {
+                let (workflows, mcp_servers, llm_providers, auth) = (
+                    workflows.clone(),
+                    mcp_servers.clone(),
+                    llm_providers.clone(),
+                    auth.clone(),
+                );
+                async move {
+                    let detail = workflows.get(&auth, id).await?;
+                    let mcp_bindings = mcp_servers.workflow_bindings(&auth, workflow_id).await?;
+                    let llm_bindings = llm_providers.workflow_bindings(&auth, workflow_id).await?;
+                    Ok(WorkflowPageSnapshot {
+                        detail,
+                        mcp_bindings,
+                        llm_bindings,
+                    })
+                }
+            },
+        )
+        .await
+    }
+
     /// Follows the active saved workflows, optionally only the one `name`.
     ///
     /// `503` when a stream cap is reached.
@@ -206,6 +256,24 @@ impl ApiState {
     }
 }
 
+fn matches_workflow_id(event: &ChangeEvent, tenant: uuid::Uuid, id: WorkflowId) -> bool {
+    match event {
+        ChangeEvent::Workflow {
+            tenant_id,
+            workflow_id,
+        } => *tenant_id == tenant && *workflow_id == id,
+        ChangeEvent::Resync => true,
+        ChangeEvent::Run { .. }
+        | ChangeEvent::WorkItem { .. }
+        | ChangeEvent::Resource { .. }
+        | ChangeEvent::TaskReady
+        | ChangeEvent::CapacityFreed
+        | ChangeEvent::TaskOutput { .. }
+        | ChangeEvent::TraceSpans { .. }
+        | ChangeEvent::TraceExport => false,
+    }
+}
+
 fn matches_workflow(event: &ChangeEvent, tenant: uuid::Uuid) -> bool {
     match event {
         ChangeEvent::Workflow { tenant_id, .. } => *tenant_id == tenant,
@@ -242,6 +310,24 @@ fn matches_resource(event: &ChangeEvent, tenant: uuid::Uuid, kind: ResourceKind)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_events_match_by_tenant_and_id() {
+        let tenant = uuid::Uuid::from_u128(1);
+        let id = WorkflowId::from_uuid(uuid::Uuid::from_u128(2));
+        let event = ChangeEvent::Workflow {
+            tenant_id: tenant,
+            workflow_id: id,
+        };
+        assert!(matches_workflow_id(&event, tenant, id));
+        assert!(!matches_workflow_id(
+            &event,
+            tenant,
+            WorkflowId::from_uuid(uuid::Uuid::from_u128(3))
+        ));
+        assert!(!matches_workflow_id(&event, uuid::Uuid::from_u128(9), id));
+        assert!(matches_workflow_id(&ChangeEvent::Resync, tenant, id));
+    }
 
     #[test]
     fn resource_events_match_by_tenant_and_kind() {

@@ -8,6 +8,7 @@ use crate::client_stream::SnapshotStream;
 use crate::dto::{
     ForgeConnectionListResponse, LlmProviderListResponse, McpServerListResponse,
     RepositoryListResponse, ScheduleListResponse, SkillListResponse, WorkflowListResponse,
+    WorkflowPageResponse,
 };
 
 impl FactoryClient {
@@ -29,6 +30,20 @@ impl FactoryClient {
             url.query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
         }
+        self.open_snapshots(url).await
+    }
+
+    /// Follows one saved workflow with its bindings via
+    /// `GET /v1/workflows/{workflow_id}/events/stream`.
+    ///
+    /// # Errors
+    ///
+    /// As [`FactoryClient::stream_run_events`].
+    pub async fn stream_workflow(
+        &self,
+        workflow_id: Uuid,
+    ) -> Result<SnapshotStream<'_, WorkflowPageResponse>, ClientError> {
+        let url = self.join_url(&format!("v1/workflows/{workflow_id}/events/stream"))?;
         self.open_snapshots(url).await
     }
 

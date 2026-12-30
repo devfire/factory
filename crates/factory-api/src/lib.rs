@@ -285,6 +285,7 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         ))
         .routes(routes!(handlers::streams::stream_runs))
         .routes(routes!(handlers::resource_streams::stream_workflows))
+        .routes(routes!(handlers::resource_streams::stream_workflow))
         .routes(routes!(handlers::resource_streams::stream_repositories))
         .routes(routes!(
             handlers::resource_streams::stream_forge_connections

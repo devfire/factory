@@ -1,17 +1,18 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use factory_core::error::McpStoreError;
+use factory_core::events::ChangeEvent;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{McpServerId, WorkflowId};
 use factory_core::mcp::{
     MAX_MCP_SERVERS_PER_SET, McpAdminStore, McpAuthMode, McpAuthStatus, McpServerPatch,
     McpServerRecord, NewMcpServer, WorkflowMcpBinding, validate_binding_ceiling,
 };
-use sqlx::FromRow;
+use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::PgStore;
-use crate::db::{is_unique_violation, map_sqlx_err};
+use crate::db::{is_unique_violation, map_sqlx_err, notify_change_tx};
 use crate::workflow_rows::{ensure_workflow_exists, lock_workflow_tx};
 
 use super::{COLUMNS, McpServerRow, insert_audit_tx, tools_json};
@@ -36,6 +37,24 @@ fn binding(row: BindingRow) -> Result<WorkflowMcpBinding, McpStoreError> {
 const BINDING_SQL: &str = "SELECT b.workflow_id, b.mcp_server_id, s.name, b.allowed_tools_json \
     FROM workflow_mcp_servers b JOIN mcp_servers s ON s.tenant_id=b.tenant_id AND s.id=b.mcp_server_id \
     WHERE b.tenant_id=$1 AND b.workflow_id=$2 ORDER BY s.name";
+
+/// Wakes the workflow page's live stream: a binding change alters what it
+/// renders, so it is published as a workflow change, not a bare audit row.
+async fn notify_workflow(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    workflow_id: Uuid,
+) -> Result<(), McpStoreError> {
+    notify_change_tx(
+        tx,
+        &ChangeEvent::Workflow {
+            tenant_id,
+            workflow_id: WorkflowId::from_uuid(workflow_id),
+        },
+    )
+    .await?;
+    Ok(())
+}
 
 #[async_trait]
 impl McpAdminStore for PgStore {
@@ -321,6 +340,7 @@ impl McpAdminStore for PgStore {
             now,
         )
         .await?;
+        notify_workflow(&mut tx, auth.tenant_id, workflow_id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(WorkflowMcpBinding {
             workflow_id,
@@ -354,6 +374,7 @@ impl McpAdminStore for PgStore {
             now,
         )
         .await?;
+        notify_workflow(&mut tx, auth.tenant_id, workflow_id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(true)
     }
@@ -420,6 +441,7 @@ impl McpAdminStore for PgStore {
             now,
         )
         .await?;
+        notify_workflow(&mut tx, auth.tenant_id, workflow_id).await?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(bindings
             .iter()

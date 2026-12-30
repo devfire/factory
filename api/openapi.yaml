@@ -7933,6 +7933,73 @@ paths:
           $ref: "#/components/responses/GatewayTimeout"
       security:
       - bearer: []
+  "/v1/workflows/{workflow_id}/events/stream":
+    get:
+      tags:
+      - workflows
+      summary: Follow one saved workflow live as Server-Sent Events.
+      description: |-
+        A `snapshot` event carries a `WorkflowPageResponse`: one on connecting,
+        then one each time the workflow's revision, metadata or bindings change.
+        The stream ends when the workflow or session stops being accessible or
+        the server shuts down.
+      operationId: stream_workflow
+      parameters:
+      - name: workflow_id
+        in: path
+        description: Workflow UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          description: Event stream
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Workflow not found
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          description: Too many open streams
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+      security:
+      - bearer: []
   "/v1/workflows/{workflow_id}/llm-providers":
     get:
       tags:
@@ -12912,6 +12979,26 @@ components:
         workflow_id:
           type: string
           format: uuid
+    WorkflowPageResponse:
+      type: object
+      description: |-
+        Response body for `GET /v1/workflows/{workflow_id}/events/stream` snapshots:
+        one saved workflow with its bindings, as its page renders them.
+      required:
+      - detail
+      - mcp_bindings
+      - llm_bindings
+      properties:
+        detail:
+          $ref: "#/components/schemas/WorkflowDetailResponse"
+        llm_bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/LlmProviderBindingResponse"
+        mcp_bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpBindingResponse"
     WorkflowPolicyDto:
       type: string
       enum:

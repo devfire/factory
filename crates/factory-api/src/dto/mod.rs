@@ -161,6 +161,6 @@ pub use workflows::{
     CreateWorkflowRevisionApiRequest, DEFAULT_WORKFLOWS_LIST_LIMIT, MAX_WORKFLOWS_LIST_LIMIT,
     NodePositionDto, SnapshotRunResponse, UpdateWorkflowMetadataApiRequest, ViewportDto,
     WorkflowDetailResponse, WorkflowDraftProblem, WorkflowLayoutDto, WorkflowListResponse,
-    WorkflowResponse, WorkflowRevisionListResponse, WorkflowRevisionResponse,
+    WorkflowPageResponse, WorkflowResponse, WorkflowRevisionListResponse, WorkflowRevisionResponse,
     WorkflowRevisionSummaryResponse, WorkflowSnapshotResponse,
 };

@@ -38,7 +38,7 @@ use crate::dto::{
     UpdateWorkflowMetadataApiRequest, ValidateWorkflowApiRequest, ValidateWorkflowApiResponse,
     ViewportDto, WorkflowDetailResponse, WorkflowDraftProblem, WorkflowLayoutDto,
     WorkflowListResponse, WorkflowLlmBindingsResponse, WorkflowMcpBindingsResponse,
-    WorkflowResponse, WorkflowRevisionListResponse, WorkflowRevisionResponse,
+    WorkflowPageResponse, WorkflowResponse, WorkflowRevisionListResponse, WorkflowRevisionResponse,
     WorkflowRevisionSummaryResponse, WorkflowSnapshotResponse,
 };
 use crate::dto::{
@@ -403,6 +403,7 @@ fn add_retry_after(response: &mut Response, description: &str) {
         UpdateWorkflowMetadataApiRequest,
         WorkflowResponse,
         WorkflowListResponse,
+        WorkflowPageResponse,
         WorkflowRevisionSummaryResponse,
         WorkflowRevisionListResponse,
         WorkflowRevisionResponse,

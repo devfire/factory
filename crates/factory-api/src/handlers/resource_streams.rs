@@ -3,7 +3,7 @@
 use axum::extract::{Extension, State};
 use axum::response::Response;
 use factory_core::identity::AuthContext;
-use factory_core::ids::RepositoryId;
+use factory_core::ids::{RepositoryId, WorkflowId};
 use factory_core::repository::MAX_REPOSITORIES_PAGE;
 use serde::Deserialize;
 use tokio_stream::StreamExt;
@@ -15,12 +15,13 @@ use crate::dto::{
     DEFAULT_WORK_ITEMS_LIMIT, DEFAULT_WORKFLOWS_LIST_LIMIT, ForgeConnectionListResponse,
     LlmProviderListResponse, LlmProviderResponse, MAX_WORK_ITEMS_LIMIT, MAX_WORKFLOWS_LIST_LIMIT,
     McpServerListResponse, McpServerResponse, RepositoryListResponse, ScheduleListResponse,
-    ScheduleResponse, SkillListResponse, SkillResponse, WorkflowListResponse, WorkflowResponse,
+    ScheduleResponse, SkillListResponse, SkillResponse, WorkflowListResponse, WorkflowPageResponse,
+    WorkflowResponse,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::streams::sse;
 use crate::handlers::{
-    ApiQuery, encode_repository_cursor, encode_schedule_cursor, encode_skill_cursor,
+    ApiPath, ApiQuery, encode_repository_cursor, encode_schedule_cursor, encode_skill_cursor,
     encode_workflow_cursor, keyset_page, validate_limit,
 };
 use factory_core::error::StoreError;
@@ -96,6 +97,36 @@ pub async fn stream_workflows(
             next_cursor,
         }
     }))
+}
+
+/// Follow one saved workflow live as Server-Sent Events.
+///
+/// A `snapshot` event carries a `WorkflowPageResponse`: one on connecting,
+/// then one each time the workflow's revision, metadata or bindings change.
+/// The stream ends when the workflow or session stops being accessible or
+/// the server shuts down.
+#[utoipa::path(
+    get,
+    path = "/v1/workflows/{workflow_id}/events/stream",
+    tag = "workflows",
+    security(("bearer" = [])),
+    params(("workflow_id" = Uuid, Path, description = "Workflow UUID")),
+    responses(
+        (status = 200, description = "Event stream", body = String, content_type = "text/event-stream"),
+        (status = 404, description = "Workflow not found", body = ProblemDetails),
+        (status = 503, description = "Too many open streams", body = ProblemDetails),
+    )
+)]
+pub async fn stream_workflow(
+    State(state): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(session): Extension<SessionRef>,
+    ApiPath(workflow_id): ApiPath<Uuid>,
+) -> Result<Response, ApiError> {
+    let items = state
+        .follow_workflow(auth, session, WorkflowId::from_uuid(workflow_id))
+        .await?;
+    Ok(sse(items, WorkflowPageResponse::from))
 }
 
 /// Follow the schedules live as Server-Sent Events.
