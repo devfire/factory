@@ -614,7 +614,7 @@ pub(crate) enum TenantCommand {
 async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(err) if terminal::is_broken_pipe(&err) => std::process::ExitCode::SUCCESS,
+        Err(err) if terminal::is_stdout_closed(&err) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             // Server text in errors goes through the escaping writer, like
             // normal output; a closed stderr must not panic either.
