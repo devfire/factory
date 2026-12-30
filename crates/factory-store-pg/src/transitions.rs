@@ -473,7 +473,7 @@ pub(crate) async fn enter_approval_wait_tx(
     Ok(())
 }
 
-async fn finish_run_tx(
+pub(crate) async fn finish_run_tx(
     tx: &mut Transaction<'_, Postgres>,
     run_id: RunId,
     task_id: TaskId,

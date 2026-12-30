@@ -9,7 +9,7 @@ use factory_core::ids::{RunId, Sha256Hex};
 use factory_core::model::{
     ApprovalRequest, RunEvent, RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
-use factory_core::ports::{RunListCursor, RunQueryStore};
+use factory_core::ports::{ApprovalDecisionAccess, RunListCursor, RunQueryStore};
 use factory_store_pg::PgStore;
 use tokio::sync::Notify;
 
@@ -26,6 +26,14 @@ pub struct DelayStore {
 
 #[async_trait]
 impl RunQueryStore for DelayStore {
+    async fn approval_decision_access(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<ApprovalDecisionAccess, RunStoreError> {
+        self.inner.approval_decision_access(auth, run_id).await
+    }
+
     async fn get_run(
         &self,
         auth: &AuthContext,

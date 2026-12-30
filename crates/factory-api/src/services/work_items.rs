@@ -159,6 +159,13 @@ impl WorkItemService {
         Ok(self.store.get_work_item(auth, id).await?)
     }
 
+    /// Whether `auth` may mutate `item` (requester or admin, plus the
+    /// repository's `run_access`): the same rule `update`/`cancel`/`retry`
+    /// enforce, so pages can hide controls the caller would be refused (#470).
+    pub async fn may_modify(&self, auth: &AuthContext, item: &WorkItem) -> bool {
+        self.require_mutation_access(auth, item).await.is_ok()
+    }
+
     pub async fn list(
         &self,
         auth: &AuthContext,

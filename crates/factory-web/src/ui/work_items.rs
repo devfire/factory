@@ -18,6 +18,9 @@ use super::common::{
 use crate::WebState;
 use crate::auth::CsrfToken;
 
+// Four independent row actions the templates test separately; grouping
+// them into an enum would only move the bools, not remove a state.
+#[allow(clippy::struct_excessive_bools)]
 struct WorkItemRowView {
     id: Uuid,
     display_id: String,
@@ -32,10 +35,15 @@ struct WorkItemRowView {
     created: String,
     cancellable: bool,
     retryable: bool,
+    /// Whether the caller may mutate the item (requester/admin plus run access).
+    may_modify: bool,
+    /// Whether the item is still active (priority changes have no effect once finished).
+    active: bool,
 }
 
-impl From<WorkItem> for WorkItemRowView {
-    fn from(item: WorkItem) -> Self {
+impl WorkItemRowView {
+    fn from_item(item: WorkItem, may_modify: bool) -> Self {
+        let active = item.status.is_active();
         let id = item.id.as_uuid();
         let display_id: String = id.to_string().chars().take(8).collect();
         let status_class = match item.status {
@@ -70,6 +78,8 @@ impl From<WorkItem> for WorkItemRowView {
             created: fmt_ts(item.created_at),
             cancellable: item.status.is_cancellable(),
             retryable: item.status.is_retryable(),
+            may_modify,
+            active,
         }
     }
 }
@@ -117,14 +127,12 @@ pub async fn list_work_items(
     Extension(auth): Extension<AuthContext>,
     Extension(csrf): Extension<CsrfToken>,
 ) -> Result<Response, ApiError> {
-    let items = state
-        .api
-        .work_items()
-        .list(&auth, &backlog_filter())
-        .await?
-        .into_iter()
-        .map(WorkItemRowView::from)
-        .collect();
+    let service = state.api.work_items();
+    let mut items = Vec::new();
+    for item in service.list(&auth, &backlog_filter()).await? {
+        let may_modify = service.may_modify(&auth, &item).await;
+        items.push(WorkItemRowView::from_item(item, may_modify));
+    }
     render_html(&WorkItemsTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
@@ -148,6 +156,7 @@ pub async fn work_item_detail(
         .work_items()
         .get(&auth, WorkItemId::from_uuid(id))
         .await?;
+    let may_modify = state.api.work_items().may_modify(&auth, &item).await;
     let target_ref = item.target_ref.clone();
     let prompt = item.prompt.clone();
     let status_detail = item.status_detail.clone();
@@ -173,7 +182,7 @@ pub async fn work_item_detail(
     render_html(&WorkItemDetailTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
-        item: WorkItemRowView::from(item),
+        item: WorkItemRowView::from_item(item, may_modify),
         target_ref,
         prompt,
         status_detail,

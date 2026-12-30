@@ -43,13 +43,13 @@
                 </td>
                 <td class="created-cell">{{ item.created }}</td>
                 <td>
-                  {% if item.cancellable %}
+                  {% if item.cancellable && item.may_modify %}
                   <form method="post" action="/ui/work-items/{{ item.id }}/cancel" style="display:inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <button class="btn btn-ghost" type="submit">Cancel</button>
                   </form>
                   {% endif %}
-                  {% if item.retryable %}
+                  {% if item.retryable && item.may_modify %}
                   <form method="post" action="/ui/work-items/{{ item.id }}/retry" style="display:inline">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <button class="btn btn-ghost" type="submit">Retry</button>

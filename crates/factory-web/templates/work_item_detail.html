@@ -44,6 +44,7 @@
         </div>
 
         <div class="form-foot">
+        {% if item.may_modify && item.active %}
         <form method="post" action="/ui/work-items/{{ item.id }}/priority" class="form-inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <span class="form-select-wrap">
@@ -56,14 +57,15 @@
           </span>
           <button class="btn btn-ghost" type="submit">Update Priority</button>
         </form>
+        {% endif %}
 
-        {% if item.cancellable %}
+        {% if item.cancellable && item.may_modify %}
         <form method="post" action="/ui/work-items/{{ item.id }}/cancel">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <button class="btn btn-ghost" type="submit">Cancel</button>
         </form>
         {% endif %}
-        {% if item.retryable %}
+        {% if item.retryable && item.may_modify %}
         <form method="post" action="/ui/work-items/{{ item.id }}/retry">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <button class="btn btn-ghost" type="submit">Retry</button>

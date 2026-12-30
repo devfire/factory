@@ -18,8 +18,8 @@ mod worker_store;
 
 pub use self::queue::{QueueStats, QueueStatsStore};
 pub use self::run_store::{
-    CancelRunOutcome, MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunControlStore,
-    RunListCursor, RunQueryStore,
+    ApprovalDecisionAccess, CancelRunOutcome, MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY,
+    RunControlStore, RunListCursor, RunQueryStore,
 };
 pub use self::transitions::{
     CompleteTaskTransition, FailTaskTransition, FailureMessage, LeaseFence, NewArtifact,

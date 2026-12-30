@@ -8,11 +8,12 @@ use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RepositoryId, RunId, StateName, TaskId};
 use factory_core::model::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, IdempotencyPolicy, IdempotentOutcome,
-    RunEventKind, TaskStatus,
+    RunEventKind, RunStatus, TaskStatus,
 };
+use factory_core::ports::ApprovalDecisionAccess;
 use factory_core::repository::RunAccess;
-use factory_dsl::StateDef;
-use gate::enter_next_gate_tx;
+use factory_dsl::{StateDef, TaskErrorCode};
+use gate::{GateEntryError, enter_next_gate_tx};
 use uuid::Uuid;
 
 use sqlx::{Postgres, Transaction};
@@ -92,12 +93,14 @@ type RunDecisionRow = (
 );
 
 /// Tenant scoping, repository run access, and separation of duties for
-/// deciding on `run_id`.
-async fn check_reviewer_may_decide_tx(
+/// deciding on `run_id`, as a query result instead of an error: the
+/// decision transaction and [`crate::queries`]'s `approval_decision_access`
+/// share this one rule so a page never offers a control the store refuses.
+pub(crate) async fn decision_access_tx(
     tx: &mut Transaction<'_, Postgres>,
     auth: &AuthContext,
     run_id: RunId,
-) -> Result<(), RunStoreError> {
+) -> Result<ApprovalDecisionAccess, RunStoreError> {
     // Cross-tenant runs are indistinguishable from missing runs.
     let run_row: Option<RunDecisionRow> = sqlx::query_as(
         "SELECT tenant_id, created_by_user_id, sod_blocked_user_id, repository_id \
@@ -118,12 +121,20 @@ async fn check_reviewer_may_decide_tx(
     // have no repository and stay unrestricted.
     let access = match repository_id {
         Some(id) => {
-            run_access_for_repository_tx(tx, auth.tenant_id, RepositoryId::from_uuid(id)).await?
+            match run_access_for_repository_tx(tx, auth.tenant_id, RepositoryId::from_uuid(id))
+                .await
+            {
+                Ok(access) => access,
+                Err(RunStoreError::Forbidden { reason }) => {
+                    return Ok(ApprovalDecisionAccess::MayNot { reason });
+                }
+                Err(err) => return Err(err),
+            }
         }
         None => RunAccess::Members,
     };
     if !access.permits(auth) {
-        return Err(RunStoreError::Forbidden {
+        return Ok(ApprovalDecisionAccess::MayNot {
             reason: "you may not decide approvals for runs against this repository".to_owned(),
         });
     }
@@ -154,13 +165,25 @@ async fn check_reviewer_may_decide_tx(
         .await
         .map_err(map_sqlx_err)?;
         if other_reviewer {
-            return Err(RunStoreError::Forbidden {
+            return Ok(ApprovalDecisionAccess::MayNot {
                 reason: "run creator cannot decide its own approval (separation of duties)"
                     .to_owned(),
             });
         }
     }
-    Ok(())
+    Ok(ApprovalDecisionAccess::MayDecide)
+}
+
+/// The decision transaction's enforcement form of [`decision_access_tx`].
+async fn check_reviewer_may_decide_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    auth: &AuthContext,
+    run_id: RunId,
+) -> Result<(), RunStoreError> {
+    match decision_access_tx(tx, auth, run_id).await? {
+        ApprovalDecisionAccess::MayDecide => Ok(()),
+        ApprovalDecisionAccess::MayNot { reason } => Err(RunStoreError::Forbidden { reason }),
+    }
 }
 
 /// The `run_access` of a run's repository, in the decision transaction.
@@ -305,6 +328,36 @@ async fn schedule_ready_next_tx(
     Ok(())
 }
 
+/// The decision event's payload: who decided and why (#471). The
+/// rejection feedback (or approval comment) is bounded here as it is on
+/// the approval row, so the event cannot grow unbounded.
+fn decision_event_payload(
+    approval: &ApprovalRequest,
+    reviewer: &str,
+    approved: bool,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "approval_id": approval.id,
+        "reviewer": reviewer,
+    });
+    if let Some(feedback) = &approval.feedback
+        && let Some(object) = payload.as_object_mut()
+    {
+        let key = if approved {
+            "approval_comment"
+        } else {
+            "approval_feedback"
+        };
+        object.insert(
+            key.to_owned(),
+            serde_json::Value::String(
+                factory_core::text::truncate_bytes(feedback, 4096).to_owned(),
+            ),
+        );
+    }
+    payload
+}
+
 /// Completes the gate task, schedules the step the decision leads to, and
 /// returns the run to `running`.
 async fn advance_past_gate_tx(
@@ -363,8 +416,12 @@ async fn advance_past_gate_tx(
     // would complete into a second `WaitingApproval` task. The
     // ready-task detour created two tasks per gate visit and raised
     // `visit_index` by 2, halving the repair-loop budget.
+    // A next gate whose plan artifact was never produced (#472) must
+    // not roll the decision back into a 409 loop: commit the decision
+    // and fail the run with the reason, as the worker-driven path does.
+    let mut gate_failure: Option<String> = None;
     if let Some(StateDef::WaitForApproval(wait)) = workflow.states.get(next_state_name.as_str()) {
-        enter_next_gate_tx(
+        match enter_next_gate_tx(
             tx,
             run_id,
             &next_state_name,
@@ -372,7 +429,16 @@ async fn advance_past_gate_tx(
             wait,
             now,
         )
-        .await?;
+        .await
+        {
+            Ok(()) => {}
+            Err(GateEntryError::MissingArtifact { artifact }) => {
+                gate_failure = Some(format!(
+                    "wait_for_approval artifact `{artifact}` was not produced"
+                ));
+            }
+            Err(GateEntryError::Store(err)) => return Err(err),
+        }
     } else {
         schedule_ready_next_tx(
             tx,
@@ -386,18 +452,23 @@ async fn advance_past_gate_tx(
         .await?;
     }
 
-    push_event_tx(
-        tx,
-        run_id,
-        Some(approval.task_id),
-        event_type,
-        serde_json::json!({
-            "approval_id": approval.id,
-            "reviewer": auth.login,
-        }),
-        now,
-    )
-    .await
+    let payload = decision_event_payload(approval, &auth.login, approved);
+    push_event_tx(tx, run_id, Some(approval.task_id), event_type, payload, now).await?;
+
+    if let Some(reason) = gate_failure {
+        crate::transitions::finish_run_tx(
+            tx,
+            run_id,
+            approval.task_id,
+            &RunStatus::Failed {
+                error_code: TaskErrorCode::InvalidTransition.name().to_owned(),
+                message: reason,
+            },
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

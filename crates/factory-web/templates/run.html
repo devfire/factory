@@ -77,6 +77,9 @@
             <details><summary>Bound workflow YAML</summary><pre>{{ approval_workflow_yaml }}</pre></details>
             {% endif %}
           </div>
+          {% if *status == ApprovalStatus::Pending && !can_decide && !decision_reason.is_empty() %}
+          <p class="detail-sub">Waiting for another reviewer: {{ decision_reason }}</p>
+          {% endif %}
           {% if *status == ApprovalStatus::Pending && can_decide %}
           <form method="post" action="/ui/runs/{{ line.id }}/decision">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />

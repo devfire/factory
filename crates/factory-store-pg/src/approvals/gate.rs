@@ -14,6 +14,33 @@ use uuid::Uuid;
 
 use crate::db::map_sqlx_err;
 
+/// Why entering the next gate failed. A missing plan artifact is a
+/// workflow-shape problem the decision must not roll back over (#472):
+/// the caller commits the decision and fails the run with the reason,
+/// as the worker-driven path does. Every other failure propagates.
+pub(super) enum GateEntryError {
+    MissingArtifact { artifact: String },
+    Store(RunStoreError),
+}
+
+impl From<RunStoreError> for GateEntryError {
+    fn from(err: RunStoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<factory_core::error::SharedStoreError> for GateEntryError {
+    fn from(err: factory_core::error::SharedStoreError) -> Self {
+        Self::Store(err.into())
+    }
+}
+
+impl From<factory_core::error::DomainError> for GateEntryError {
+    fn from(err: factory_core::error::DomainError) -> Self {
+        Self::Store(err.into())
+    }
+}
+
 /// Resolves the plan artifact binding and inserts the
 /// `WaitingApproval` task plus the pending approval request for
 /// `gate_state`, counting the decision as one transition.
@@ -25,7 +52,7 @@ pub(super) async fn enter_next_gate_tx(
     input_revision_id: Option<Uuid>,
     wait: &WaitForApprovalState,
     now: DateTime<Utc>,
-) -> Result<(), RunStoreError> {
+) -> Result<(), GateEntryError> {
     let (base_commit_sha, workflow_sha256, wall_clock_deadline_at): (
         String,
         String,
@@ -49,11 +76,8 @@ pub(super) async fn enter_next_gate_tx(
     .await
     .map_err(map_sqlx_err)?;
     let Some((plan_artifact_id, plan_sha256)) = plan else {
-        return Err(RunStoreError::InvalidTransition {
-            reason: format!(
-                "wait_for_approval artifact `{}` was not produced",
-                wait.plan_artifact
-            ),
+        return Err(GateEntryError::MissingArtifact {
+            artifact: wait.plan_artifact.clone(),
         });
     };
     let remaining = wall_clock_deadline_at

@@ -11,7 +11,8 @@ use factory_core::model::{
     RunSummary, TaskAttempt, WorkflowRun, WorkflowTask,
 };
 use factory_core::ports::{
-    MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunListCursor, RunQueryStore,
+    ApprovalDecisionAccess, MAX_EVENTS_PAGE_QUERY, MAX_RECENT_EVENTS_QUERY, RunListCursor,
+    RunQueryStore,
 };
 use sqlx::FromRow;
 use uuid::Uuid;
@@ -77,6 +78,17 @@ impl AttemptRow {
 
 #[async_trait]
 impl RunQueryStore for PgStore {
+    async fn approval_decision_access(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<ApprovalDecisionAccess, RunStoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let access = crate::approvals::decision_access_tx(&mut tx, auth, run_id).await?;
+        tx.rollback().await.map_err(map_sqlx_err)?;
+        Ok(access)
+    }
+
     async fn get_run(
         &self,
         auth: &AuthContext,

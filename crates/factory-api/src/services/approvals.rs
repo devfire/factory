@@ -6,7 +6,9 @@ use std::sync::Arc;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ApprovalId, IdempotencyKey, RunId};
 use factory_core::model::{ApprovalDecision, ApprovalRequest, Artifact, IdempotentOutcome};
-use factory_core::ports::{ArtifactStore, Clock, RunControlStore, RunQueryStore};
+use factory_core::ports::{
+    ApprovalDecisionAccess, ArtifactStore, Clock, RunControlStore, RunQueryStore,
+};
 use factory_dsl::DEFAULT_PLAN_ARTIFACT;
 
 use crate::error::ApiError;
@@ -124,6 +126,17 @@ impl ApprovalService {
             latest.id
         };
         Ok(Some(self.artifacts.get_artifact(auth, id).await?))
+    }
+
+    /// Whether `auth` may decide approvals for `run_id`, and why not: the
+    /// same rule the decision transaction enforces, so callers (the web
+    /// UI) can hide controls the caller would be refused (#470).
+    pub async fn may_decide(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<ApprovalDecisionAccess, ApiError> {
+        Ok(self.runs.approval_decision_access(auth, run_id).await?)
     }
 
     /// Records a decision on `approval_id` and counts it, once per decision:

@@ -179,10 +179,9 @@ fn summarize(
             .map_or_else(String::new, |sha| {
                 format!("Plan {}", sha.chars().take(12).collect::<String>())
             }),
-        RunEventKind::ApprovalRejected => text(event, "approval_feedback")
-            .unwrap_or_default()
-            .to_owned(),
-        RunEventKind::ApprovalGranted | RunEventKind::ApprovalTimedOut => String::new(),
+        RunEventKind::ApprovalRejected => decision_summary(event, "approval_feedback"),
+        RunEventKind::ApprovalGranted => decision_summary(event, "approval_comment"),
+        RunEventKind::ApprovalTimedOut => String::new(),
         RunEventKind::ArtifactCreated => artifact.map_or_else(
             || text(event, "logical_path").unwrap_or_default().to_owned(),
             |artifact| {
@@ -223,6 +222,19 @@ fn text<'a>(event: &'a RunEvent, key: &str) -> Option<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
+}
+
+/// "by {reviewer} · {feedback}" for an approval decision event; whichever
+/// part the payload carries. The store writes both since #471, older
+/// events only the reviewer.
+fn decision_summary(event: &RunEvent, feedback_key: &str) -> String {
+    let reviewer = text(event, "reviewer").map(|who| format!("by {who}"));
+    let feedback = text(event, feedback_key).map(str::to_owned);
+    reviewer
+        .into_iter()
+        .chain(feedback)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn failure(event: &RunEvent) -> String {
@@ -427,6 +439,46 @@ mod tests {
             rows[0].summary,
             "BudgetExceeded: max_cost_usd exceeded ($1.10 / $1.00)"
         );
+    }
+
+    #[test]
+    fn approval_decisions_show_reviewer_and_feedback_from_the_real_payload() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let task = TaskId::new();
+        // Exactly what the store writes (#471): approval_id + reviewer,
+        // plus bounded feedback on a rejection.
+        let events = [
+            event(
+                1,
+                task,
+                RunEventKind::ApprovalRejected,
+                start,
+                serde_json::json!({
+                    "approval_id": "00000000-0000-0000-0000-000000000001",
+                    "reviewer": "bob",
+                    "approval_feedback": "add a migration",
+                }),
+            ),
+            event(
+                2,
+                task,
+                RunEventKind::ApprovalGranted,
+                start,
+                serde_json::json!({
+                    "approval_id": "00000000-0000-0000-0000-000000000002",
+                    "reviewer": "carol",
+                }),
+            ),
+        ];
+        let rows = timeline(&TimelineSources {
+            events: &events,
+            tasks: &[],
+            attempts: &[],
+            artifacts: &[],
+            run_started_at: start,
+        });
+        assert_eq!(rows[0].summary, "by bob · add a migration");
+        assert_eq!(rows[1].summary, "by carol");
     }
 
     #[test]

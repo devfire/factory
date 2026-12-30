@@ -95,6 +95,22 @@ pub struct RunListCursor {
     pub id: RunId,
 }
 
+/// Whether the caller may decide a run's pending approval, and if not
+/// why. The same rule the decision transaction enforces, exposed as a
+/// query so pages can hide controls the caller would be refused (#470).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecisionAccess {
+    MayDecide,
+    MayNot { reason: String },
+}
+
+impl ApprovalDecisionAccess {
+    #[must_use]
+    pub const fn may_decide(&self) -> bool {
+        matches!(self, Self::MayDecide)
+    }
+}
+
 /// Tenant-scoped run read port.
 #[async_trait]
 pub trait RunQueryStore: Send + Sync + 'static {
@@ -103,6 +119,15 @@ pub trait RunQueryStore: Send + Sync + 'static {
         auth: &AuthContext,
         run_id: RunId,
     ) -> Result<WorkflowRun, RunStoreError>;
+
+    /// Whether `auth` may decide approvals for `run_id`: repository
+    /// `run_access` plus separation of duties. A run outside
+    /// `auth.tenant_id` behaves as if it did not exist.
+    async fn approval_decision_access(
+        &self,
+        auth: &AuthContext,
+        run_id: RunId,
+    ) -> Result<ApprovalDecisionAccess, RunStoreError>;
 
     /// Lists runs ordered by `created_at DESC, id DESC`. `after` is the
     /// keyset cursor of the last row of the previous page (`None` for

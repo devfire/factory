@@ -87,6 +87,14 @@ impl RunControlStore for FixtureStore {
 
 #[async_trait]
 impl RunQueryStore for FixtureStore {
+    async fn approval_decision_access(
+        &self,
+        _auth: &AuthContext,
+        _run_id: RunId,
+    ) -> Result<factory_core::ports::ApprovalDecisionAccess, RunStoreError> {
+        Ok(factory_core::ports::ApprovalDecisionAccess::MayDecide)
+    }
+
     async fn get_run(
         &self,
         auth: &AuthContext,

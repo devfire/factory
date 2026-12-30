@@ -134,6 +134,8 @@ define_stub_trait! {
     pub trait StubRunQueryStore for RunQueryStore {
         async fn get_run(&self, auth: &AuthContext, run_id: RunId) -> Result<WorkflowRun, RunStoreError>;
 
+        async fn approval_decision_access(&self, auth: &AuthContext, run_id: RunId) -> Result<crate::ports::ApprovalDecisionAccess, RunStoreError>;
+
         async fn list_runs(&self, auth: &AuthContext, limit: u32, after: Option<crate::ports::RunListCursor>) -> Result<Vec<WorkflowRun>, RunStoreError>;
 
         async fn list_workflow_runs(&self, auth: &AuthContext, workflow_id: crate::ids::WorkflowId, limit: u32, after: Option<crate::ports::RunListCursor>) -> Result<Vec<WorkflowRun>, RunStoreError>;

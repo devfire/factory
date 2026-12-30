@@ -73,6 +73,8 @@ struct RunTemplate {
     approval_id: String,
     approval_status: Option<ApprovalStatus>,
     can_decide: bool,
+    /// Why the caller may not decide, shown instead of the decision form.
+    decision_reason: String,
     can_cancel: bool,
     approval_plan_sha256: String,
     approval_workflow_sha256: String,
@@ -305,18 +307,32 @@ pub async fn run_detail(
     );
 
     // The decision is enforced by the store; the form is only shown to
-    // reviewers the run's repository does not exclude. A repository that
-    // cannot be loaded (e.g. archived) keeps the form visible.
-    let can_decide = match run.repository_id {
-        Some(id) => match state.api.repositories().get(&auth, id).await {
-            Ok(repository) => repository.settings.run_access.permits(&auth),
-            Err(_) => true,
-        },
-        None => true,
+    // reviewers the store would accept, including separation of duties:
+    // the run's creator sees why someone else must decide (#470). A
+    // query failure keeps the form visible, as before.
+    let (can_decide, decision_reason) = match state.api.approvals().may_decide(&auth, id).await {
+        Ok(factory_core::ports::ApprovalDecisionAccess::MayDecide) => (true, String::new()),
+        Ok(factory_core::ports::ApprovalDecisionAccess::MayNot { reason }) => (false, reason),
+        Err(err) => {
+            tracing::warn!(
+                run_id = %id,
+                error = %err.detail,
+                "failed to load approval decision access for run detail"
+            );
+            (true, String::new())
+        }
     };
-    // Cancellation is gated by the same run access in the store; the
-    // button is only offered while the run can still be cancelled.
-    let can_cancel = can_decide && !run.status.is_terminal();
+    // Cancellation is gated by the repository's run access alone (not
+    // separation of duties): the button is only offered while the run
+    // can still be cancelled and the caller passes that access.
+    let can_cancel = !run.status.is_terminal()
+        && match run.repository_id {
+            Some(repo_id) => match state.api.repositories().get(&auth, repo_id).await {
+                Ok(repository) => repository.settings.run_access.permits(&auth),
+                Err(_) => true,
+            },
+            None => true,
+        };
     let trace = run_trace::load(&state, &auth, id).await;
     let (failure_error_code, failure_message) = failure_fields(&run.status);
     let change_request_url = https_url(run.change_request_url.clone());
@@ -338,6 +354,7 @@ pub async fn run_detail(
         approval_id: approval.as_ref().map_or_default(|req| req.id.to_string()),
         approval_status: approval.as_ref().map(|req| req.status),
         can_decide,
+        decision_reason,
         can_cancel,
         approval_plan_sha256: approval
             .as_ref()
@@ -592,6 +609,7 @@ mod tests {
             approval_id: String::new(),
             approval_status: None,
             can_decide: false,
+            decision_reason: String::new(),
             can_cancel: false,
             approval_plan_sha256: String::new(),
             approval_workflow_sha256: String::new(),

@@ -15,10 +15,16 @@ use factory_core::events::{BroadcastEventBus, EventBus};
 use factory_core::identity::{
     AuthContext, ExternalIdentity, IdentityStore, NewSession, SessionKind, TenantRole,
 };
-use factory_core::ids::{ApprovalId, IdempotencyKey, RelativeArtifactPath};
-use factory_core::model::{CreateRunRequest, CreateWorkflowRequest, RunLimits, RunWorkflowSource};
+use factory_core::ids::{
+    ApprovalId, ExternalExecutionId, IdempotencyKey, RelativeArtifactPath, StateName, WorkerId,
+};
+use factory_core::model::{
+    ApprovalBinding, AttemptKind, CreateRunRequest, CreateWorkflowRequest, RunLimits, RunStatus,
+    RunWorkflowSource,
+};
 use factory_core::ports::{
-    Clock, PutArtifactRequest, RunControlStore, RunQueryStore, WorkflowStore,
+    Clock, CompleteTaskTransition, LeaseFence, NextRunAction, PutArtifactRequest, RunControlStore,
+    RunQueryStore, RunWorkerStore, WorkflowStore,
 };
 use factory_store_pg::{PgEventBus, PgStore};
 use secrecy::SecretString;
@@ -601,4 +607,131 @@ async fn plan_is_shown_without_an_approval_request(pool: PgPool) {
     assert!(page.contains("<p>revised plan</p>"));
     assert!(!page.contains("No plan available"));
     assert!(page.contains("No approval request for this run."));
+}
+
+/// Issue #470: a run creator who cannot decide its own approval (another
+/// member could review) sees no decision form, only why someone else
+/// must decide.
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn run_creator_sees_no_decision_form_when_another_member_can_review(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let alice = seed_browser(&store, "111", "alice", ALICE_BROWSER).await;
+    let bob = seed_browser(&store, "222", "bob", BOB_BROWSER).await;
+    // Bob is a second (sign-in-able) member of Alice's tenant, so
+    // separation of duties blocks Alice from deciding her own run.
+    sqlx::query(
+        "INSERT INTO tenant_memberships (tenant_id, user_id, role, synced_at) \
+         VALUES ($1, $2, 'member', $3)",
+    )
+    .bind(alice.tenant_id)
+    .bind(bob.user_id)
+    .bind(FixedClock.now())
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let router = build_app(
+        &store,
+        Arc::new(BroadcastEventBus::default()),
+        CancellationToken::new(),
+    );
+    let run = create_run(&store, &alice).await;
+    let now = FixedClock.now();
+
+    // Drive the first task to the WaitForApproval gate, as in
+    // gate_to_gate_pg.rs.
+    let claimed = store
+        .claim_next_task(
+            &WorkerId::parse("worker-a").unwrap(),
+            std::time::Duration::from_secs(60),
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("the run's first task must be claimable");
+    let ext_id = ExternalExecutionId::for_attempt(run.id, claimed.task.id, 1);
+    store
+        .record_attempt_started(
+            &LeaseFence {
+                run_id: claimed.run.id,
+                task_id: claimed.task.id,
+                lease_owner: claimed.lease_owner.clone(),
+                lease_epoch: claimed.lease_epoch,
+            },
+            &ext_id,
+            AttemptKind::Agent,
+            now,
+        )
+        .await
+        .unwrap();
+    let artifact = store
+        .put_artifact(
+            &alice,
+            PutArtifactRequest {
+                run_id: run.id,
+                task_id: claimed.task.id,
+                logical_path: RelativeArtifactPath::parse("plan.md").unwrap(),
+                content_type: "text/markdown".to_owned(),
+                body: b"# Plan".to_vec(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .complete_task_fenced(
+            CompleteTaskTransition {
+                fence: LeaseFence {
+                    run_id: run.id,
+                    task_id: claimed.task.id,
+                    lease_owner: claimed.lease_owner.clone(),
+                    lease_epoch: claimed.lease_epoch,
+                },
+                output_json: serde_json::json!({ "exit_code": 0 }),
+                output_revision: None,
+                artifacts: Vec::new(),
+                active_seconds_delta: 5,
+                next: NextRunAction::WaitForApproval {
+                    state_name: StateName::parse("WaitForApproval").unwrap(),
+                    binding: ApprovalBinding {
+                        plan_artifact_id: artifact.id,
+                        plan_sha256: artifact.sha256.clone(),
+                        base_commit_sha: run.base_commit_sha.clone(),
+                        workflow_sha256: run.workflow_sha256.clone(),
+                    },
+                    prompt: "Review?".to_owned(),
+                    timeout: std::time::Duration::from_secs(3600),
+                    use_output_revision: false,
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let waiting = store.get_run(&alice, run.id).await.unwrap();
+    assert!(
+        matches!(waiting.status, RunStatus::WaitingApproval { .. }),
+        "run must wait for approval, got {:?}",
+        waiting.status
+    );
+
+    let resp = router
+        .clone()
+        .oneshot(browser_request(
+            &format!("/ui/runs/{}", run.id),
+            ALICE_BROWSER,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let page = String::from_utf8_lossy(&body);
+    assert!(
+        !page.contains("name=\"decision\""),
+        "creator must not see a decision form: {page}"
+    );
+    assert!(
+        page.contains("Waiting for another reviewer"),
+        "creator must see why: {page}"
+    );
 }
