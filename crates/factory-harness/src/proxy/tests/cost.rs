@@ -58,6 +58,7 @@ async fn priced_tokens_become_authoritative_known_cost() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn unknown_usage_or_price_consumes_budget_until_refused() {
     let cases = [
         (
@@ -69,6 +70,29 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
             // The default 128000 output tokens @ $14/MTok.
             1_792_000,
+            None,
+        ),
+        (
+            "error-only 200 SSE stream",
+            Provider::OpenAi,
+            "/v1/chat/completions",
+            "gpt-5.2",
+            serde_json::json!({ "stream": true }),
+            "data: {\"error\":{\"message\":\"overloaded\"}}\n\ndata: [DONE]\n\n",
+            // Input estimate only (well below the 128k output estimate of 1,792,000 micros).
+            1,
+            Some(10_000),
+        ),
+        (
+            "anthropic error-only 200 SSE stream",
+            Provider::Anthropic,
+            "/v1/messages",
+            "claude-sonnet-4-5",
+            serde_json::json!({ "stream": true, "max_tokens": 64000 }),
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            // Input estimate only (well below the 64k output estimate of 960,000 micros).
+            1,
+            Some(10_000),
         ),
         (
             "stream dropped after message_start",
@@ -80,6 +104,7 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
              data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n",
             // 10 in @ $3/MTok + over 50 estimated out @ $15/MTok.
             30 + 750,
+            None,
         ),
         (
             "unpriced model",
@@ -90,9 +115,10 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
             "{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}",
             // Fallback rate: 10 in @ $15/MTok + 5 out @ $75/MTok.
             525,
+            None,
         ),
     ];
-    for (case, provider, route, model, mut request, response, min_micros) in cases {
+    for (case, provider, route, model, mut request, response, min_micros, max_micros) in cases {
         let upstream = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(route))
@@ -131,6 +157,12 @@ async fn unknown_usage_or_price_consumes_budget_until_refused() {
             snap.known_cost_usd.as_micros() >= min_micros,
             "{case}: {snap:?}"
         );
+        if let Some(max_micros) = max_micros {
+            assert!(
+                snap.known_cost_usd.as_micros() < max_micros,
+                "{case}: expected < {max_micros}, got {snap:?}"
+            );
+        }
         let (second, _) = socket_request(socket.path(), "POST", &target, &request, &[]).await;
         assert_eq!(second, StatusCode::FORBIDDEN, "{case}");
 

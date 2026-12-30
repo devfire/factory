@@ -62,6 +62,114 @@ impl RequestEstimate {
             reasoning_tokens: 0,
         }
     }
+
+    /// Token usage to bill when a 2xx response completed with an explicit
+    /// provider error payload and no content or usage: at most the input
+    /// estimate (no output tokens).
+    pub(crate) fn input_only_usage(self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        }
+    }
+}
+
+/// Whether `value` is a non-empty content field (array, non-empty string, or
+/// non-empty object) that disqualifies a payload from being error-only.
+fn is_non_empty_content(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// Whether a single JSON payload represents an explicit provider error with
+/// no generated content (e.g. Anthropic `{"type":"error","error":{...}}`,
+/// OpenAI/OpenRouter/Google `{"error":{...}}`).
+fn is_error_payload(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let has_content = [
+        "choices",
+        "candidates",
+        "content",
+        "output",
+        "output_text",
+        "delta",
+    ]
+    .into_iter()
+    .any(|key| obj.get(key).is_some_and(is_non_empty_content));
+    if has_content {
+        return false;
+    }
+    let is_error_type = obj.get("type").and_then(Value::as_str) == Some("error");
+    let has_error_field = obj.get("error").is_some_and(|err| match err {
+        Value::Object(map) => !map.is_empty(),
+        Value::String(s) => !s.is_empty(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => false,
+    });
+    is_error_type || has_error_field
+}
+
+fn is_keep_alive_event(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| obj.get("type").and_then(Value::as_str) == Some("ping"))
+}
+
+/// Whether a completed 2xx response body consists solely of an explicit
+/// provider error payload (non-streaming JSON or SSE) with no generated
+/// content. Fails closed: any unrecognized or non-error data frame returns
+/// `false`.
+pub(crate) fn is_error_only_body(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return is_error_payload(&value);
+    }
+    let mut saw_error = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with(':')
+            || line.starts_with("event:")
+            || line.starts_with("id:")
+            || line.starts_with("retry:")
+        {
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            return false;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            return false;
+        };
+        if is_keep_alive_event(&value) {
+            continue;
+        }
+        if is_error_payload(&value) {
+            saw_error = true;
+        } else {
+            return false;
+        }
+    }
+    saw_error
 }
 
 /// Output-limit and choice-count JSON pointers defined by `(provider, rest)`.
@@ -225,5 +333,33 @@ mod tests {
             ),
             1_200
         );
+    }
+
+    #[test]
+    fn error_only_body_matches_provider_errors_and_rejects_content() {
+        assert!(is_error_only_body(
+            br#"data: {"error":{"message":"overloaded"}}
+
+data: [DONE]
+"#
+        ));
+        assert!(is_error_only_body(
+            b": OPENROUTER PROCESSING\n\ndata: {\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n"
+        ));
+        assert!(is_error_only_body(
+            b"event: ping\ndata: {\"type\":\"ping\"}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"
+        ));
+        assert!(is_error_only_body(
+            br#"{"error":{"message":"overloaded","type":"server_error"}}"#
+        ));
+
+        // Must fail closed when content appeared before the error, when there is
+        // no error payload, or when error is null.
+        assert!(!is_error_only_body(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"overloaded\"}}\n\n"
+        ));
+        assert!(!is_error_only_body(b"data: [DONE]\n\n"));
+        assert!(!is_error_only_body(br#"{"error":null,"choices":[]}"#));
+        assert!(!is_error_only_body(b""));
     }
 }

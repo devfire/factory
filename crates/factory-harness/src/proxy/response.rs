@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::billing::{RequestEstimate, estimate_tokens};
+use super::billing::{RequestEstimate, estimate_tokens, is_error_only_body};
 use super::provider::Provider;
 use super::trace::{Charged, LlmRecord};
 use super::usage::{
@@ -517,21 +517,21 @@ impl ResponsePump {
             let Some(estimate) = self.estimate else {
                 return Charged::default();
             };
-            charge_unreported(
-                &self.usage,
-                self.provider,
-                self.model.as_deref(),
-                estimate,
-                self.relayed_bytes,
-            );
+            let error_only = matches!(self.end, Some(StreamEnd::Complete))
+                && !self.truncation.saw_truncated()
+                && self.relayed_bytes <= u64::try_from(MAX_COST_SCAN_BYTES).unwrap_or(u64::MAX)
+                && is_error_only_body(&self.scan);
+            let tokens = if error_only {
+                estimate.input_only_usage()
+            } else {
+                estimate.unreported_usage(self.relayed_bytes)
+            };
+            let micros = price_estimate_micros(self.provider, self.model.as_deref(), &tokens);
+            self.usage.charge(self.provider, micros);
+            self.usage.cost_unknown.store(true, Ordering::SeqCst);
             return Charged {
-                tokens: estimate.unreported_usage(self.relayed_bytes).into(),
-                micros: estimate_charge_micros(
-                    self.provider,
-                    self.model.as_deref(),
-                    estimate,
-                    self.relayed_bytes,
-                ),
+                tokens: tokens.into(),
+                micros,
                 estimated: true,
             };
         }
@@ -590,8 +590,11 @@ impl ResponsePump {
     }
 }
 
-/// Charges a billable response that reported no usage at its estimated cost,
-/// so unknown spend still counts against the budget.
+fn price_estimate_micros(provider: Provider, model: Option<&str>, tokens: &TokenUsage) -> u64 {
+    let pricing = model.and_then(pricing_for).unwrap_or(FALLBACK_PRICING);
+    price_usage_micros(provider, pricing, tokens)
+}
+
 /// Micro-USD charge for an estimate: the model price (or fallback rate)
 /// applied to the estimated usage after `relayed_bytes` of response.
 pub(crate) fn estimate_charge_micros(
@@ -600,9 +603,8 @@ pub(crate) fn estimate_charge_micros(
     estimate: RequestEstimate,
     relayed_bytes: u64,
 ) -> u64 {
-    let pricing = model.and_then(pricing_for).unwrap_or(FALLBACK_PRICING);
     let tokens = estimate.unreported_usage(relayed_bytes);
-    price_usage_micros(provider, pricing, &tokens)
+    price_estimate_micros(provider, model, &tokens)
 }
 
 pub(crate) fn charge_unreported(
