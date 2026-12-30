@@ -772,10 +772,22 @@
   let drawerRunId = null;
   let watchedRunId = null;
   let runSource = null;
+  // The seq of the last run-events batch seen; a reopened stream resumes
+  // from there instead of replaying the whole run (#395).
+  let runSeq = 0;
   let refreshTimer = null;
   let refreshAbort = null;
   let refreshSeq = 0;
   let lastSnapshotRuns = null;
+  // Browsers allow about six HTTP/1.1 connections per host, shared by all
+  // tabs: a hidden tab must not hold its live streams forever (#395). While
+  // hidden every stream below is closed; becoming visible reopens them from
+  // the last event sequence they consumed.
+  let listSource = null;
+  let workflowsSource = null;
+  let liveSource = null;
+  let suspended = false;
+  const liveRegions = Array.from(document.querySelectorAll('[data-live]'));
 
   const onIndex = Boolean(document.getElementById('runsTableBody'));
 
@@ -805,6 +817,47 @@
   // expired session; after any other error it reconnects by itself.
   const errorState = source => source.readyState === EventSource.CLOSED ? 'stopped' : 'down';
 
+  // The seq a run-events frame carries; undefined when it is malformed, in
+  // which case the resume cursor simply stays where it was.
+  function seqOf(event) {
+    try {
+      const seq = JSON.parse(event.data).seq;
+      return typeof seq === 'number' ? seq : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function suspendStreams() {
+    if (suspended) return;
+    suspended = true;
+    cancelRefresh();
+    for (const source of [runSource, outputSource, traceSource, listSource, workflowsSource, liveSource]) {
+      source?.close();
+    }
+    runSource = outputSource = traceSource = listSource = workflowsSource = liveSource = null;
+  }
+
+  function resumeStreams() {
+    if (!suspended || document.hidden) return;
+    suspended = false;
+    if (watchedRunId) watchRun(watchedRunId);
+    syncOutput();
+    syncTrace();
+    openListStream();
+    openWorkflowsStream();
+    openLiveStream();
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) suspendStreams();
+    else resumeStreams();
+  });
+  // Leaving for good releases the server quotas right away; back-navigation
+  // from the page cache resumes only a suspended page (not a fresh load).
+  window.addEventListener('pagehide', suspendStreams);
+  window.addEventListener('pageshow', resumeStreams);
+
   function stopWatching() {
     runSource?.close();
     runSource = null;
@@ -815,8 +868,11 @@
     if (!runId || (watchedRunId === runId && runSource?.readyState !== EventSource.CLOSED)) return;
     runSource?.close();
     cancelRefresh();
+    // Following another run again starts from its beginning; resuming the
+    // same one continues where the last batch left off (#395).
+    if (watchedRunId !== runId) runSeq = 0;
     watchedRunId = runId;
-    const source = new EventSource(`/ui/runs/${runId}/events`);
+    const source = new EventSource(`/ui/runs/${runId}/events?after_seq=${runSeq}`);
     runSource = source;
     // On the index the indicator tracks the list stream (never closes);
     // standalone, it tracks this per-run stream.
@@ -825,8 +881,12 @@
       const state = errorState(source);
       if (!onIndex || state === 'stopped') updateLiveIndicator(state);
     };
-    source.addEventListener('change', () => scheduleRefresh(runId));
-    source.addEventListener('done', () => {
+    source.addEventListener('change', event => {
+      runSeq = seqOf(event) ?? runSeq;
+      scheduleRefresh(runId);
+    });
+    source.addEventListener('done', event => {
+      runSeq = seqOf(event) ?? runSeq;
       scheduleRefresh(runId);
       if (runSource === source) {
         runSource = null;
@@ -1211,11 +1271,14 @@
     }
   }
 
-  if (document.getElementById('savedWorkflowsBody')) {
-    const workflowsSource = new EventSource('/ui/workflows/events');
-    workflowsSource.onopen = () => updateLiveIndicator('live');
-    workflowsSource.onerror = () => updateLiveIndicator(errorState(workflowsSource));
-    workflowsSource.addEventListener('workflows', event => {
+  function openWorkflowsStream() {
+    if (!document.getElementById('savedWorkflowsBody')) return;
+    workflowsSource?.close();
+    const source = new EventSource('/ui/workflows/events');
+    workflowsSource = source;
+    source.onopen = () => updateLiveIndicator('live');
+    source.onerror = () => updateLiveIndicator(errorState(source));
+    source.addEventListener('workflows', event => {
       try {
         renderWorkflows(JSON.parse(event.data));
       } catch {
@@ -1223,14 +1286,17 @@
       }
     });
   }
+  openWorkflowsStream();
 
   // ---------- Server-rendered live regions (backlog pages) ----------
   // The stream only says that something changed; the page refetches itself
   // and swaps the region, so markup and CSRF forms come from the server.
   // A page may mark several regions; the first one names the stream.
-  const liveRegions = Array.from(document.querySelectorAll('[data-live]'));
-  if (liveRegions.length) {
+  function openLiveStream() {
+    if (!liveRegions.length) return;
+    liveSource?.close();
     const source = new EventSource(liveRegions[0].dataset.live);
+    liveSource = source;
     let reading = false;
     let stale = false;
 
@@ -1290,6 +1356,7 @@
     source.onerror = () => updateLiveIndicator(errorState(source));
     source.addEventListener('change', () => refresh());
   }
+  openLiveStream();
 
   if (!drawer) {
     enhanceFsmCanvases(document);
@@ -1303,6 +1370,8 @@
     window.addEventListener('hashchange', update);
     enhanceWheels(document);
     watchRun(details.dataset.runId);
+    // A tab opened in the background starts with its streams closed (#395).
+    if (document.hidden) suspendStreams();
     return;
   }
 
@@ -1450,16 +1519,22 @@
     }
   }
 
-  const listSource = new EventSource('/ui/events');
-  listSource.onopen = () => updateLiveIndicator('live');
-  listSource.onerror = () => updateLiveIndicator(errorState(listSource));
-  listSource.addEventListener('runs', event => {
-    try {
-      renderRuns(JSON.parse(event.data));
-    } catch {
-      // Malformed snapshot: keep the SSR table; the next push resyncs.
-    }
-  });
+  function openListStream() {
+    if (!onIndex) return;
+    listSource?.close();
+    const source = new EventSource('/ui/events');
+    listSource = source;
+    source.onopen = () => updateLiveIndicator('live');
+    source.onerror = () => updateLiveIndicator(errorState(source));
+    source.addEventListener('runs', event => {
+      try {
+        renderRuns(JSON.parse(event.data));
+      } catch {
+        // Malformed snapshot: keep the SSR table; the next push resyncs.
+      }
+    });
+  }
+  openListStream();
   watchRun(workflow?.querySelector('[data-line]')?.dataset.line);
   enhanceWheels(document);
   enhanceFsmCanvases(document);
@@ -1547,4 +1622,6 @@
       select(row, link);
     }
   });
+  // A tab opened in the background starts with its streams closed (#395).
+  if (document.hidden) suspendStreams();
 })();

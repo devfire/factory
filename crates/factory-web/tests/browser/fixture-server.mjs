@@ -88,9 +88,11 @@ const liveRegionPage = status => layout(`${liveIndicator}
 export async function startFixtureServer(runs) {
   const script = await readFile(DASHBOARD_JS);
   const streams = new Map(); // SSE path -> set of open responses
+  const requests = []; // every request URL, so tests can see stream cursors
   const state = { runs, sessionExpired: false, failRunFetches: 0, refuseOutput: false, status: 'queued', hideReject: false };
 
   const server = createServer((request, response) => {
+    requests.push(request.url);
     const { pathname } = new URL(request.url, 'http://fixture');
     const reply = (status, type, body) => {
       response.writeHead(status, { 'content-type': type, 'content-security-policy': CSP });
@@ -130,6 +132,7 @@ export async function startFixtureServer(runs) {
 
   return {
     state,
+    requests,
     url: `http://127.0.0.1:${server.address().port}`,
     subscribers: path => streams.get(path)?.size ?? 0,
     send(path, event, data) {

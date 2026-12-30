@@ -335,3 +335,30 @@ test('#330 a server-rendered live region updates without losing typed input', as
   await page.waitFor("document.getElementById('status').textContent === 'sent'");
   assert.equal(await page.evaluate("document.getElementById('name').value"), 'half typed');
 });
+
+test('#395 a hidden tab releases its streams and resumes from the last sequence', async t => {
+  const { server, page } = await open(t, `/ui/runs/${FIRST}#output`, [run(FIRST, 'running')]);
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await subscribed(server, OUTPUT);
+
+  // Consume batches so the resumed streams continue where they left off.
+  server.send(`/ui/runs/${FIRST}/events`, 'change', { seq: 5 });
+  server.send(OUTPUT, 'output', { seq: 3, stream: 'stdout', content: 'hi' });
+  await page.waitFor(`${panel}.textContent.includes('hi')`);
+
+  await page.cdp('Emulation.setVisibilityState', { visibilityState: 'hidden' });
+  await page.waitFor('document.hidden');
+  const deadline = Date.now() + 5000;
+  while (server.subscribers(`/ui/runs/${FIRST}/events`) || server.subscribers(OUTPUT)) {
+    assert.ok(Date.now() < deadline, 'hidden tab must drop its streams');
+    await sleep(20);
+  }
+
+  await page.cdp('Emulation.setVisibilityState', { visibilityState: 'visible' });
+  await subscribed(server, `/ui/runs/${FIRST}/events`);
+  await subscribed(server, OUTPUT);
+  assert.ok(server.requests.includes(`/ui/runs/${FIRST}/events?after_seq=5`),
+    'run events must resume from the last batch, not replay the run');
+  assert.ok(server.requests.includes(`${OUTPUT}?after_seq=3`),
+    'output must resume from the last chunk');
+});
