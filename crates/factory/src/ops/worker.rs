@@ -211,6 +211,7 @@ pub(super) fn build_worker(
         store.clone(),
         Arc::new(BubblewrapRunner::new(bwrap_cfg)),
         clock,
+        events,
     );
     // Always wire LLM execution deps (issue #83): skipping this when no
     // ring/federated source is configured caused `task_exec` to skip
@@ -232,7 +233,6 @@ pub(super) fn build_worker(
     );
     worker = worker.with_repository_store(store.clone());
     worker = worker.with_skill_store(store);
-    worker = worker.with_event_bus(events);
     Ok((worker, wid))
 }
 

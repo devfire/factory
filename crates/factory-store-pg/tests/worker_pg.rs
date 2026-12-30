@@ -43,6 +43,7 @@ async fn walking_skeleton_reject_loop_and_approve_succeeds(pool: PgPool) {
         store.clone(),
         harness.clone(),
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
 
     let run = store
@@ -163,6 +164,7 @@ async fn transient_timeout_retries_and_sweep_promotes(pool: PgPool) {
             AtomicBool::new(false),
         ))),
         clock,
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
 
     let run = store
@@ -210,6 +212,7 @@ async fn custom_dsl_pass_choice_catch_and_succeed(pool: PgPool) {
         store.clone(),
         Arc::new(StubHarness::new(StubMode::ExitCode(1))),
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
 
     let run = store
@@ -251,6 +254,7 @@ async fn fenced_completion_retry_produces_single_artifact_per_path(pool: PgPool)
         store.clone(),
         harness,
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
 
     let run = store
@@ -362,6 +366,7 @@ states:
         store.clone(),
         harness,
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
     let mut req = base_req("two-step", two_step);
     req.limits = RunLimits::builder()
@@ -397,6 +402,7 @@ states:
         store.clone(),
         harness.clone(),
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
     let mut req = base_req("two-step", two_step);
     req.limits = RunLimits::builder()
@@ -478,6 +484,7 @@ states:
         store.clone(),
         harness,
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
     let mut req = base_req(
         "walking-skeleton",

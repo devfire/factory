@@ -1,6 +1,7 @@
 //! The maintenance sweeper of a worker: expired leases, due retries, approval
-//! expiry and run deadlines. All are time-based, so with an event bus it
-//! sleeps until the next one is due and re-plans when a run changes.
+//! expiry and run deadlines. All are time-based, so it
+//! sleeps until the next one is due and re-plans when a run changes. Pruning
+//! of expired data rides along, at least once per [`PRUNE_INTERVAL`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,37 +17,38 @@ use crate::ports::{Clock, RunWorkerStore};
 /// Least time between sweeps while something stays due, for example because
 /// another transaction holds its row.
 const MIN_IDLE: Duration = Duration::from_millis(500);
+/// Longest time between sweeps. Nothing announces that retained data has
+/// aged out.
+const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
 /// Changes arriving within this long of each other are planned for once.
 const REPLAN_COALESCE: Duration = Duration::from_millis(100);
 
 pub(super) struct Sweeper {
     store: Arc<dyn RunWorkerStore>,
     clock: Arc<dyn Clock>,
-    changes: Option<ChangeSubscription>,
-    cadence: Duration,
-    fallback: Duration,
+    changes: ChangeSubscription,
+    retry: Duration,
 }
 
 impl Sweeper {
-    pub(super) fn new(deps: &WorkerDeps, events: Option<&dyn EventBus>) -> Self {
+    pub(super) fn new(deps: &WorkerDeps, events: &dyn EventBus) -> Self {
         Self {
             store: Arc::clone(&deps.store),
             clock: Arc::clone(&deps.clock),
-            changes: events.map(EventBus::subscribe),
-            cadence: deps.config.sweep_interval.max(Duration::from_millis(10)),
-            fallback: deps.config.fallback_interval.max(MIN_IDLE),
+            changes: events.subscribe(),
+            retry: deps
+                .config
+                .sweep_retry_interval
+                .max(Duration::from_millis(10)),
         }
     }
 
     async fn delay(&self) -> Duration {
-        if self.changes.is_none() {
-            return self.cadence;
-        }
         match self.store.next_maintenance_due(self.clock.now()).await {
-            Ok(due) => idle_delay(due, MIN_IDLE, self.fallback),
+            Ok(due) => idle_delay(due, MIN_IDLE, PRUNE_INTERVAL),
             Err(err) => {
                 warn!(error = %err, "next maintenance lookup failed");
-                self.cadence
+                self.retry
             }
         }
     }
@@ -68,11 +70,11 @@ pub(super) async fn run(mut sweeper: Sweeper, cancel: CancellationToken) {
                     Err(err) => {
                         failures.increment(1);
                         warn!(error = %err, "maintenance sweep failed");
-                        sweeper.cadence
+                        sweeper.retry
                     }
                 };
             }
-            () = next_wake(sweeper.changes.as_mut(), moves_deadlines) => {
+            () = next_wake(Some(&mut sweeper.changes), moves_deadlines) => {
                 tokio::time::sleep(REPLAN_COALESCE).await;
                 // Only ever earlier: a stream of changes cannot push an
                 // already planned sweep back.

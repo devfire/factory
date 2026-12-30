@@ -144,6 +144,7 @@ async fn verify_failure_routes_to_implement_fix_then_passes_and_publishes() {
         store.clone(),
         harness.clone(),
         Arc::new(FixedClock(now)),
+        Arc::new(crate::events::BroadcastEventBus::default()),
     );
 
     // Verify (fail) -> VerifyDecide -> ImplementFix -> Verify (pass) -> Publish
@@ -192,6 +193,7 @@ async fn repeated_verify_failures_exhaust_budget_and_fail_cleanly() {
         store.clone(),
         harness,
         Arc::new(FixedClock(now)),
+        Arc::new(crate::events::BroadcastEventBus::default()),
     );
 
     // 3x Verify fail + 3x VerifyDecide + 2x ImplementFix + 1x VerificationExhausted = 9 steps

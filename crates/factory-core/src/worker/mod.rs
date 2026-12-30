@@ -35,18 +35,17 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
+/// Least time between claims while a ready task stays out of reach, because
+/// another transaction holds its row.
+const MIN_CLAIM_RETRY: Duration = Duration::from_millis(100);
+
 /// Configuration for a task worker replica.
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
     pub worker_id: WorkerId,
     pub max_concurrent_tasks: NonZeroUsize,
-    /// Claim cadence of a worker without an event bus.
-    pub poll_interval: Duration,
-    /// Sweep cadence of a worker without an event bus.
-    pub sweep_interval: Duration,
-    /// With an event bus, the longest an idle worker waits for a
-    /// notification before claiming or sweeping anyway.
-    pub fallback_interval: Duration,
+    /// Pause before retrying after a failed maintenance sweep or lookup.
+    pub sweep_retry_interval: Duration,
     pub lease_ttl: Duration,
     pub step_timeout: Duration,
     pub retry_policy: RetryPolicy,
@@ -71,9 +70,7 @@ impl WorkerConfig {
         Self {
             worker_id,
             max_concurrent_tasks: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
-            poll_interval: Duration::from_millis(500),
-            sweep_interval: Duration::from_secs(5),
-            fallback_interval: Duration::from_secs(30),
+            sweep_retry_interval: Duration::from_secs(5),
             lease_ttl: Duration::from_secs(60),
             step_timeout: Duration::from_mins(15),
             retry_policy: RetryPolicy::default(),
@@ -121,8 +118,8 @@ pub(super) struct WorkerDeps {
 /// Active-active task-claiming worker loop.
 pub struct Worker {
     deps: WorkerDeps,
-    /// Wakes claiming and sweeping; `None` falls back to fixed cadences.
-    events: Option<Arc<dyn EventBus>>,
+    /// Wakes claiming and sweeping.
+    events: Arc<dyn EventBus>,
 }
 
 impl Worker {
@@ -133,6 +130,7 @@ impl Worker {
         artifacts: Arc<dyn ArtifactStore>,
         harness: Arc<dyn HarnessRunner>,
         clock: Arc<dyn Clock>,
+        events: Arc<dyn EventBus>,
     ) -> Self {
         Self {
             deps: WorkerDeps {
@@ -147,16 +145,8 @@ impl Worker {
                 skills: None,
                 repositories: None,
             },
-            events: None,
+            events,
         }
-    }
-
-    /// Claims as soon as a task becomes ready and sweeps when something
-    /// falls due, instead of on fixed cadences.
-    #[must_use]
-    pub fn with_event_bus(mut self, events: Arc<dyn EventBus>) -> Self {
-        self.events = Some(events);
-        self
     }
 
     /// Enables task-start MCP resolution/refresh (issue #106).
@@ -210,14 +200,15 @@ impl Worker {
         self
     }
 
-    /// Runs the claim & execution loop until `cancel` is triggered, then drains in-flight tasks.
+    /// Claims tasks as they become ready and runs them until `cancel` is
+    /// triggered, then drains in-flight tasks.
     ///
     /// # Errors
     ///
     /// Returns `StoreError` when claiming a task fails with a non-retryable
     /// error, or when an in-flight task returns a
     /// store error while draining on shutdown.
-    // Cohesive polling loop (sweep, claim, spawn, drain); splitting would obscure cancellation and permit ownership.
+    // Cohesive dispatch loop (sweep, claim, spawn, drain); splitting would obscure cancellation and permit ownership.
     #[expect(clippy::too_many_lines)]
     pub async fn run_until_cancelled(&self, cancel: CancellationToken) -> Result<(), StoreError> {
         let semaphore = Arc::new(Semaphore::new(self.deps.config.max_concurrent_tasks.get()));
@@ -226,16 +217,11 @@ impl Worker {
         // when every concurrency permit is held by long-running tasks.
         let sweep_cancel = cancel.child_token();
         let mut sweep_handle = tokio::spawn(sweeper::run(
-            sweeper::Sweeper::new(&self.deps, self.events.as_deref()),
+            sweeper::Sweeper::new(&self.deps, self.events.as_ref()),
             sweep_cancel.clone(),
         ));
         // Subscribed before the first claim, so no ready task falls between.
-        let mut changes = self.events.as_ref().map(|bus| bus.subscribe());
-        let idle = if changes.is_some() {
-            self.deps.config.fallback_interval
-        } else {
-            self.deps.config.poll_interval
-        };
+        let mut changes = self.events.subscribe();
         let mut consecutive_claim_failures: u32 = 0;
         let mut fatal_err: Option<StoreError> = None;
         // In-flight tasks are cancelled only after the drain deadline,
@@ -292,10 +278,11 @@ impl Worker {
                 Ok(None) => {
                     consecutive_claim_failures = 0;
                     drop(permit);
+                    let retry = self.claim_retry_delay().await;
                     tokio::select! {
                         () = cancel.cancelled() => break,
-                        () = tokio::time::sleep(idle) => {}
-                        () = next_wake(changes.as_mut(), readies_task) => {}
+                        () = next_wake(Some(&mut changes), readies_task) => {}
+                        () = sleep_if_due(retry) => {}
                     }
                 }
                 Err(err) => {
@@ -396,6 +383,18 @@ impl Worker {
         Ok(())
     }
 
+    /// After an empty claim, how long until one could succeed without a
+    /// notification announcing it; `None` when only a notification can.
+    async fn claim_retry_delay(&self) -> Option<Duration> {
+        match self.deps.store.next_claim_due(self.deps.clock.now()).await {
+            Ok(due) => due.map(|due| due.max(MIN_CLAIM_RETRY)),
+            Err(err) => {
+                warn!(error = %err, "next claim lookup failed");
+                Some(self.deps.config.claim_retry_policy.max_interval)
+            }
+        }
+    }
+
     /// Runs a single lock-free maintenance sweep (reclaim expired leases, promote retries, expire approvals/runs).
     ///
     /// # Errors
@@ -439,6 +438,14 @@ fn record_task_join_error(join_err: &tokio::task::JoinError) {
     };
     metrics::counter!("factory_worker_tasks_total", "outcome" => outcome).increment(1);
     error!(error = %join_err, outcome, "isolated worker task join error");
+}
+
+/// Sleeps for `delay`; never resolves without one.
+async fn sleep_if_due(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Whether a change may have made a task claimable.

@@ -242,6 +242,11 @@ define_stub_trait! {
             batch_limit: u32,
         ) -> Result<SweepReport, RunStoreError>;
 
+        async fn next_claim_due(
+            &self,
+            now: DateTime<Utc>,
+        ) -> Result<Option<Duration>, RunStoreError>;
+
         async fn next_maintenance_due(
             &self,
             now: DateTime<Utc>,

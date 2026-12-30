@@ -133,6 +133,7 @@ async fn traced_run(
         store.clone(),
         Arc::new(TracingHarness { exit_code }),
         clock,
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
     let run_id = store
         .create_run_idempotent(

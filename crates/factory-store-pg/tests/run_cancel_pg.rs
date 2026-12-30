@@ -203,6 +203,7 @@ async fn cancel_waiting_approval_run(pool: PgPool) {
         store.clone(),
         harness,
         clock.clone(),
+        Arc::new(factory_core::events::BroadcastEventBus::default()),
     );
     let run_id = create(&store, &auth, "cancel-waiting-run").await;
 

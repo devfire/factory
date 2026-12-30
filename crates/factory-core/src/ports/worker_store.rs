@@ -171,6 +171,11 @@ pub trait RunWorkerStore: Send + Sync + 'static {
         batch_limit: u32,
     ) -> Result<SweepReport, RunStoreError>;
 
+    /// How long until a ready task can be claimed: zero when one is ready
+    /// now (another transaction holds it), the remaining quarantine when all
+    /// are set aside, `None` when no task is ready.
+    async fn next_claim_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, RunStoreError>;
+
     /// How long until [`Self::sweep_maintenance`] next has something to
     /// reclaim, promote or expire; `None` when nothing is scheduled.
     async fn next_maintenance_due(

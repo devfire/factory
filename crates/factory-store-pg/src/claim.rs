@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{
-    checked_deadline, lease_ttl_micros, map_sqlx_err, push_event_tx, run_status_values,
+    checked_deadline, due_in, lease_ttl_micros, map_sqlx_err, push_event_tx, run_status_values,
 };
 use crate::mapping::{RevisionRow, RunRow, TaskRow};
 
@@ -170,6 +170,23 @@ impl RunWorkerStore for PgStore {
         spans: &[factory_core::trace::SpanRecord],
     ) -> Result<(), RunStoreError> {
         self.append_trace_spans_inner(attempt_id, spans).await
+    }
+
+    async fn next_claim_due(&self, now: DateTime<Utc>) -> Result<Option<Duration>, RunStoreError> {
+        // The predicates of `try_claim`, without its locking.
+        let millis: Option<i64> = sqlx::query_scalar(
+            "SELECT (EXTRACT(EPOCH FROM MIN( \
+                 GREATEST(COALESCE(t.quarantined_until, $1), $1) - $1 \
+             )) * 1000)::BIGINT \
+             FROM workflow_tasks t JOIN workflow_runs r ON r.id = t.run_id \
+             WHERE t.status = 'ready' AND r.status = ANY($2)",
+        )
+        .bind(now)
+        .bind(run_status_values())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(due_in(millis))
     }
 
     async fn next_maintenance_due(

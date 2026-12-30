@@ -75,6 +75,10 @@ impl StubRunQueryStore for FlakyStore {}
 
 #[async_trait]
 impl StubRunWorkerStore for FlakyStore {
+    async fn next_claim_due(&self, _: DateTime<Utc>) -> Result<Option<Duration>, RunStoreError> {
+        Ok(None)
+    }
+
     async fn claim_next_task(
         &self,
         worker_id: &WorkerId,
@@ -232,7 +236,6 @@ fn test_worker(
     now: DateTime<Utc>,
 ) -> Worker {
     let mut cfg = WorkerConfig::default_for(WorkerId::parse("w-test").unwrap());
-    cfg.poll_interval = Duration::from_millis(10);
     cfg.drain_timeout = Duration::from_millis(50);
     cfg.claim_retry_policy = RetryPolicy {
         max_attempts: max_claim_attempts,
@@ -246,6 +249,7 @@ fn test_worker(
         Arc::new(StubArtifacts),
         harness,
         Arc::new(FixedClock(now)),
+        Arc::new(crate::events::BroadcastEventBus::default()),
     )
 }
 
