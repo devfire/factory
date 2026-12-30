@@ -95,8 +95,12 @@ pub struct LlmProviderListResponse {
 #[serde(deny_unknown_fields)]
 pub struct PatchLlmProviderRequest {
     /// At most 128 bytes, not blank.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_length = 1, max_length = 128)]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, min_length = 1, max_length = 128)]
     pub display_name: Option<String>,
     #[serde(
         default,

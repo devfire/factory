@@ -190,28 +190,69 @@ const fn default_true() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateIntakeRuleRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_length = 1, max_length = 128)]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, min_length = 1, max_length = 128)]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = bool)]
     pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = TriggerFilterDto)]
     pub filter: Option<TriggerFilterDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Uuid)]
     pub workflow_id: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_length = 1, max_length = 255)]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, min_length = 1, max_length = 255)]
     pub target_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = WorkPriorityDto)]
     pub priority: Option<WorkPriorityDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(max_length = 16_384)]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, max_length = 16_384)]
     pub prompt_template: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schema(schema_with = schema::verify_command)]
     pub verify_command: Option<Vec<String>>,
     /// Field-by-field ceiling change: omitted ceilings stay, explicit null clears one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = RunLimitsPatchDto)]
     pub limits: Option<RunLimitsPatchDto>,
 }
 

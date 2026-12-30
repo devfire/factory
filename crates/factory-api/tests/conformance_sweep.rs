@@ -730,3 +730,84 @@ async fn password_attempts_are_limited(pool: PgPool) {
     change.body = Some(valid_body("change_password").to_string());
     assert_eq!(change.send(&router).await.0, 429);
 }
+
+/// Top-level PATCH properties explicitly documented as clearable with `null`.
+/// Any other PATCH property must be non-nullable in the spec and refuse
+/// `{field: null}` with `422`.
+const CLEARABLE_PATCH_FIELDS: [(&str, &str); 4] = [
+    ("patch_llm_provider", "local_expires_at"),
+    ("patch_llm_provider", "spend_ceiling_micros_usd"),
+    ("patch_mcp_server", "oauth_client_profile"),
+    ("patch_mcp_server", "oauth_scopes"),
+];
+
+fn schema_allows_null(schema: &Value) -> bool {
+    let type_null = match &schema["type"] {
+        Value::String(t) => t == "null",
+        Value::Array(types) => types.iter().any(|t| t.as_str() == Some("null")),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
+    };
+    let comb_null = ["oneOf", "anyOf"].into_iter().any(|key| {
+        schema[key]
+            .as_array()
+            .is_some_and(|variants| variants.iter().any(schema_allows_null))
+    });
+    type_null || comb_null
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn patch_rejects_explicit_null_on_non_clearable_fields(pool: PgPool) {
+    let w = world(pool, |_| {}).await;
+    let spec = Spec::checked_in();
+    let mut checked = 0usize;
+    let mut mismatches = Vec::new();
+
+    for op in spec
+        .operations()
+        .into_iter()
+        .filter(|op| op.method == Method::PATCH)
+    {
+        let raw_schema = &op.value["requestBody"]["content"]["application/json"]["schema"];
+        let schema = spec.resolve(raw_schema);
+        let props = schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("PATCH {} has no object properties", op.id));
+        for (field, prop_schema) in props {
+            let clearable = CLEARABLE_PATCH_FIELDS.contains(&(op.id, field.as_str()));
+            if clearable {
+                if !schema_allows_null(prop_schema) {
+                    mismatches.push(format!(
+                        "{}.{field} is listed as clearable but its schema is not nullable",
+                        op.id
+                    ));
+                }
+                continue;
+            }
+            if schema_allows_null(prop_schema) {
+                mismatches.push(format!(
+                    "{}.{field} schema allows null despite not being clearable",
+                    op.id
+                ));
+            }
+            let mut req = call(
+                &op,
+                &w.admin,
+                w.admin_tenant,
+                w.admin_user,
+                Uuid::new_v4(),
+            );
+            req.body = Some(json!({ field: Value::Null }).to_string());
+            let (status, body) = req.send(&w.router).await;
+            if status != 422 {
+                mismatches.push(format!(
+                    "{} {{{field}: null}} wanted 422, got {status}: {body}",
+                    op.id
+                ));
+            }
+            checked += 1;
+        }
+    }
+
+    assert!(checked > 0, "expected at least one non-clearable PATCH field");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

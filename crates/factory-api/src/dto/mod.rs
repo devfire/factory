@@ -51,6 +51,18 @@ where
         })
 }
 
+/// Deserializes a required field so an explicit JSON `null` fails as a
+/// data error (`422`) even for enums where `serde_json` otherwise reports
+/// a syntax error (`400`).
+pub(crate) fn non_null_value<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("null is not allowed for this field"))
+}
+
 pub use auth::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
     DeviceTokenResponse, TenantListResponse, TenantMembershipDto, TenantSwitchRequest,

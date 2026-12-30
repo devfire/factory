@@ -166,7 +166,12 @@ pub struct CreateWorkItemRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateWorkItemRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = WorkPriorityDto)]
     pub priority: Option<WorkPriorityDto>,
 }
 

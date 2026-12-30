@@ -80,6 +80,7 @@ pub struct AddTenantMemberRequest {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateTenantMemberRequest {
+    #[serde(deserialize_with = "super::non_null_value")]
     pub role: TenantRoleDto,
 }
 

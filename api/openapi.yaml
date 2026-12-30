@@ -10634,9 +10634,7 @@ components:
           type: object
           description: Non-secret federation config replacement (validated per kind enrollment).
         display_name:
-          type:
-          - string
-          - "null"
+          type: string
           description: At most 128 bytes, not blank.
           maxLength: 128
           minLength: 1
@@ -10691,15 +10689,11 @@ components:
         replaces the document (its frontmatter name must stay the same).
       properties:
         description:
-          type:
-          - string
-          - "null"
+          type: string
           description: At most 1024 bytes.
           maxLength: 1024
         markdown:
-          type:
-          - string
-          - "null"
+          type: string
           description: At most 131072 bytes.
           maxLength: 131072
           minLength: 1
@@ -12412,37 +12406,23 @@ components:
       description: Request body for `PATCH /v1/intake-rules/{rule_id}`.
       properties:
         enabled:
-          type:
-          - boolean
-          - "null"
+          type: boolean
         filter:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/TriggerFilterDto"
+          $ref: "#/components/schemas/TriggerFilterDto"
         limits:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/RunLimitsPatchDto"
-            description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
+          $ref: "#/components/schemas/RunLimitsPatchDto"
+          description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
         name:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 128
           minLength: 1
         priority:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/WorkPriorityDto"
+          $ref: "#/components/schemas/WorkPriorityDto"
         prompt_template:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 16384
         target_ref:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 255
           minLength: 1
         verify_command:
@@ -12453,9 +12433,7 @@ components:
             minLength: 1
           maxItems: 64
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
       additionalProperties: false
     UpdateRepositoryRequest:
@@ -12495,49 +12473,31 @@ components:
       description: Request body for `PATCH /v1/schedules/{schedule_id}`.
       properties:
         cron_expr:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 128
           minLength: 9
         enabled:
-          type:
-          - boolean
-          - "null"
+          type: boolean
           description: Re-enabling clears the failure count and schedules from now.
         limits:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/RunLimitsPatchDto"
-            description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
+          $ref: "#/components/schemas/RunLimitsPatchDto"
+          description: "Field-by-field ceiling change: omitted ceilings stay, explicit null clears one."
         misfire_policy:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/MisfirePolicyDto"
+          $ref: "#/components/schemas/MisfirePolicyDto"
         name:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 128
           minLength: 1
         overlap_policy:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/OverlapPolicyDto"
+          $ref: "#/components/schemas/OverlapPolicyDto"
         priority:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/WorkPriorityDto"
+          $ref: "#/components/schemas/WorkPriorityDto"
         prompt:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 65536
           minLength: 1
         target_ref:
-          type:
-          - string
-          - "null"
+          type: string
           maxLength: 255
           minLength: 1
         verify_command:
@@ -12548,9 +12508,7 @@ components:
             minLength: 1
           maxItems: 64
         workflow_id:
-          type:
-          - string
-          - "null"
+          type: string
           format: uuid
       additionalProperties: false
     UpdateTenantMemberRequest:
@@ -12566,26 +12524,20 @@ components:
       description: Changes to a destination. To move one, create another and delete this one.
       properties:
         capture_content:
-          type:
-          - boolean
-          - "null"
+          type: boolean
         enabled:
-          type:
-          - boolean
-          - "null"
+          type: boolean
         name:
-          type:
-          - string
-          - "null"
+          type: string
+          maxLength: 64
+          minLength: 1
       additionalProperties: false
     UpdateWorkItemRequest:
       type: object
       description: Request body for `PATCH /v1/work-items/{work_item_id}`.
       properties:
         priority:
-          oneOf:
-          - type: "null"
-          - $ref: "#/components/schemas/WorkPriorityDto"
+          $ref: "#/components/schemas/WorkPriorityDto"
       additionalProperties: false
     UpdateWorkflowMetadataApiRequest:
       type: object

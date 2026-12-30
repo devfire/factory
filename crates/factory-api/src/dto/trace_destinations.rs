@@ -30,11 +30,26 @@ const fn enabled_by_default() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateTraceDestinationRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, min_length = 1, max_length = 64)]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = bool)]
     pub capture_content: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = bool)]
     pub enabled: Option<bool>,
 }
 

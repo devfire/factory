@@ -50,12 +50,20 @@ impl From<(ParsedSkill, String)> for ParsedSkillResponse {
 #[serde(deny_unknown_fields)]
 pub struct PatchSkillApiRequest {
     /// At most 1024 bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(max_length = 1024)]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, max_length = 1024)]
     pub description: Option<String>,
     /// At most 131072 bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_length = 1, max_length = 131_072)]
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = String, min_length = 1, max_length = 131_072)]
     pub markdown: Option<String>,
 }
 
