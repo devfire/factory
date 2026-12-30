@@ -224,24 +224,40 @@ impl Worker {
         let mut changes = self.events.subscribe();
         let mut consecutive_claim_failures: u32 = 0;
         let mut fatal_err: Option<StoreError> = None;
+        // Set when a `select!` arm consumed `sweep_handle`; the shutdown
+        // drain below must not re-await a completed `JoinHandle`.
+        let mut sweep_consumed = false;
         // In-flight tasks are cancelled only after the drain deadline,
         // never merely because the loop stopped claiming: that is not a
         // task failure.
         let task_cancel = CancellationToken::new();
 
         loop {
+            // The sweeper only exits on its own cancellation, so finishing
+            // before the loop's cancel fires means it panicked (or was
+            // aborted): maintenance is silently dead, which is fatal.
+            if !cancel.is_cancelled() && sweep_handle.is_finished() {
+                error!("maintenance sweeper exited unexpectedly");
+                fatal_err = Some(StoreError::Backend {
+                    message: "maintenance sweeper exited unexpectedly: sweeper task finished before cancellation".to_owned(),
+                    source: None,
+                });
+                break;
+            }
+
             // Reap any completed tasks without blocking the loop; isolate panics/aborts per task.
             while let Some(joined) = join_set.try_join_next() {
-                match joined {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => error!(error = %err, "worker task returned store error"),
-                    Err(join_err) => record_task_join_error(&join_err),
-                }
+                reap_joined(joined);
             }
 
             // Acquire a concurrency permit *before* claiming/spawning so queued tasks stay bounded.
             let permit = tokio::select! {
                 () = cancel.cancelled() => break,
+                sweep_res = &mut sweep_handle => {
+                    sweep_consumed = true;
+                    fatal_err = Some(sweeper_exit_fatal(sweep_res));
+                    break;
+                }
                 res = Arc::clone(&semaphore).acquire_owned() => match res {
                     Ok(p) => p,
                     Err(_) => break,
@@ -281,6 +297,17 @@ impl Worker {
                     let retry = self.claim_retry_delay().await;
                     tokio::select! {
                         () = cancel.cancelled() => break,
+                        sweep_res = &mut sweep_handle => {
+                            sweep_consumed = true;
+                            fatal_err = Some(sweeper_exit_fatal(sweep_res));
+                            break;
+                        }
+                        // A finished task frees no claim wakeup on its own
+                        // (it may have panicked without publishing), so reap
+                        // one here or the loop idles until the next event.
+                        // `join_next` on an empty set resolves `None`, and
+                        // the `Some(..)` pattern disables the branch then.
+                        Some(joined) = join_set.join_next() => reap_joined(joined),
                         () = next_wake(Some(&mut changes), readies_task) => {}
                         () = sleep_if_due(retry) => {}
                     }
@@ -309,6 +336,11 @@ impl Worker {
                     );
                     tokio::select! {
                         () = cancel.cancelled() => break,
+                        sweep_res = &mut sweep_handle => {
+                            sweep_consumed = true;
+                            fatal_err = Some(sweeper_exit_fatal(sweep_res));
+                            break;
+                        }
                         () = tokio::time::sleep(delay) => {}
                     }
                 }
@@ -359,22 +391,25 @@ impl Worker {
             }
         }
         // Signal the sweeper to stop and give it a bounded window to finish
-        // any in-flight maintenance transaction before aborting.
-        sweep_cancel.cancel();
-        tokio::select! {
-            res = &mut sweep_handle => {
-                if let Err(err) = res {
-                    // A cancelled join is expected (the sweeper was aborted
-                    // on shutdown); a panic is a bug and must not be silent.
-                    if err.is_panic() {
-                        error!(error = %err, "maintenance sweeper panicked");
+        // any in-flight maintenance transaction before aborting. Skipped
+        // when a loop `select!` arm already consumed the handle.
+        if !sweep_consumed {
+            sweep_cancel.cancel();
+            tokio::select! {
+                res = &mut sweep_handle => {
+                    if let Err(err) = res {
+                        // A cancelled join is expected (the sweeper was aborted
+                        // on shutdown); a panic is a bug and must not be silent.
+                        if err.is_panic() {
+                            error!(error = %err, "maintenance sweeper panicked");
+                        }
                     }
                 }
-            }
-            () = tokio::time::sleep(Duration::from_secs(5)) => {
-                warn!("sweep drain deadline expired; aborting maintenance sweeper");
-                sweep_handle.abort();
-                drop(sweep_handle.await);
+                () = tokio::time::sleep(Duration::from_secs(5)) => {
+                    warn!("sweep drain deadline expired; aborting maintenance sweeper");
+                    sweep_handle.abort();
+                    drop(sweep_handle.await);
+                }
             }
         }
         if let Some(err) = fatal_err.or(drain_err) {
@@ -427,6 +462,30 @@ impl Worker {
 
         dispatch::execute_claimed_task(&self.deps, claimed, cancel).await?;
         Ok(true)
+    }
+}
+
+/// Reaps one finished task, isolating panics/aborts per task.
+fn reap_joined(joined: Result<Result<(), StoreError>, tokio::task::JoinError>) {
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => error!(error = %err, "worker task returned store error"),
+        Err(join_err) => record_task_join_error(&join_err),
+    }
+}
+
+/// Builds the fatal error for a sweeper that ended on its own, plus the
+/// log line naming how it ended.
+fn sweeper_exit_fatal(result: Result<(), tokio::task::JoinError>) -> StoreError {
+    let detail = match result {
+        Ok(()) => "completed without cancellation".to_owned(),
+        Err(err) if err.is_panic() => format!("panicked: {err}"),
+        Err(err) => format!("aborted: {err}"),
+    };
+    error!(detail = %detail, "maintenance sweeper exited unexpectedly");
+    StoreError::Backend {
+        message: format!("maintenance sweeper exited unexpectedly: {detail}"),
+        source: None,
     }
 }
 

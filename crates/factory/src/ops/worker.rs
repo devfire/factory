@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::trace_export::{TraceExport, TraceExportOptions};
-use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener};
+use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener, supervise};
 use crate::WorkerArgs;
 use crate::sandbox_args::SandboxPolicy;
 
@@ -316,24 +316,39 @@ pub(crate) async fn run_worker(
         store.clone(),
         events.clone(),
     )?;
+    let listener_done = events.listener_done();
     let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, sandbox, events)?;
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(worker_id = %wid, "starting factory worker");
     let mut run_fut = Box::pin(worker.run_until_cancelled(cancel.clone()));
-    let res = tokio::select! {
-        r = &mut run_fut => r.context("worker loop failed"),
-        () = cancel.cancelled() => tokio::time::timeout(
-            drain_timeout + Duration::from_secs(10),
-            run_fut,
-        )
-        .await
-        .context("worker drain deadline expired")?
-        .context("worker loop failed during drain"),
+    let main_cancel = cancel.clone();
+    let main = async move {
+        tokio::select! {
+            r = &mut run_fut => r.context("worker loop failed"),
+            () = main_cancel.cancelled() => tokio::time::timeout(
+                drain_timeout + Duration::from_secs(10),
+                run_fut,
+            )
+            .await
+            .context("worker drain deadline expired")?
+            .context("worker loop failed during drain"),
+        }
     };
+    let mut no_loops: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let (res, failed) = supervise(
+        main,
+        &mut no_loops,
+        &cancel,
+        &[listener_done, trace_export.done_token()],
+    )
+    .await;
     trace_export.stop().await;
     metrics_server.shutdown().await;
     res?;
+    if failed {
+        anyhow::bail!("background task exited unexpectedly; shutting down for supervisor restart");
+    }
     info!("worker drained cleanly");
     Ok(())
 }

@@ -33,7 +33,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener};
+use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener, supervise};
 use crate::ServeArgs;
 
 /// Placeholder provider used when GitHub OAuth is not configured but local
@@ -586,33 +586,21 @@ pub(crate) async fn run_serve(
     let metrics_server = srv.metrics.start(srv.store, srv.clock)?;
     info!(%bind, "starting factory control-plane HTTP API & Web UI server");
     let drain_timeout = srv.drain_timeout;
-    let mut served_fut = Box::pin(serve_with_graceful_shutdown(
+    let served_fut = Box::pin(serve_with_graceful_shutdown(
         srv.listener,
         srv.router,
         srv.draining,
         drain_timeout,
         srv.cancel.clone(),
     ));
-    let mut bg_loop_failed = false;
-    let served = tokio::select! {
-        served = &mut served_fut => served,
-        res = bg_loops.join_next() => {
-            // A background loop ending while we are still serving is a fatal
-            // fault: schedules/status/dispatch would silently stop while
-            // /readyz stays green. Cancel (flips readiness, drains HTTP)
-            // and exit non-zero so the supervisor restarts the process.
-            if !srv.cancel.is_cancelled() {
-                bg_loop_failed = true;
-                match res {
-                    Some(Err(err)) => error!(error = %err, "control-plane background loop panicked; shutting down"),
-                    Some(Ok(())) => error!("control-plane background loop exited unexpectedly; shutting down"),
-                    None => {}
-                }
-                srv.cancel.cancel();
-            }
-            served_fut.await
-        }
+    let listener_done = srv.event_bus.listener_done();
+    let main = async move {
+        served_fut
+            .await
+            .context("control-plane HTTP server exited with error")
     };
+    let (served, bg_loop_failed) =
+        supervise(main, &mut bg_loops, &srv.cancel, &[listener_done]).await;
     srv.cancel.cancel();
     // Bounded join: background loops check cancellation between items, but
     // shutdown must never wait forever for one stuck loop.
@@ -636,7 +624,7 @@ pub(crate) async fn run_serve(
             "control-plane background loop exited unexpectedly; shutting down for supervisor restart"
         );
     }
-    served.context("control-plane HTTP server exited with error")
+    served
 }
 
 #[cfg(test)]

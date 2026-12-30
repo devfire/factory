@@ -26,6 +26,7 @@ pub(super) struct TraceExportOptions {
 /// The running export loop.
 pub(super) struct TraceExport {
     cancel: CancellationToken,
+    done: CancellationToken,
     task: JoinHandle<()>,
 }
 
@@ -62,8 +63,21 @@ impl TraceExport {
         let export_loop = TraceExportLoop::new(store, Arc::new(exporter), events);
         let cancel = CancellationToken::new();
         let token = cancel.clone();
-        let task = tokio::spawn(async move { export_loop.run_until_cancelled(token).await });
-        Ok(Self { cancel, task })
+        let done = CancellationToken::new();
+        let task = tokio::spawn({
+            let done = done.clone();
+            async move {
+                export_loop.run_until_cancelled(token).await;
+                done.cancel();
+            }
+        });
+        Ok(Self { cancel, done, task })
+    }
+
+    /// Token cancelled when the export task exits for any reason, so
+    /// supervisors can restart the process on an unexpected exit.
+    pub(super) fn done_token(&self) -> CancellationToken {
+        self.done.clone()
     }
 
     pub(super) async fn stop(mut self) {

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -159,6 +160,16 @@ pub async fn sleep_if_due(delay: Option<Duration>) {
 /// Port for subscribing to real-time domain change notifications.
 pub trait EventBus: Send + Sync + 'static {
     fn subscribe(&self) -> ChangeSubscription;
+
+    /// Token cancelled when the bus's underlying listener task ends, for
+    /// any reason (including a panic). Process supervisors select on this
+    /// and shut down non-zero when it fires before their own cancellation:
+    /// a dead listener otherwise keeps the broadcast sender open, so
+    /// subscribers never observe the bus closing. Buses with no such task
+    /// (the in-process test bus) return a token that never cancels.
+    fn listener_done(&self) -> CancellationToken {
+        CancellationToken::new()
+    }
 }
 
 /// In-process fan-out [`EventBus`] backed by a bounded `tokio::sync::broadcast`

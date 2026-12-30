@@ -20,6 +20,7 @@ const SUCCEED_YAML: &str =
 enum ClaimStep {
     TransientErr,
     Task { panic_on_complete: bool },
+    Empty,
     CancelAndEmpty,
 }
 
@@ -36,6 +37,7 @@ struct FlakyStore {
     state_name: String,
     cancel: CancellationToken,
     now: DateTime<Utc>,
+    panic_on_sweep: bool,
 }
 
 impl FlakyStore {
@@ -53,6 +55,7 @@ impl FlakyStore {
             state_name: "Done".to_owned(),
             cancel,
             now,
+            panic_on_sweep: false,
         }
     }
 
@@ -79,6 +82,13 @@ impl StubRunWorkerStore for FlakyStore {
         Ok(None)
     }
 
+    async fn next_maintenance_due(
+        &self,
+        _: DateTime<Utc>,
+    ) -> Result<Option<Duration>, RunStoreError> {
+        Ok(None)
+    }
+
     async fn claim_next_task(
         &self,
         worker_id: &WorkerId,
@@ -95,6 +105,7 @@ impl StubRunWorkerStore for FlakyStore {
             Some(ClaimStep::Task { panic_on_complete }) => {
                 Ok(Some(self.make_claimed(worker_id, panic_on_complete)))
             }
+            Some(ClaimStep::Empty) => Ok(None),
             Some(ClaimStep::CancelAndEmpty) | None => {
                 self.cancel.cancel();
                 Ok(None)
@@ -123,6 +134,7 @@ impl StubRunWorkerStore for FlakyStore {
         _now: DateTime<Utc>,
         _batch_limit: u32,
     ) -> Result<SweepReport, RunStoreError> {
+        assert!(!self.panic_on_sweep, "simulated sweeper panic");
         Ok(SweepReport::default())
     }
 
@@ -234,8 +246,10 @@ fn test_worker(
     harness: Arc<dyn HarnessRunner>,
     max_claim_attempts: u32,
     now: DateTime<Utc>,
+    max_concurrent_tasks: NonZeroUsize,
 ) -> Worker {
     let mut cfg = WorkerConfig::default_for(WorkerId::parse("w-test").unwrap());
+    cfg.max_concurrent_tasks = max_concurrent_tasks;
     cfg.drain_timeout = Duration::from_millis(50);
     cfg.claim_retry_policy = RetryPolicy {
         max_attempts: max_claim_attempts,
@@ -272,7 +286,13 @@ async fn worker_survives_transient_claim_errors_and_panicking_task_then_drains()
         cancel.clone(),
         now,
     ));
-    let worker = test_worker(Arc::clone(&store), Arc::new(StubHarness), 3, now);
+    let worker = test_worker(
+        Arc::clone(&store),
+        Arc::new(StubHarness),
+        3,
+        now,
+        NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+    );
 
     worker.run_until_cancelled(cancel).await.unwrap();
 
@@ -299,7 +319,13 @@ async fn shutdown_cancelled_task_is_requeued_not_failed() {
     inner.workflow_yaml = TASK_YAML.to_owned();
     inner.state_name = "Work".to_owned();
     let store = Arc::new(inner);
-    let worker = test_worker(Arc::clone(&store), Arc::new(AwaitCancelHarness), 3, now);
+    let worker = test_worker(
+        Arc::clone(&store),
+        Arc::new(AwaitCancelHarness),
+        3,
+        now,
+        NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+    );
 
     worker.run_until_cancelled(cancel).await.unwrap();
 
@@ -307,4 +333,65 @@ async fn shutdown_cancelled_task_is_requeued_not_failed() {
     assert_eq!(store.retries_scheduled.load(Ordering::SeqCst), 1);
     assert_eq!(*store.last_spend_micros.lock().unwrap(), 1_000_000);
     assert_eq!(store.tasks_failed.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_worker_reaps_panicking_task_without_a_wakeup() {
+    let now = Utc::now();
+    let cancel = CancellationToken::new();
+    let store = Arc::new(FlakyStore::new(
+        vec![
+            ClaimStep::Task {
+                panic_on_complete: true,
+            },
+            ClaimStep::Empty,
+            ClaimStep::CancelAndEmpty,
+        ],
+        cancel.clone(),
+        now,
+    ));
+    let worker = test_worker(
+        Arc::clone(&store),
+        Arc::new(StubHarness),
+        3,
+        now,
+        NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN),
+    );
+
+    let result = tokio::time::timeout(Duration::from_secs(5), worker.run_until_cancelled(cancel))
+        .await
+        .expect("idle worker should reap the panicking task and claim again");
+
+    result.unwrap();
+    assert_eq!(store.claim_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_sweeper_stops_worker_loop() {
+    let now = Utc::now();
+    let cancel = CancellationToken::new();
+    // `Empty` first: the loop must pend in its idle select (without
+    // cancelling) so the sweeper gets scheduled and panics before any
+    // cancellation can pre-empt it. A lone `CancelAndEmpty` cancels before
+    // the sweeper ever runs, and it then exits cleanly via its own token.
+    let mut store = FlakyStore::new(
+        vec![ClaimStep::Empty, ClaimStep::CancelAndEmpty],
+        cancel.clone(),
+        now,
+    );
+    store.panic_on_sweep = true;
+    let store = Arc::new(store);
+    let worker = test_worker(
+        Arc::clone(&store),
+        Arc::new(StubHarness),
+        3,
+        now,
+        NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+    );
+
+    let result = tokio::time::timeout(Duration::from_secs(5), worker.run_until_cancelled(cancel))
+        .await
+        .expect("panicking sweeper should stop the worker loop");
+
+    assert!(matches!(result, Err(StoreError::Backend { .. })));
 }

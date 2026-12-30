@@ -51,6 +51,9 @@ const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct PgEventBus {
     inner: BroadcastEventBus,
+    /// Cancelled when the listener or heartbeat task ends (see
+    /// [`EventBus::listener_done`]).
+    listener_done: CancellationToken,
 }
 
 impl PgEventBus {
@@ -85,23 +88,35 @@ impl PgEventBus {
 
         let inner = BroadcastEventBus::default();
         let fanout = inner.clone();
+        let listener_done = CancellationToken::new();
 
-        tokio::spawn(run_heartbeat_loop(
-            pool.clone(),
-            liveness.heartbeat,
-            cancel.clone(),
-        ));
+        let heartbeat_done = listener_done.clone();
+        let heartbeat_pool = pool.clone();
+        let heartbeat_cancel = cancel.clone();
+        tokio::spawn(async move {
+            run_heartbeat_loop(heartbeat_pool, liveness.heartbeat, heartbeat_cancel).await;
+            heartbeat_done.cancel();
+        });
+        let listener_task_done = listener_done.clone();
         tokio::spawn(async move {
             run_listener_loop(pool, listener, fanout, liveness.timeout, cancel).await;
+            listener_task_done.cancel();
         });
 
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self {
+            inner,
+            listener_done,
+        }))
     }
 }
 
 impl EventBus for PgEventBus {
     fn subscribe(&self) -> ChangeSubscription {
         self.inner.subscribe()
+    }
+
+    fn listener_done(&self) -> CancellationToken {
+        self.listener_done.clone()
     }
 }
 

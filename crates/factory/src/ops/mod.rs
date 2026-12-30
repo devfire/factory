@@ -2,6 +2,7 @@
 
 mod metrics;
 mod serve;
+mod supervise;
 mod trace_export;
 mod worker;
 
@@ -26,6 +27,7 @@ use worker::build_worker;
 
 pub(crate) use metrics::{ServeMetricsArgs, WorkerMetricsArgs};
 pub(crate) use serve::run_serve;
+use supervise::supervise;
 use trace_export::{TraceExport, TraceExportOptions};
 pub(crate) use worker::{parse_provider, run_worker};
 
@@ -149,6 +151,7 @@ pub(crate) async fn run_dev(
         srv.store.clone(),
         srv.event_bus.clone(),
     )?;
+    let listener_done = srv.event_bus.listener_done();
     let (worker, wid) = build_worker(
         worker_opts,
         srv.store,
@@ -193,9 +196,21 @@ pub(crate) async fn run_dev(
         res
     };
 
-    let (srv_res, wrk_res) = tokio::join!(srv_fut, wrk_fut);
+    let main = async move {
+        // `tokio::join!` awaits both futures to completion itself.
+        let (srv_res, wrk_res) = tokio::join!(srv_fut, wrk_fut);
+        srv_res?;
+        wrk_res?;
+        Ok(())
+    };
+    let (main_out, mut bg_loop_failed) = supervise(
+        main,
+        &mut bg_loops,
+        &srv.cancel,
+        &[trace_export.done_token(), listener_done],
+    )
+    .await;
     trace_export.stop().await;
-    let mut bg_loop_failed = false;
     let joined = tokio::time::timeout(worker_drain_timeout + Duration::from_secs(10), async {
         while let Some(res) = bg_loops.join_next().await {
             if let Err(err) = res {
@@ -209,11 +224,10 @@ pub(crate) async fn run_dev(
         tracing::error!("control-plane background loops did not stop within the drain deadline");
     }
     if bg_loop_failed {
-        anyhow::bail!("control-plane background loop panicked; shutting down");
+        anyhow::bail!("background task exited unexpectedly; shutting down for supervisor restart");
     }
     metrics_server.shutdown().await;
-    srv_res?;
-    wrk_res?;
+    main_out?;
     info!("factory dev drained cleanly");
     Ok(())
 }
