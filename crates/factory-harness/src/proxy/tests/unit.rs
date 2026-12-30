@@ -263,9 +263,14 @@ fn upstream_headers_force_identity_and_strip_bedrock_amz() {
     };
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("accept-encoding", "gzip".parse().expect("header"));
+    headers.insert("accept", "application/json".parse().expect("header"));
     headers.insert("x-amz-date", "20000101T000000Z".parse().expect("header"));
     headers.insert("x-amz-target", "evil".parse().expect("header"));
-    headers.insert("x-custom", "kept".parse().expect("header"));
+    headers.insert(
+        "x-goog-fieldmask",
+        "usageMetadata.promptTokenCount".parse().expect("header"),
+    );
+    headers.insert("x-custom", "stripped".parse().expect("header"));
     let upstream = upstream::build_upstream_headers(&headers, Provider::Bedrock, &config);
     assert_eq!(
         upstream
@@ -273,12 +278,16 @@ fn upstream_headers_force_identity_and_strip_bedrock_amz() {
             .and_then(|v| v.to_str().ok()),
         Some("identity")
     );
+    assert_eq!(
+        upstream
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
     assert!(!upstream.contains_key("x-amz-date"));
     assert!(!upstream.contains_key("x-amz-target"));
-    assert_eq!(
-        upstream.get("x-custom").and_then(|v| v.to_str().ok()),
-        Some("kept")
-    );
+    assert!(!upstream.contains_key("x-goog-fieldmask"));
+    assert!(!upstream.contains_key("x-custom"));
 }
 
 #[test]

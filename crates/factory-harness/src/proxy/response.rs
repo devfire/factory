@@ -229,6 +229,20 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
         .get("usageMetadata")
         .filter(|v| is_non_empty_object(v))
     {
+        // A response missing `candidatesTokenCount` (e.g. partial chunk or
+        // field-masked response) must never settle as final with 0 output.
+        let has_candidates_tokens = meta
+            .get("candidatesTokenCount")
+            .is_some_and(serde_json::Value::is_u64);
+        let finished = value
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|candidates| {
+                candidates.iter().any(|c| {
+                    c.get("finishReason")
+                        .is_some_and(serde_json::Value::is_string)
+                })
+            });
         return ResponseUsage {
             tokens: TokenUsage {
                 input_tokens: json_u64(meta.get("promptTokenCount")),
@@ -240,17 +254,7 @@ fn usage_from_json(value: &serde_json::Value) -> ResponseUsage {
             cache_write_1h_tokens: 0,
             reported_cost_micros: None,
             has_usage: true,
-            // Every streamed chunk counts so far; the one that finishes a
-            // candidate has the totals. A blocked prompt has no candidates.
-            is_final: value
-                .get("candidates")
-                .and_then(serde_json::Value::as_array)
-                .is_none_or(|candidates| {
-                    candidates.iter().any(|c| {
-                        c.get("finishReason")
-                            .is_some_and(serde_json::Value::is_string)
-                    })
-                }),
+            is_final: has_candidates_tokens && finished,
         };
     }
     let Some((usage, is_final)) = value
@@ -869,6 +873,24 @@ mod tests {
         assert_eq!(salvaged.tokens.output_tokens, 5);
         assert_eq!(salvaged.reported_cost_micros, None);
         assert!(!salvaged.is_final);
+    }
+
+    #[test]
+    fn google_usage_metadata_without_candidates_token_count_is_not_final() {
+        let masked = extract_response_usage(
+            br#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100}}"#,
+        );
+        assert!(masked.has_usage);
+        assert_eq!(masked.tokens.input_tokens, 100);
+        assert_eq!(masked.tokens.output_tokens, 0);
+        assert!(!masked.is_final);
+
+        let complete = extract_response_usage(
+            br#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":40}}"#,
+        );
+        assert!(complete.has_usage);
+        assert_eq!(complete.tokens.output_tokens, 40);
+        assert!(complete.is_final);
     }
 
     #[test]

@@ -1140,3 +1140,53 @@ async fn oversized_sse_line_fragment_usage_charges_at_least_request_estimate() {
     );
     assert!(!snap.cost_authoritative, "{snap:?}");
 }
+
+#[tokio::test]
+async fn google_usage_metadata_without_candidates_token_count_charges_output_estimate() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "candidates": [{ "finishReason": "STOP" }],
+            "usageMetadata": { "promptTokenCount": 100 }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::Google,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gemini-2.5-flash".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    // gemini-2.5-flash output is $2.50/MTok -> 10_000 maxOutputTokens = 25_000 micros.
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/google/v1beta/models/gemini-2.5-flash:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":10000}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap = guard.usage_snapshot();
+    assert!(!snap.cost_authoritative, "{snap:?}");
+    assert!(
+        snap.known_cost_usd.as_micros() >= 25_000,
+        "expected output estimate >= 25_000 micros, got {snap:?}"
+    );
+}

@@ -466,3 +466,65 @@ fn google_route_validates_model_segment_and_sse_alt() {
     assert!(!Provider::Google.route_allowed(&post, "v1beta/models/gemini-2.5-flash:delete", None));
     assert!(Provider::Google.route_allowed(&Method::GET, "v1beta/models", None));
 }
+
+#[tokio::test]
+async fn google_strips_field_selection_query_and_header_but_keeps_alt() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":50}}\n\n",
+        ))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let config = ProviderConfig {
+        provider: Provider::Google,
+        upstream_base: Url::parse(&upstream.uri()).expect("wiremock uri"),
+        api_key: SecretString::from(REAL_KEY),
+        bedrock: None,
+    };
+    let proxy = CredentialProxy::new().expect("proxy created");
+    let mut guard = proxy
+        .mint(
+            vec![config],
+            Some("gemini-2.5-flash".to_owned()),
+            CostUsd::from_usd_whole(5),
+            Vec::new(),
+            GrantLimits::default(),
+            Duration::from_secs(60),
+            "run/task".to_owned(),
+        )
+        .expect("mint");
+    let socket = serve_task_socket(&mut guard);
+
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/google/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&fields=candidates,usageMetadata.promptTokenCount&%66ields=x&$alt=json",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+        &[
+            ("x-goog-fieldmask", "candidates,usageMetadata.promptTokenCount"),
+            ("x-goog-api-client", "genai-js/1.0"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    let req = received.first().expect("one upstream request");
+    assert_eq!(req.url.query(), Some("alt=sse"));
+    assert!(
+        req.headers.get("x-goog-fieldmask").is_none(),
+        "x-goog-fieldmask must not reach upstream"
+    );
+    assert_eq!(
+        req.headers
+            .get("x-goog-api-client")
+            .and_then(|v| v.to_str().ok()),
+        Some("genai-js/1.0")
+    );
+}

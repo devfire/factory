@@ -43,26 +43,61 @@ fn decoded_query_key(raw: &str) -> String {
     String::from_utf8_lossy(&factory_core::percent_encoding::decode_rfc3986(raw)).into_owned()
 }
 
-/// Query string with every key parameter removed, case- and
-/// percent-encoding-insensitively (KEY= and %6bey= both strip), along with
-/// `$`-prefixed system parameters, which can override how Google reads the
-/// inspected body (`$ct`, `$httpMethod`).
-fn strip_api_key_query(query: Option<&str>) -> Option<String> {
+/// Whether a percent-decoded query parameter key is allowlisted for
+/// `provider`. Allowlisting prevents field-selection (`fields`) and
+/// system-parameter (`$ct`, `$httpMethod`, `key`) smuggling.
+fn is_allowed_query_key(provider: Provider, key: &str) -> bool {
+    match provider {
+        Provider::Google => key == "alt",
+        Provider::Anthropic | Provider::OpenAi | Provider::OpenRouter | Provider::Bedrock => false,
+    }
+}
+
+/// Filters the query string to only allowlisted parameters for `provider`,
+/// decoding each key before comparison so percent-encoded spellings cannot
+/// slip through.
+fn filter_query(provider: Provider, query: Option<&str>) -> Option<String> {
     let query = query?;
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
             let raw_key = pair.split('=').next().unwrap_or(pair);
             let key = decoded_query_key(raw_key);
-            !key.eq_ignore_ascii_case("key") && !key.starts_with('$')
+            is_allowed_query_key(provider, &key)
         })
         .collect();
     (!kept.is_empty()).then(|| kept.join("&"))
 }
 
-/// Builds upstream request headers: strips credential, hop-by-hop,
-/// `accept-encoding`, and `OpenAI` org/project headers, then injects the
-/// real provider credential.
+/// Whether a lowercased request header name is allowlisted for `provider`.
+/// Allowlisting stops sandbox-supplied headers such as `x-goog-fieldmask`,
+/// `openai-organization`, `openai-project`, `x-amz-*`, or credentials from
+/// ever reaching the upstream.
+fn is_allowed_request_header(provider: Provider, lower: &str) -> bool {
+    if matches!(
+        lower,
+        "accept"
+            | "content-type"
+            | "user-agent"
+            | "cache-control"
+            | "x-request-id"
+            | "idempotency-key"
+    ) {
+        return true;
+    }
+    match provider {
+        Provider::Anthropic => matches!(lower, "anthropic-version" | "anthropic-beta"),
+        Provider::OpenAi => lower == "openai-beta",
+        Provider::OpenRouter => matches!(lower, "http-referer" | "x-title"),
+        Provider::Google => lower == "x-goog-api-client",
+        Provider::Bedrock => false,
+    }
+}
+
+/// Builds upstream request headers: forwards only allowlisted headers (never
+/// credentials, hop-by-hop, `Connection`-listed, `accept-encoding`, or
+/// provider-specific modifiers like `x-goog-fieldmask`), then injects
+/// `Accept-Encoding: identity` and the real provider credential.
 pub(super) fn build_upstream_headers(
     headers: &HeaderMap,
     provider: Provider,
@@ -72,16 +107,10 @@ pub(super) fn build_upstream_headers(
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in headers {
         let lower = name.as_str();
-        if Provider::is_credential_header(lower)
+        if !is_allowed_request_header(provider, lower)
+            || Provider::is_credential_header(lower)
             || is_hop_by_hop_header(lower)
-            || lower == "accept-encoding"
             || connection_headers.iter().any(|listed| listed == lower)
-            || matches!(lower, "openai-organization" | "openai-project")
-            // Sandbox-supplied `x-amz-*` must never ride unsigned into a
-            // SigV4-signed Bedrock request: `sigv4_sign_headers` skips
-            // them all, so stripping here is the only thing keeping them
-            // out of the signed request.
-            || (provider == Provider::Bedrock && lower.starts_with("x-amz-"))
         {
             continue;
         }
@@ -151,7 +180,7 @@ pub(super) fn build_upstream_target(
 ) -> Result<(url::Url, HeaderMap), Response<Body>> {
     let mut url = config.upstream_base.clone();
     url.set_path(&format!("{}/{}", url.path().trim_end_matches('/'), rest));
-    url.set_query(strip_api_key_query(parts.uri.query()).as_deref());
+    url.set_query(filter_query(provider, parts.uri.query()).as_deref());
     let mut upstream_headers = build_upstream_headers(&parts.headers, provider, config);
     // Every POST route takes JSON; the upstream must read the body the way
     // the proxy's model and hosted-tool checks did.
