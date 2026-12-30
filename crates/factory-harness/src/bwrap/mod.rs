@@ -17,7 +17,10 @@ mod runner;
 mod seccomp;
 mod session;
 
-pub use config::{BubblewrapConfig, DEFAULT_MAX_CHECKOUT_BYTES};
+pub use config::{
+    BubblewrapConfig, DEFAULT_MAX_CHECKOUT_BYTES, DEFAULT_MAX_MIRROR_TOTAL_BYTES,
+    DEFAULT_MAX_MIRROR_TOTAL_BYTES_ALL_TENANTS, DEFAULT_MIRROR_MAX_AGE,
+};
 pub use hardening::SandboxHardening;
 pub use limits::SandboxLimits;
 pub use runner::BubblewrapRunner;

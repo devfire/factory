@@ -216,6 +216,22 @@ pub(crate) struct WorkerArgs {
     /// `FACTORY_MAX_CHECKOUT_BYTES`; default 10 GiB).
     #[arg(long, env = "FACTORY_MAX_CHECKOUT_BYTES")]
     pub max_checkout_bytes: Option<NonZeroU64>,
+    /// Largest total size of one tenant's git mirrors, in bytes (or
+    /// `FACTORY_MAX_MIRROR_TOTAL_BYTES`; default 64 GiB). Least recently
+    /// used unlocked mirrors are evicted beyond it.
+    #[arg(long, env = "FACTORY_MAX_MIRROR_TOTAL_BYTES")]
+    pub max_mirror_total_bytes: Option<NonZeroU64>,
+    /// Largest total size of all tenants' git mirrors on this worker, in
+    /// bytes (or `FACTORY_MAX_MIRROR_TOTAL_BYTES_ALL_TENANTS`; default
+    /// 256 GiB). Least recently used unlocked mirrors are evicted across
+    /// every tenant directory beyond it.
+    #[arg(long, env = "FACTORY_MAX_MIRROR_TOTAL_BYTES_ALL_TENANTS")]
+    pub max_mirror_total_bytes_all_tenants: Option<NonZeroU64>,
+    /// Evict git mirrors not used for longer than this many seconds (or
+    /// `FACTORY_MIRROR_MAX_AGE_SECS`; default 30 days), so mirrors of
+    /// deleted or idle tenants cannot pin disk forever.
+    #[arg(long, env = "FACTORY_MIRROR_MAX_AGE_SECS")]
+    pub mirror_max_age_secs: Option<NonZeroU64>,
     /// Comma-separated extra egress endpoints (host[:port], `*.suffix`
     /// wildcards allowed) sandboxed tasks may reach through the credential
     /// proxy, e.g. MCP server endpoints (or `FACTORY_EGRESS_ALLOWLIST`).

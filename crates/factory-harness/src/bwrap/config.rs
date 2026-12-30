@@ -12,6 +12,12 @@ pub const DEFAULT_MAX_CHECKOUT_BYTES: u64 = 10 << 30;
 /// Default [`BubblewrapConfig::max_mirror_total_bytes`].
 pub const DEFAULT_MAX_MIRROR_TOTAL_BYTES: u64 = 64 << 30;
 
+/// Default [`BubblewrapConfig::max_mirror_total_bytes_all_tenants`].
+pub const DEFAULT_MAX_MIRROR_TOTAL_BYTES_ALL_TENANTS: u64 = 256 << 30;
+
+/// Default [`BubblewrapConfig::mirror_max_age`]: 30 days.
+pub const DEFAULT_MIRROR_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(720);
+
 /// Configuration for the Bubblewrap (`bwrap`) sandbox harness.
 #[derive(Debug, Clone)]
 pub struct BubblewrapConfig {
@@ -63,6 +69,14 @@ pub struct BubblewrapConfig {
     /// Largest total size of one tenant's mirrors. Beyond it, the least
     /// recently used unlocked mirrors are evicted after a refresh.
     pub max_mirror_total_bytes: u64,
+    /// Largest total size of all tenants' mirrors on this worker. Beyond
+    /// it, the least recently used unlocked mirrors are evicted across
+    /// every tenant directory after any tenant's refresh. `0` disables.
+    pub max_mirror_total_bytes_all_tenants: u64,
+    /// Mirrors not used for longer than this are evicted regardless of
+    /// size totals, so mirrors of deleted or idle tenants cannot pin
+    /// disk forever.
+    pub mirror_max_age: std::time::Duration,
     /// Memory, process-count and CPU limits for each sandbox.
     pub resource_limits: SandboxLimits,
     /// Seccomp filter and nested user namespace lockdown for each sandbox.
@@ -91,6 +105,8 @@ impl Default for BubblewrapConfig {
             mirror_dir: None,
             max_checkout_bytes: DEFAULT_MAX_CHECKOUT_BYTES,
             max_mirror_total_bytes: DEFAULT_MAX_MIRROR_TOTAL_BYTES,
+            max_mirror_total_bytes_all_tenants: DEFAULT_MAX_MIRROR_TOTAL_BYTES_ALL_TENANTS,
+            mirror_max_age: DEFAULT_MIRROR_MAX_AGE,
             resource_limits: SandboxLimits::default(),
             hardening: SandboxHardening::default(),
         }

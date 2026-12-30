@@ -19,12 +19,18 @@ use factory_core::model::{HarnessCommand, HarnessRequest, OutputSink, TaskOutcom
 use factory_core::ports::HarnessRunner;
 use factory_core::trace::{GitOperation, TraceSink};
 use secrecy::{ExposeSecret as _, SecretString};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tempfile::tempdir;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// Recognisable prefix of a task scratch directory in `TMPDIR`, so a
+/// later worker can find and sweep leftovers from a killed worker (#530).
+pub(super) const SCRATCH_PREFIX: &str = "factory-scratch-";
+/// Lock file held for the whole life of a scratch directory.
+pub(super) const SCRATCH_LOCK_FILE: &str = ".factory-scratch.lock";
 
 /// Bubblewrap-based `HarnessRunner` executing `omp` YOLO and verification commands
 /// in unprivileged Linux namespaces with `--die-with-parent`.
@@ -43,6 +49,10 @@ pub struct BubblewrapRunner {
 impl BubblewrapRunner {
     #[must_use]
     pub fn new(config: BubblewrapConfig) -> Self {
+        // A previous worker may have been killed mid-task, leaving its
+        // (multi-GiB) scratch trees in TMPDIR. Sweep unlocked leftovers
+        // before this worker takes any task.
+        sweep_scratch_leftovers();
         let env_secret_values = Provider::ALL
             .iter()
             .filter_map(|p| std::env::var(p.env_var()).ok())
@@ -113,8 +123,10 @@ impl HarnessRunner for BubblewrapRunner {
         if Instant::now() >= deadline {
             return Err(HarnessError::new(HarnessErrorKind::Timeout));
         }
-        let scratch =
-            tempdir().map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))?;
+        let scratch = create_scratch()?;
+        // Hold the scratch lock for the whole task: a worker starting
+        // meanwhile sweeps only unlocked leftovers, so this tree is kept.
+        let _scratch_lock = lock_scratch(scratch.path())?;
         let layout = ScratchLayout::new(scratch.path());
         let result = self
             .execute_inner(req, &layout, deadline, cancel, &output, &trace)
@@ -268,6 +280,10 @@ impl BubblewrapRunner {
                             root,
                             tenant: req.tenant_id,
                             max_total_bytes: self.config.max_mirror_total_bytes,
+                            max_total_bytes_all_tenants: self
+                                .config
+                                .max_mirror_total_bytes_all_tenants,
+                            mirror_max_age: self.config.mirror_max_age,
                         }),
                     },
                 )
@@ -407,6 +423,75 @@ async fn prepare_sandbox_dirs_and_checkout(
     Ok(())
 }
 
+fn create_scratch() -> Result<tempfile::TempDir, HarnessError> {
+    tempfile::Builder::new()
+        .prefix(SCRATCH_PREFIX)
+        .tempdir()
+        .map_err(|e| ws_err(format!("failed to create scratch dir: {e}"), true))
+}
+
+/// Locks a freshly created scratch dir. The directory is new, so the
+/// lock cannot be contended; any failure is a workspace error.
+fn lock_scratch(path: &Path) -> Result<File, HarnessError> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.join(SCRATCH_LOCK_FILE))
+        .map_err(|e| ws_err(format!("failed to lock scratch dir: {e}"), true))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(error) => Err(ws_err(format!("failed to lock scratch dir: {error}"), true)),
+    }
+}
+
+/// Removes scratch leftovers in `TMPDIR` from a previous worker that was
+/// killed mid-task. A scratch dir whose lock is held by a live worker is
+/// kept; every other `factory-scratch-*` dir is deleted while holding
+/// its lock. Best effort: failures are logged, never propagated.
+pub fn sweep_scratch_leftovers() {
+    sweep_scratch_leftovers_in(&std::env::temp_dir());
+}
+
+fn sweep_scratch_leftovers_in(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir()
+            || !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(SCRATCH_PREFIX)
+        {
+            continue;
+        }
+        let lock = match File::options()
+            .truncate(false)
+            .write(true)
+            .open(path.join(SCRATCH_LOCK_FILE))
+        {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(error)) => {
+                    tracing::warn!(%error, path = %path.display(), "cannot lock scratch dir for sweep");
+                    continue;
+                }
+            },
+            // No lock file: no live worker created one, so this is a
+            // leftover (or a dir abandoned before its lock was created).
+            Err(_) => None,
+        };
+        // `_lock` is held across the delete.
+        let _lock = lock;
+        if let Err(error) = remove_tree_best_effort(&path) {
+            tracing::warn!(%error, path = %path.display(), "cannot sweep leftover scratch dir");
+        }
+    }
+}
+
 /// Delete a scratch dir, retrying once after making read-only dirs
 /// writable. A sandbox can leave directories without the write bit
 /// (e.g. Go's module cache), which a non-root worker cannot delete;
@@ -414,12 +499,24 @@ async fn prepare_sandbox_dirs_and_checkout(
 /// until the disk fills. Log what still cannot be removed.
 fn close_scratch(scratch: tempfile::TempDir) {
     let path = scratch.path().to_path_buf();
-    if scratch.close().is_err() {
-        make_dirs_writable(&path);
-        if let Err(error) = std::fs::remove_dir_all(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(path = %path.display(), %error, "failed to remove scratch dir");
+    if scratch.close().is_err()
+        && let Err(error) = remove_tree_best_effort(&path)
+    {
+        tracing::warn!(path = %path.display(), %error, "failed to remove scratch dir");
+    }
+}
+
+fn remove_tree_best_effort(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
+            make_dirs_writable(path);
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
         }
     }
 }
@@ -572,6 +669,41 @@ mod tests {
         let path = scratch.path().to_path_buf();
         super::close_scratch(scratch);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn sweep_removes_unlocked_leftover_scratch_and_keeps_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A leftover from a killed worker: prefixed dir, lock file present
+        // but not held by anyone.
+        let leftover = tmp.path().join("factory-scratch-leftover");
+        fs::create_dir_all(leftover.join("workspace")).unwrap();
+        fs::write(leftover.join("workspace/file"), "data").unwrap();
+        fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(leftover.join(super::SCRATCH_LOCK_FILE))
+            .unwrap();
+        // A scratch dir of a live worker: its lock is held.
+        let live = tmp.path().join("factory-scratch-live");
+        fs::create_dir_all(&live).unwrap();
+        let held = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(live.join(super::SCRATCH_LOCK_FILE))
+            .unwrap();
+        held.try_lock().unwrap();
+        // A non-scratch dir must be untouched.
+        let other = tmp.path().join("unrelated");
+        fs::create_dir_all(&other).unwrap();
+
+        super::sweep_scratch_leftovers_in(tmp.path());
+
+        assert!(!leftover.exists());
+        assert!(live.exists());
+        assert!(other.exists());
     }
 
     #[test]

@@ -171,6 +171,15 @@ pub(super) fn build_worker(
     if let Some(max) = opts.max_checkout_bytes {
         bwrap_cfg.max_checkout_bytes = max.get();
     }
+    if let Some(max) = opts.max_mirror_total_bytes {
+        bwrap_cfg.max_mirror_total_bytes = max.get();
+    }
+    if let Some(max) = opts.max_mirror_total_bytes_all_tenants {
+        bwrap_cfg.max_mirror_total_bytes_all_tenants = max.get();
+    }
+    if let Some(secs) = opts.mirror_max_age_secs {
+        bwrap_cfg.mirror_max_age = Duration::from_secs(secs.get());
+    }
     if let Some(toolchain_dir) = opts.toolchain_dir {
         bwrap_cfg.toolchain_dir = Some(toolchain_dir);
     }

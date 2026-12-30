@@ -30,6 +30,15 @@ pub struct MirrorSource<'a> {
     /// mirrors exceed it, the least recently used unlocked ones are
     /// evicted. `0` disables eviction.
     pub max_total_bytes: u64,
+    /// Largest total size of all tenants' mirrors on this worker. Once
+    /// exceeded, the least recently used unlocked mirrors are evicted
+    /// across every tenant directory, whichever tenant triggered the
+    /// sweep. `0` disables the worker-wide limit.
+    pub max_total_bytes_all_tenants: u64,
+    /// Mirrors not used for longer than this are evicted regardless of
+    /// size totals, so mirrors of deleted or idle tenants cannot pin
+    /// disk forever. `Duration::MAX` (or `0`) disables the age limit.
+    pub mirror_max_age: Duration,
 }
 
 /// What bounds one checkout, and where its objects come from.
@@ -85,8 +94,18 @@ where
         .map_err(|e| io_err(&e))
 }
 
-async fn remove_tree_async(path: PathBuf) -> Result<(), HarnessError> {
-    blocking(move || remove_tree(&path)).await
+/// Removes `path` while holding the mirror lock, with the lock moved into
+/// the blocking closure. If the caller is cancelled while the (possibly
+/// multi-GiB) delete runs on the blocking pool, the cloned lock handle
+/// keeps the mirror locked until the delete finishes instead of being
+/// released with the dropped future.
+async fn remove_tree_locked_async(path: PathBuf, lock: &File) -> Result<(), HarnessError> {
+    let lock_clone = lock.try_clone().map_err(|e| io_err(&e))?;
+    blocking(move || {
+        let _held = lock_clone;
+        remove_tree(&path)
+    })
+    .await
 }
 
 async fn ensure_dir_async(path: PathBuf) -> Result<(), HarnessError> {
@@ -138,63 +157,143 @@ fn last_used(mirror: &Path) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-/// Whether some worker currently holds the mirror's lock.
-fn is_locked(mirror: &Path) -> bool {
-    match File::options()
+/// Acquires the mirror's lock without blocking, returning the held file.
+/// `None` means the mirror is in use (or its lock cannot be opened) and
+/// must be kept. The returned file must be held for as long as the mirror
+/// is touched: dropping it releases the lock, so callers keep it alive
+/// across the whole delete.
+fn try_lock_held(mirror: &Path) -> Option<File> {
+    let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(mirror.with_extension("lock"))
-    {
-        Ok(file) => matches!(file.try_lock(), Err(TryLockError::WouldBlock)),
-        Err(_) => true,
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
     }
 }
 
-/// Removes least recently used unlocked mirrors until the tenant's total
-/// is within `max_total_bytes`. Best effort: failures are logged, never
-/// propagated, and a locked mirror is always kept.
-fn evict_excess(tenant_dir: &Path, max_total_bytes: u64) {
-    if max_total_bytes == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(tenant_dir) else {
+struct MirrorEntry {
+    tenant_dir: PathBuf,
+    path: PathBuf,
+    last_used: SystemTime,
+    size: u64,
+}
+
+/// Removes least recently used unlocked mirrors across **all** tenant
+/// directories under `root` until the per-tenant total is within
+/// `max_total_bytes`, the worker-wide total is within
+/// `max_total_bytes_all_tenants`, and no mirror is older than
+/// `mirror_max_age`. Best effort: failures are logged, never propagated,
+/// and a locked mirror is always kept. Eviction holds the mirror's lock
+/// (inside this blocking closure, so cancellation cannot release it
+/// mid-delete) and writes the dirty marker before deleting, so a kill
+/// mid-eviction leaves a marker that makes the next refresh recreate
+/// the mirror instead of reusing a half-deleted tree. Empty tenant
+/// directories left behind are removed.
+fn evict_excess(
+    root: &Path,
+    max_total_bytes: u64,
+    max_total_bytes_all_tenants: u64,
+    mirror_max_age: Duration,
+) {
+    let Ok(tenant_entries) = std::fs::read_dir(root) else {
         return;
     };
-    let mut mirrors: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
-    let mut total: u64 = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+    let mut mirrors: Vec<MirrorEntry> = Vec::new();
+    let mut tenant_dirs: Vec<PathBuf> = Vec::new();
+    let mut total_all: u64 = 0;
+    let mut totals: Vec<(PathBuf, u64)> = Vec::new();
+    for tenant_entry in tenant_entries.flatten() {
+        let tenant_dir = tenant_entry.path();
+        if !tenant_dir.is_dir() {
             continue;
         }
-        let size = dir_size_capped(&path, u64::MAX, u64::MAX).unwrap_or(0);
-        total = total.saturating_add(size);
-        mirrors.push((last_used(&path), path, size));
+        tenant_dirs.push(tenant_dir.clone());
+        let Ok(entries) = std::fs::read_dir(&tenant_dir) else {
+            continue;
+        };
+        let mut tenant_total: u64 = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let size = dir_size_capped(&path, u64::MAX, u64::MAX).unwrap_or(0);
+            tenant_total = tenant_total.saturating_add(size);
+            total_all = total_all.saturating_add(size);
+            mirrors.push(MirrorEntry {
+                tenant_dir: tenant_dir.clone(),
+                last_used: last_used(&path),
+                path,
+                size,
+            });
+        }
+        totals.push((tenant_dir, tenant_total));
     }
-    if total <= max_total_bytes {
+    let now = SystemTime::now();
+    let age_limited = !mirror_max_age.is_zero() && mirror_max_age != Duration::MAX;
+    let is_stale = |entry: &MirrorEntry| {
+        age_limited
+            && now
+                .duration_since(entry.last_used)
+                .is_ok_and(|age| age > mirror_max_age)
+    };
+    let over_limits = |total_all: u64, totals: &[(PathBuf, u64)]| {
+        (max_total_bytes_all_tenants != 0 && total_all > max_total_bytes_all_tenants)
+            || (max_total_bytes != 0 && totals.iter().any(|(_, total)| *total > max_total_bytes))
+    };
+    if !over_limits(total_all, &totals) && !mirrors.iter().any(&is_stale) {
         return;
     }
-    mirrors.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, path, size) in mirrors {
-        if total <= max_total_bytes {
+    mirrors.sort_by(|a, b| {
+        a.last_used
+            .cmp(&b.last_used)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    for entry in mirrors {
+        if !over_limits(total_all, &totals) && !is_stale(&entry) {
             break;
         }
-        if is_locked(&path) {
+        let Some(lock) = try_lock_held(&entry.path) else {
+            continue;
+        };
+        let dirty = entry.path.with_extension("dirty");
+        drop(std::fs::write(&dirty, []));
+        if let Err(error) = remove_tree(&entry.path) {
+            tracing::warn!(%error, mirror = %entry.path.display(), "cannot evict excess mirror");
             continue;
         }
-        if let Err(error) = remove_tree(&path) {
-            tracing::warn!(%error, mirror = %path.display(), "cannot evict excess mirror");
-        } else {
-            total = total.saturating_sub(size);
+        drop(std::fs::remove_file(&dirty));
+        total_all = total_all.saturating_sub(entry.size);
+        if let Some((_, total)) = totals.iter_mut().find(|(dir, _)| *dir == entry.tenant_dir) {
+            *total = total.saturating_sub(entry.size);
+        }
+        drop(lock);
+    }
+    for tenant_dir in tenant_dirs {
+        if std::fs::read_dir(&tenant_dir).is_ok_and(|mut entries| entries.next().is_none()) {
+            drop(std::fs::remove_dir(&tenant_dir));
         }
     }
 }
 
-async fn evict_excess_async(tenant_dir: PathBuf, max_total_bytes: u64) {
+async fn evict_excess_async(
+    root: PathBuf,
+    max_total_bytes: u64,
+    max_total_bytes_all_tenants: u64,
+    mirror_max_age: Duration,
+) {
     drop(
         blocking(move || {
-            evict_excess(&tenant_dir, max_total_bytes);
+            evict_excess(
+                &root,
+                max_total_bytes,
+                max_total_bytes_all_tenants,
+                mirror_max_age,
+            );
             Ok::<_, io::Error>(())
         })
         .await,
@@ -270,6 +369,10 @@ fn discard_mirror(error: &HarnessError) -> bool {
         || message.contains("corrupt")
         || message.contains("bad object")
         || message.contains("invalid object")
+        // A mirror missing its object store (e.g. a kill mid-eviction or
+        // mid-fetch left `HEAD` without `objects/`) is not a git
+        // repository to git; keeping it fails every later checkout.
+        || message.contains("not a git repository")
 }
 
 pub(super) async fn refresh(
@@ -301,14 +404,22 @@ pub(super) async fn refresh(
     // have left git lock files or partial packs: start over then.
     let dirty = path.with_extension("dirty");
     if path_exists_async(dirty.clone()).await {
-        remove_tree_async(path.clone()).await?;
+        remove_tree_locked_async(path.clone(), &lock).await?;
+    }
+    // A mirror with `HEAD` but no `objects/` is a half-deleted tree (a
+    // kill mid-eviction or mid-fetch, with no marker left behind): git
+    // reports it as "not a git repository" and every checkout fails.
+    // Recreate it up front so this checkout recovers in one attempt.
+    if path_exists_async(path.join("HEAD")).await && !path_exists_async(path.join("objects")).await
+    {
+        remove_tree_locked_async(path.clone(), &lock).await?;
     }
     // A mirror's object format is fixed at creation: one made for the
     // other algorithm cannot fetch this repository at all, so recreate it.
     if path_exists_async(path.join("HEAD")).await
         && mirror_format_async(path.clone()).await != format
     {
-        remove_tree_async(path.clone()).await?;
+        remove_tree_locked_async(path.clone(), &lock).await?;
     }
     write_marker_async(dirty.clone()).await?;
     let path_arg = path.to_string_lossy();
@@ -340,14 +451,20 @@ pub(super) async fn refresh(
     let fetched = capped(&trees, max_bytes, run_git_retrying(None, &fetch, remote)).await;
     if let Err(error) = fetched {
         if discard_mirror(&error) {
-            remove_tree_async(path.clone()).await?;
+            remove_tree_locked_async(path.clone(), &lock).await?;
         } else {
             clear_marker_async(dirty.clone(), true).await?;
         }
         return Err(error);
     }
     clear_marker_async(dirty.clone(), false).await?;
-    evict_excess_async(tenant_dir.clone(), source.max_total_bytes).await;
+    evict_excess_async(
+        source.root.to_path_buf(),
+        source.max_total_bytes,
+        source.max_total_bytes_all_tenants,
+        source.mirror_max_age,
+    )
+    .await;
     Ok(Mirror { path, _lock: lock })
 }
 
@@ -430,6 +547,8 @@ mod tests {
             root: &mirrors,
             tenant: uuid::Uuid::new_v4(),
             max_total_bytes: u64::MAX,
+            max_total_bytes_all_tenants: u64::MAX,
+            mirror_max_age: Duration::MAX,
         };
         let policy = CheckoutPolicy {
             deadline: Instant::now() + Duration::from_secs(60),
@@ -488,6 +607,8 @@ mod tests {
                 root: &mirrors,
                 tenant: uuid::Uuid::new_v4(),
                 max_total_bytes: u64::MAX,
+                max_total_bytes_all_tenants: u64::MAX,
+                mirror_max_age: Duration::MAX,
             }),
         };
         let dest = tmp.path().join("ws");
@@ -523,6 +644,8 @@ mod tests {
             root: &mirrors,
             tenant: uuid::Uuid::new_v4(),
             max_total_bytes: u64::MAX,
+            max_total_bytes_all_tenants: u64::MAX,
+            mirror_max_age: Duration::MAX,
         };
         let policy = CheckoutPolicy {
             deadline: Instant::now() + Duration::from_secs(60),
@@ -562,38 +685,152 @@ mod tests {
         assert_eq!(kept, 1);
     }
 
+    fn make_mirror(dir: &Path, name: &str, ago_secs: u64) {
+        use std::time::SystemTime;
+        let mirror = dir.join(format!("{name}.git"));
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::fs::write(mirror.join("blob"), vec![0u8; 4096]).unwrap();
+        let when = SystemTime::now() - Duration::from_secs(ago_secs);
+        std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{name}.lock")))
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
     #[test]
     fn eviction_removes_lru_unlocked_mirrors_and_keeps_locked() {
         use crate::bwrap::quota::dir_size_capped;
-        use std::time::SystemTime;
         let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("mirrors");
+        let tenant_dir = root.join("tenant");
         // Three mirrors of equal size; `a` is least recently used.
         for (name, ago) in [("a", 3600), ("b", 1800), ("c", 0)] {
-            let mirror = tmp.path().join(format!("{name}.git"));
-            std::fs::create_dir(&mirror).unwrap();
-            std::fs::write(mirror.join("blob"), vec![0u8; 4096]).unwrap();
-            let when = SystemTime::now() - Duration::from_secs(ago);
-            std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(tmp.path().join(format!("{name}.lock")))
-                .unwrap()
-                .set_modified(when)
-                .unwrap();
+            make_mirror(&tenant_dir, name, ago);
         }
         // `c` is in use: its lock is held, so eviction must keep it.
         let held = std::fs::File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(tmp.path().join("c.lock"))
+            .open(tenant_dir.join("c.lock"))
             .unwrap();
         held.try_lock().unwrap();
-        let one = dir_size_capped(&tmp.path().join("a.git"), u64::MAX, u64::MAX).unwrap();
-        super::evict_excess(tmp.path(), one);
-        assert!(!tmp.path().join("a.git").exists());
-        assert!(!tmp.path().join("b.git").exists());
-        assert!(tmp.path().join("c.git").exists());
+        let one = dir_size_capped(&tenant_dir.join("a.git"), u64::MAX, u64::MAX).unwrap();
+        super::evict_excess(&root, one, u64::MAX, Duration::MAX);
+        assert!(!tenant_dir.join("a.git").exists());
+        assert!(!tenant_dir.join("b.git").exists());
+        assert!(tenant_dir.join("c.git").exists());
+    }
+
+    #[test]
+    fn eviction_evicts_oldest_mirror_across_tenants_whichever_tenant_refreshes() {
+        use crate::bwrap::quota::dir_size_capped;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("mirrors");
+        let tenant_a = root.join("tenant-a");
+        let tenant_b = root.join("tenant-b");
+        // The oldest mirror belongs to tenant A; tenant B's mirror is new.
+        make_mirror(&tenant_a, "old", 3600);
+        make_mirror(&tenant_b, "new", 0);
+        let one = dir_size_capped(&tenant_a.join("old.git"), u64::MAX, u64::MAX).unwrap();
+        // Neither tenant is over its own limit (one mirror each), but the
+        // worker-wide total of two mirrors exceeds a one-mirror budget.
+        // The sweep is triggered by a refresh of either tenant and must
+        // evict the oldest mirror overall.
+        super::evict_excess(&root, u64::MAX, one, Duration::MAX);
+        assert!(!tenant_a.join("old.git").exists());
+        assert!(tenant_b.join("new.git").exists());
+    }
+
+    #[test]
+    fn eviction_removes_mirrors_older_than_max_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("mirrors");
+        let tenant_dir = root.join("tenant");
+        make_mirror(&tenant_dir, "stale", 7200);
+        make_mirror(&tenant_dir, "fresh", 0);
+        super::evict_excess(&root, u64::MAX, u64::MAX, Duration::from_secs(3600));
+        assert!(!tenant_dir.join("stale.git").exists());
+        assert!(tenant_dir.join("fresh.git").exists());
+    }
+
+    #[tokio::test]
+    async fn checkout_recovers_mirror_with_head_but_no_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let mirrors = tmp.path().join("mirrors");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "--quiet"]);
+        std::fs::write(src.join("file"), "one").unwrap();
+        git(&src, &["add", "file"]);
+        git(&src, &["commit", "--quiet", "-m", "one"]);
+        let sha = CommitSha::parse(&git(&src, &["rev-parse", "HEAD"])).unwrap();
+        let source = MirrorSource {
+            root: &mirrors,
+            tenant: uuid::Uuid::new_v4(),
+            max_total_bytes: u64::MAX,
+            max_total_bytes_all_tenants: u64::MAX,
+            mirror_max_age: Duration::MAX,
+        };
+        let policy = CheckoutPolicy {
+            deadline: Instant::now() + Duration::from_secs(60),
+            max_bytes: 1 << 20,
+            mirror: Some(source),
+        };
+        let url = src.to_str().unwrap();
+        checkout_revision(
+            url,
+            &sha,
+            None,
+            &tmp.path().join("ok"),
+            None,
+            &RemoteGuard::default(),
+            &policy,
+        )
+        .await
+        .unwrap();
+        // Simulate a kill mid-eviction: HEAD remains, objects/ is gone,
+        // and no dirty marker was left behind.
+        let tenant_dir = mirrors.join(source.tenant.to_string());
+        let mirror = std::fs::read_dir(&tenant_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        assert!(mirror.join("HEAD").exists());
+        std::fs::remove_dir_all(mirror.join("objects")).unwrap();
+        assert!(!mirror.with_extension("dirty").exists());
+        // The very next checkout must recover instead of failing with
+        // "not a git repository" forever.
+        let dest = tmp.path().join("recovered").join("ws");
+        checkout_revision(
+            url,
+            &sha,
+            None,
+            &dest,
+            None,
+            &RemoteGuard::default(),
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("file")).unwrap(), "one");
+    }
+
+    #[test]
+    fn discard_mirror_matches_not_a_git_repository() {
+        assert!(super::discard_mirror(&super::ws_err(
+            "fatal: not a git repository: '/x/y.git'",
+            false
+        )));
+        assert!(!super::discard_mirror(&super::ws_err(
+            "fatal: unable to connect to host",
+            false
+        )));
     }
 }
