@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 /// root value was offloaded (for example `structured_output: null` with the
 /// full JSON in a pending artifact) or exceeded the transition byte limit.
 /// Only the referenced leaves are carried, so a large sibling field does not
-/// block the Choice. A referenced field present in `source` that still
-/// cannot be carried within the limit is an error rather than a silent miss.
+/// block the Choice. A referenced field that was offloaded but cannot be read,
+/// or a non-null field whose projected value still exceeds the limit, is an
+/// error rather than a silent miss; a plain `null` value is treated as absent.
 pub(super) fn restore_choice_fields(
     choices: &[&ChoiceState],
     src: &serde_json::Map<String, serde_json::Value>,
@@ -40,7 +41,7 @@ pub(super) fn restore_choice_fields(
             src.get(root).filter(|v| !v.is_null()).cloned()
         };
         let Some(full) = full else {
-            if src.contains_key(root) {
+            if root == "structured_output" && has_offloaded_structured_output(src) {
                 return Err(RunStoreError::InvalidTransition {
                     reason: format!("field `{root}` exceeds the {max_bytes} byte transition limit"),
                 });
@@ -105,6 +106,12 @@ fn collect_condition_leaf_paths<'a>(condition: &'a ChoiceCondition, paths: &mut 
             }
         }
     }
+}
+
+#[must_use]
+fn has_offloaded_structured_output(src: &serde_json::Map<String, serde_json::Value>) -> bool {
+    src.get("structured_output_artifact")
+        .is_some_and(|v| !v.is_null())
 }
 
 #[must_use]

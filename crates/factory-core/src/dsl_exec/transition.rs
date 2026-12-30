@@ -827,4 +827,163 @@ mod tests {
             "Done"
         );
     }
+
+    #[tokio::test]
+    async fn null_structured_output_takes_choice_default() {
+        let yaml = "version: \"1\"\nname: null-choice\nstart_at: Decide\nstates:\n  Decide:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.structured_output.verdict\n            value: approved\n        next: Approved\n    default: Escalate\n  Approved:\n    type: succeed\n  Escalate:\n    type: succeed\n";
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        let action = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                now: Utc::now(),
+                next_target: Some("Decide"),
+                end: false,
+                output_json: serde_json::json!({
+                    "exit_code": 0,
+                    "structured_output": null,
+                }),
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap();
+
+        let NextRunAction::ScheduleTask { input_json, .. } = action else {
+            panic!("expected ScheduleTask for Decide");
+        };
+        assert!(input_json.get("structured_output").is_none());
+        let StateDef::Choice(choice) = workflow.states.get("Decide").unwrap() else {
+            panic!("Decide must be a Choice state");
+        };
+        assert_eq!(
+            factory_dsl::eval_choice("Decide", choice, &input_json).unwrap(),
+            "Escalate"
+        );
+    }
+
+    #[tokio::test]
+    async fn null_task_fields_match_is_present_false() {
+        let yaml = "version: \"1\"\nname: null-is-present\nstart_at: Decide\nstates:\n  Decide:\n    type: choice\n    choices:\n      - condition:\n          and:\n            - is_present:\n                variable: $.change_request_url\n                value: false\n            - is_present:\n                variable: $.structured_output\n                value: false\n        next: Absent\n    default: Present\n  Absent:\n    type: succeed\n  Present:\n    type: succeed\n";
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        let action = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                now: Utc::now(),
+                next_target: Some("Decide"),
+                end: false,
+                output_json: serde_json::json!({
+                    "exit_code": 0,
+                    "cost_usd": null,
+                    "structured_output": null,
+                    "output_revision_ref": null,
+                    "output_commit_sha": null,
+                    "change_request_url": null,
+                }),
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap();
+
+        let NextRunAction::ScheduleTask { input_json, .. } = action else {
+            panic!("expected ScheduleTask for Decide");
+        };
+        let StateDef::Choice(choice) = workflow.states.get("Decide").unwrap() else {
+            panic!("Decide must be a Choice state");
+        };
+        assert_eq!(
+            factory_dsl::eval_choice("Decide", choice, &input_json).unwrap(),
+            "Absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_offloaded_structured_output_returns_invalid_transition() {
+        let yaml = "version: \"1\"\nname: missing-offload\nstart_at: Decide\nstates:\n  Decide:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.structured_output.verdict\n            value: approved\n        next: Approved\n    default: Escalate\n  Approved:\n    type: succeed\n  Escalate:\n    type: succeed\n";
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        let err = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                now: Utc::now(),
+                next_target: Some("Decide"),
+                end: false,
+                output_json: serde_json::json!({
+                    "exit_code": 0,
+                    "structured_output": null,
+                    "structured_output_artifact": {
+                        "id": ArtifactId::new().to_string(),
+                        "logical_path": "logs/Review-task-structured-output.json",
+                    },
+                }),
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                RunStoreError::InvalidTransition { ref reason }
+                    if reason.contains("field `structured_output` exceeds the 16384 byte transition limit")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_non_null_choice_field_returns_invalid_transition() {
+        let yaml = "version: \"1\"\nname: oversized-leaf\nstart_at: Decide\nstates:\n  Decide:\n    type: choice\n    choices:\n      - condition:\n          string_equals:\n            variable: $.structured_output.verdict\n            value: approved\n        next: Approved\n    default: Escalate\n  Approved:\n    type: succeed\n  Escalate:\n    type: succeed\n";
+        let (workflow, _) = crate::dsl_exec::parse_workflow(yaml).unwrap();
+        let claimed = test_claimed_task(Utc::now());
+        let artifacts = EmptyArtifacts;
+
+        let err = resolve_next_action(
+            &workflow,
+            &artifacts,
+            &claimed,
+            NextTransitionInput {
+                now: Utc::now(),
+                next_target: Some("Decide"),
+                end: false,
+                output_json: serde_json::json!({
+                    "exit_code": 0,
+                    "structured_output": {
+                        "verdict": "x".repeat(17 * 1024),
+                    },
+                }),
+                use_output_revision: false,
+                pending_artifacts: &[],
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                RunStoreError::InvalidTransition { ref reason }
+                    if reason.contains("field `structured_output` exceeds the 16384 byte transition limit")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
 }
