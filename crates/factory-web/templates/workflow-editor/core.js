@@ -16,15 +16,44 @@
   };
   const svg = (tag, a = {}) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(a)) n.setAttribute(k, String(v)); return n; };
 
-  const init = JSON.parse($('workflow-initial-data')?.textContent || 'null');
+  const initText = $('workflow-initial-data')?.textContent || 'null';
+  const init = JSON.parse(initText);
   if (!init) return;
-  const draftKey = `factory:wf-draft:${init.draftScope || 'anon'}:${init.workflowId || (init.fromSnapshot ? `snapshot:${init.fromSnapshot}` : 'new')}`, isEdit = init.mode === 'edit';
+  // Integers above 2^53 lose precision in JavaScript numbers, so a visual
+  // edit would silently round them (e.g. a pass state's result). Detect
+  // them in the raw payload (and in the YAML text, where the same digits
+  // appear inside a string) before any parsing can hide them (#490).
+  function hasUnsafeInteger(text) {
+    if (!text) return false;
+    for (let i = 0; i < text.length;) {
+      const ch = text[i];
+      if (ch === '"' || ch === "'") {
+        const quote = ch; i++;
+        while (i < text.length && text[i] !== quote) { if (text[i] === '\\') i++; i++; }
+        i++; continue;
+      }
+      if (ch === '#') { while (i < text.length && text[i] !== '\n') i++; continue; }
+      if (ch === '-' || (ch >= '0' && ch <= '9')) {
+        let j = i; if (text[j] === '-') j++;
+        let digits = ''; while (j < text.length && text[j] >= '0' && text[j] <= '9') { digits += text[j]; j++; }
+        if (text[j] === '.' || text[j] === 'e' || text[j] === 'E') { while (j < text.length && /[0-9.eE+-]/.test(text[j])) j++; i = j; continue; }
+        if (digits && digits[0] !== '0' && BigInt(digits) > 9007199254740991n) return true;
+        i = Math.max(j, i + 1); continue;
+      }
+      i++;
+    }
+    return false;
+  }
+  const precisionLoss = hasUnsafeInteger(initText) || hasUnsafeInteger(init.yaml);
+  const draftKey = `factory:wf-draft:${init.draftScope || 'anon'}:${init.workflowId || (init.fromSnapshot ? `snapshot:${init.fromSnapshot}` : 'new')}`;
+  let isEdit = init.mode === 'edit';
   let csrf = init.csrfToken || '', draftWire = null, linkMenu = null, yamlTimer;
   const S = {
     mode: 'visual', yaml: init.yaml || '', def: init.def || { version: '1', name: init.name || '', start_at: '', states: {} },
     layout: init.layout || { nodes: {}, viewport: { x: 40, y: 40, zoom: 1 } }, description: init.description || '',
     selected: null, selEdge: null, visualDirty: false, layoutDirty: false, yamlDirty: false, regenNotice: false,
     validErr: '', conflict: '', netErr: '', authExpired: false, scopeErr: '', statusMsg: '', saving: false, pendingSave: false, undo: [], redo: [], idemKey: null,
+    precisionLoss,
   };
   S.layout.nodes ||= {}; S.layout.viewport ||= { x: 40, y: 40, zoom: 1 };
   // Layout keys must track the current state names: the server validates

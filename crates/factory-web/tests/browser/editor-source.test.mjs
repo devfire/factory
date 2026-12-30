@@ -199,3 +199,19 @@ test('#330 §4 typing in the YAML view cannot discard visual edits being convert
   assert.equal(await page.evaluate("document.getElementById('wfeYaml').readOnly"), false);
   assert.match(await page.evaluate(yaml), /State1/);
 });
+
+test('#490 integers above 2^53 disable visual editing instead of being rounded', async t => {
+  const def = {
+    version: '1', name: 'demo', start_at: 'P',
+    states: { P: { type: 'pass', result: { installation_id: 9007199254740992 }, next: 'Done' }, Done: { type: 'succeed' } },
+  };
+  const yamlText = '{"version":"1","name":"demo","start_at":"P","states":{"P":{"type":"pass","result":{"installation_id":9007199254740993},"next":"Done"},"Done":{"type":"succeed"}}}';
+  const { page } = await open(t, { def, yaml: yamlText });
+  await page.waitFor(`${banners}.includes('2^53')`);
+  assert.equal(await page.evaluate("document.getElementById('wfeCanvas').inert"), true);
+  assert.equal(await page.evaluate("document.getElementById('wfeInspector').inert"), true);
+  assert.equal(await page.evaluate("document.getElementById('btnAdd').inert"), true);
+  assert.match(await page.evaluate(yaml), /9007199254740993/);
+  await page.evaluate(click('btnAdd'));
+  assert.deepEqual(await page.evaluate(names), ['P', 'Done']);
+});

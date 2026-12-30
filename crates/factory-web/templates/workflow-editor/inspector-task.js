@@ -10,9 +10,14 @@
   function switchAction(st, kind) {
     const old = st.action, mem = actionMemory.get(st) || { shared: {}, kinds: {} };
     mem.kinds[old.kind] = old;
-    for (const f of SHARED_FIELDS[old.kind]) put(mem.shared, f, old[f]);
+    // omp_yolo has no network value of its own (it is always the default),
+    // so its absence must not erase the value remembered from other kinds.
+    for (const f of SHARED_FIELDS[old.kind]) { if (!(f === 'network' && old.kind === 'omp_yolo')) put(mem.shared, f, old[f]); }
     const next = clone(mem.kinds[kind] || ACTION_DEFAULTS[kind]);
     for (const f of SHARED_FIELDS[kind]) put(next, f, mem.shared[f] === undefined ? undefined : clone(mem.shared[f]));
+    // The validator rejects network: disabled for omp_yolo (#489); dropping
+    // it lets the default (enabled) apply instead of carrying it over.
+    if (kind === 'omp_yolo') delete next.network;
     st.action = next; actionMemory.set(st, mem);
   }
 
@@ -101,7 +106,9 @@
       control('action.kind', 'Action', a.kind, kind => () => switchAction(st, kind), { type: 'select', options: Object.keys(ACTION_DEFAULTS).map(k => [k, k]) }),
       ...specific,
       ...(harness ? [choiceControl(a, 'workspace', 'Workspace', 'read_only', ['read_only', 'writable_worktree'])] : []),
-      choiceControl(a, 'network', 'Network', a.kind === 'command' ? 'disabled' : 'enabled', ['disabled', 'enabled']),
+      // omp_yolo requires network: enabled, so the control is not offered
+      // for it at all (#489).
+      ...(a.kind === 'omp_yolo' ? [] : [choiceControl(a, 'network', 'Network', a.kind === 'command' ? 'disabled' : 'enabled', ['disabled', 'enabled'])]),
       ...(harness ? [
         pathList(a, 'inputs', 'Inputs'), pathList(a, 'outputs', 'Outputs'),
         a.kind === 'omp_yolo' && flag(a, 'require_approval_binding', 'Require approval binding'),

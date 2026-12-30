@@ -243,3 +243,20 @@ test('every wire runs from its output port to the target input port', async t =>
   assert.equal(wires.length, 4);
   for (const w of wires) assert.ok(w.start && w.end, JSON.stringify(w));
 });
+
+test('#487 a drag keeps following the pointer when the canvas re-renders mid-drag', async t => {
+  const page = await open(t);
+  await page.evaluate(`q('#btnAdd').click()`);
+  // Hold the new card and let the 250ms syncAstToYaml re-render replace it.
+  const start = await page.evaluate(`center(card('State1'))`);
+  const beforeLeft = await page.evaluate(`card('State1').style.left`);
+  await page.evaluate(`fire(card('State1'), 'pointerdown', center(card('State1')))`);
+  await page.evaluate(`new Promise(r => setTimeout(r, 400))`);
+  const to = { x: start.x + 120, y: start.y + 40 };
+  await page.evaluate(`fire(window, 'pointermove', ${JSON.stringify(to)})`);
+  await page.evaluate(`fire(window, 'pointerup', ${JSON.stringify(to)})`);
+  const left = await page.evaluate(`card('State1').style.left`);
+  const storedLeft = await page.evaluate(`stored().layout.nodes.State1.x + 'px'`);
+  assert.equal(left, storedLeft);
+  assert.notEqual(left, beforeLeft);
+});

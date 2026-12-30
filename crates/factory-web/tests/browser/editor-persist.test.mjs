@@ -229,3 +229,46 @@ test('#396 re-signing into the same tenant resumes the save', async t => {
   await page.waitFor("!document.getElementById('btnSave')");
   assert.equal(saveCount(server), 2);
 });
+
+test('#488 typing YAML during a save does not make the next save conflict', async t => {
+  const { server, page } = await open(t, edit());
+  await click(page, 'btnAdd');
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const saveStarted = new Promise(resolve => { started = resolve; });
+  server.state.save = async () => { started(); await gate; return { status: 200, body: { workflow: { id: 'wf1' }, revision: { workflow_id: 'wf1', revision: 3, workflow_sha256: 'c' } } }; };
+  await click(page, 'btnSave');
+  await saveStarted;
+  assert.equal(await page.evaluate("document.getElementById('wfeYaml').readOnly"), true);
+  // Synthetic input while the gate is closed: the editor still records it,
+  // so the first save must adopt the new revision for the next one.
+  await type(page, 'wfeYaml', `${await value(page, 'wfeYaml')} `, 'input');
+  release();
+  await page.waitFor(`${byId('wfeBanners')}.textContent.includes('Saved, but newer edits are still unsaved')`);
+  assert.equal(server.state.requests.filter(r => r.path === '/ui/workflows/wf1/revisions').at(-1).body.expected_revision, 2);
+  await click(page, 'btnSave');
+  await page.waitFor("!document.getElementById('btnSave')");
+  const saves = server.state.requests.filter(r => r.path === '/ui/workflows/wf1/revisions');
+  assert.equal(saves.length, 2);
+  assert.equal(saves.at(-1).body.expected_revision, 3);
+});
+
+test('#488 a new workflow saved during edits saves its next revision, not a second create', async t => {
+  const { server, page } = await open(t);
+  await click(page, 'btnAdd');
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const saveStarted = new Promise(resolve => { started = resolve; });
+  server.state.save = async () => { started(); await gate; return { status: 200, body: { workflow: { id: 'wf-new', latest_revision: 1 }, revision: { workflow_id: 'wf-new', revision: 1, workflow_sha256: 'a' } } }; };
+  await click(page, 'btnSave');
+  await saveStarted;
+  await type(page, 'wfeYaml', `${await value(page, 'wfeYaml')} `, 'input');
+  release();
+  await page.waitFor(`${byId('wfeBanners')}.textContent.includes('Saved, but newer edits are still unsaved')`);
+  assert.equal(server.state.requests.filter(r => r.path === '/ui/workflows').length, 1);
+  await click(page, 'btnSave');
+  await page.waitFor("!document.getElementById('btnSave')");
+  const revisions = server.state.requests.filter(r => r.path === '/ui/workflows/wf-new/revisions');
+  assert.equal(revisions.length, 1);
+  assert.equal(revisions.at(-1).body.expected_revision, 1);
+});

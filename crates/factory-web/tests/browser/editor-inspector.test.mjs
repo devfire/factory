@@ -67,6 +67,7 @@ async function buildTask(ui, state) {
   await ui.set('action.kind', kind);
   if (action.skills) await ui.set('action.limit_skills', true);
   for (const [name, value] of Object.entries(action)) {
+    if (kind === 'omp_yolo' && name === 'network') continue; // no control for omp_yolo (#489); enabled is its default
     if (name === 'argv' || name === 'env') await ui.set(`action.${name}`, JSON.stringify(value));
     else if (Array.isArray(value)) await ui.set(`action.${name}`, value.join('\n'));
     else await ui.set(`action.${name}`, value);
@@ -104,7 +105,10 @@ test('#170: examples/plan-review-loop.yaml can be built in the inspector', async
     assert.ok(await page.evaluate("[...document.getElementById('wfeInspector').childNodes].every(n => n.nodeType === 1)"), `stray text in ${name}`);
     assert.deepEqual(await page.evaluate("[...document.querySelectorAll('#wfeInspector .wfe-error, #wfeInspector .wfe-warn')].map(n => n.textContent)"), [], name);
   }
-  assert.deepEqual(await ui.saved(), EXAMPLE);
+  // omp_yolo actions no longer carry an explicit network field (#489).
+  const expected = structuredClone(EXAMPLE);
+  for (const s of Object.values(expected.states)) if (s.action?.kind === 'omp_yolo') delete s.action.network;
+  assert.deepEqual(await ui.saved(), expected);
 });
 
 test('#170: skills, LLM pin and nested conditions are editable', async t => {
@@ -260,4 +264,15 @@ test('#173: selecting another state keeps what was still being typed', async t =
   const at = await ui.page.evaluate(`{ const r = document.querySelector('.wfe-node[data-name="Done"]').getBoundingClientRect(); ({ x: r.x + 20, y: r.y + 10 }) }`);
   for (const phase of ['mousePressed', 'mouseReleased']) await ui.page.cdp('Input.dispatchMouseEvent', { type: phase, ...at, button: 'left', clickCount: 1 });
   assert.deepEqual((await ui.saved()).states.Work.action.outputs, ['out.md']);
+});
+
+test('#489 switching a command step with network disabled to omp_yolo drops network', async t => {
+  const ui = await open(t, oneTask({ kind: 'command', argv: ['true'], network: 'disabled' }));
+  await ui.select('Work');
+  assert.equal(await ui.value('action.network'), 'disabled');
+  await ui.set('action.kind', 'omp_yolo');
+  assert.equal(await ui.page.evaluate(`${field('action.network')}`), null);
+  const saved = await ui.saved();
+  assert.equal(saved.states.Work.action.kind, 'omp_yolo');
+  assert.equal('network' in saved.states.Work.action, false);
 });

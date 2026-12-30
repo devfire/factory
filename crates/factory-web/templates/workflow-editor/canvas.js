@@ -153,10 +153,14 @@
           if (!moved && (Math.abs(cur.x - start.x) > 3 || Math.abs(cur.y - start.y) > 3)) { push(); moved = true; }
           if (!moved) return;
           const next = S.layout.nodes[name] = { x: Math.round(orig.x + cur.x - start.x), y: Math.round(orig.y + cur.y - start.y) };
-          card.style.left = `${next.x}px`; card.style.top = `${next.y}px`;
+          // renderCanvas() during a drag (e.g. syncAstToYaml, or selectState
+          // committing an inspector field) replaces every card, so look the
+          // card up by name instead of writing to the detached one (#487).
+          const live = cards.get(name);
+          if (live) { live.style.left = `${next.x}px`; live.style.top = `${next.y}px`; }
           renderEdges();
         };
-        const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up); if (moved) { S.layoutDirty = true; S.idemKey = null; saveDraft(); renderBanners(); } };
+        const up = () => { window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up); if (moved) { S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); } };
         window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
       });
       cards.set(name, card); nodesDiv.append(card);

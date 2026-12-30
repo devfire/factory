@@ -46,6 +46,7 @@
     // it the same free spot renderCanvas would, before recording `saved`, so
     // opening the workflow does not immediately read as unsaved (#330 §6).
     for (const [name, st] of Object.entries(S.def.states || {})) S.layout.nodes[name] ||= freeSpot(estimateHeight(st));
+    for (const st of Object.values(S.def.states || {})) if (st.action?.kind === 'omp_yolo') delete st.action.network;
     saved = content();
     try {
       const d = JSON.parse(sessionStorage.getItem(slot) || 'null');
@@ -53,8 +54,13 @@
       Object.assign(S, { yaml: d.yaml ?? S.yaml, def: d.def ?? S.def, layout: d.layout ?? S.layout, description: d.description ?? S.description,
         visualDirty: Boolean(d.visualDirty), layoutDirty: Boolean(d.layoutDirty), yamlDirty: Boolean(d.yamlDirty) });
       // Drafts saved by the old editor carry `workspace` on git_publish
-      // actions; the DSL rejects that field, so drop it on restore.
-      for (const st of Object.values(S.def.states || {})) if (st.action?.kind === 'git_publish') delete st.action.workspace;
+      // actions; the DSL rejects that field, so drop it on restore. The DSL
+      // also rejects network: disabled on omp_yolo (#489); the editor no
+      // longer offers that control, so drop it here too.
+      for (const st of Object.values(S.def.states || {})) {
+        if (st.action?.kind === 'git_publish') delete st.action.workspace;
+        if (st.action?.kind === 'omp_yolo') delete st.action.network;
+      }
       if (!isDirty()) return clearDraft();
       base = { revision: d.base_revision, sha256: d.base_sha256 };
       S.regenNotice = S.visualDirty; $('btnDiscard').hidden = false; $('wfeYaml').value = S.yaml; syncHeader();
@@ -71,8 +77,8 @@
 
   const syncUndo = () => { $('btnUndo').disabled = !S.undo.length; $('btnRedo').disabled = !S.redo.length; };
   const push = () => { S.undo.push(snap()); if (S.undo.length > 50) S.undo.shift(); S.redo = []; syncUndo(); };
-  const markVisual = fn => { if (S.yamlPending || S.saving) return; push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
-  const markLayout = fn => { if (S.yamlPending || S.saving) return; push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
+  const markVisual = fn => { if (S.yamlPending || S.saving || S.precisionLoss) return; push(); fn(); S.visualDirty = true; S.regenNotice = true; S.idemKey = null; saveDraft(); render(); };
+  const markLayout = fn => { if (S.yamlPending || S.saving || S.precisionLoss) return; push(); fn(); S.layoutDirty = true; S.idemKey = null; saveDraft(); renderCanvas(); renderBanners(); };
 
   async function saveWorkflow() {
     if (!canSave()) return;
@@ -99,6 +105,14 @@
     // dirty (and stay on the page) instead of silently discarding them (#330 §5).
     const unchanged = canon(content()) === canon(sent);
     if (unchanged) { S.visualDirty = S.layoutDirty = S.yamlDirty = false; S.idemKey = null; }
+    // Adopt the saved revision/sha/id so a follow-up save after edits made
+    // during the first one does not send a stale expected_revision (or
+    // re-POST a create) and fail with a false conflict (#488).
+    if (d.revision?.revision != null) { init.latestRevision = d.revision.revision; init.editingRevision = d.revision.revision; }
+    if (d.revision?.workflow_sha256) init.latestSha256 = d.revision.workflow_sha256;
+    if (d.workflow?.latest_revision != null) { init.latestRevision = d.workflow.latest_revision; init.editingRevision = d.workflow.latest_revision; }
+    if (!isEdit && d.workflow?.id) { init.workflowId = d.workflow.id; init.mode = 'edit'; isEdit = true; }
+    base = current();
     saved = sent; saveDraft();
     const id = isEdit ? init.workflowId : d.workflow?.id;
     if (id && unchanged) location.assign(`/ui/workflows/${id}`);

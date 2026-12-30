@@ -21,15 +21,22 @@
     if (S.importErr) b.append(el('div', { class: 'wfe-banner err', text: S.importErr }));
     if (S.validErr) b.append(el('div', { class: 'wfe-banner err wfe-problems', text: S.validErr }));
     if (S.yamlPending && S.mode === 'visual') b.append(el('div', { class: 'wfe-banner warn wfe-paused', text: 'The YAML has not been applied to the graph, so visual editing is paused. Fix it in the YAML view, or Undo.' }));
+    if (S.precisionLoss) b.append(el('div', { class: 'wfe-banner warn wfe-paused', text: 'This workflow contains integers larger than 2^53, which the visual editor would silently round. Visual editing is disabled; edit in the YAML view.' }));
     if (S.visualDirty && !S.yamlConverting && S.mode === 'yaml') b.append(el('div', { class: 'wfe-banner warn', text: 'Visual edits are not in the YAML yet.' }, el('button', { class: 'btn btn-primary', type: 'button', text: 'Retry', onClick: () => syncAstToYaml() })));
     $('wfStatusBadge').textContent = S.validErr ? 'Invalid' : !isEdit || isDirty() ? 'Unsaved' : 'Saved';
     $('btnSave').disabled = !canSave();
-    $('wfeCanvas').inert = $('wfeInspector').inert = S.yamlPending || S.saving;
+    $('wfeCanvas').inert = $('wfeInspector').inert = S.yamlPending || S.saving || S.precisionLoss;
     // Typing into the YAML before the visual edits are converted would make
-    // the old text authoritative and discard those edits (#330 §4).
-    $('wfeYaml').readOnly = Boolean(S.visualDirty && S.yamlConverting);
+    // the old text authoritative and discard those edits (#330 §4). While
+    // saving, typing would make the saved revision stale and the next save
+    // fail with a false conflict (#488); wfDesc has the same problem.
+    $('wfeYaml').readOnly = Boolean((S.visualDirty && S.yamlConverting) || S.saving);
+    $('wfDesc').readOnly = Boolean(isEdit || S.saving);
     // These edit the definition, which would leave the visible YAML behind.
-    for (const id of ['btnAdd', 'addKind', 'btnLayout', 'wfName', 'wfMaxOut']) $(id).inert = S.yamlPending || S.saving || S.mode === 'yaml';
+    for (const id of ['btnAdd', 'addKind', 'btnLayout', 'wfName', 'wfMaxOut']) $(id).inert = S.yamlPending || S.saving || S.precisionLoss || S.mode === 'yaml';
+    // The description is not in the YAML, so it stays editable in YAML mode,
+    // but not while saving or while visual editing is paused.
+    $('wfDesc').inert = S.yamlPending || S.saving || S.precisionLoss;
     scheduleCheck();
   }
 
