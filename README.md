@@ -211,6 +211,12 @@ export FACTORY_GITHUB_CLIENT_ID=...
 export FACTORY_GITHUB_CLIENT_SECRET=...
 export FACTORY_ALLOWED_GITHUB_USER_IDS=...   # gh api user --jq .id
 export OPENROUTER_API_KEY=...
+# to enroll LLM providers / connect MCP OAuth in the UI (not needed for
+# env-provided keys like OPENROUTER_API_KEY above): generate the HPKE
+# secret-sealing keys once and load them. Keep this file private — it
+# holds the worker's decryption key; do not commit it.
+(umask 077 && ./target/release/factory secret-keygen > secret-keys.env)
+set -a; . ./secret-keys.env; set +a
 # to push and open PRs: the GitHub App below
 export FACTORY_GITHUB_APP_ID=...
 export FACTORY_GITHUB_APP_SLUG=...
@@ -220,8 +226,11 @@ export FACTORY_GITHUB_APP_CLIENT_SECRET=...
 
 ./target/release/factory dev
 ```
-NOTE: you have to list the whole pem file in there. Like so:
-`printf 'FACTORY_GITHUB_APP_PRIVATE_KEY="%s"\n' "$(cat /path/to/your-app.private-key.pem)" >> .env`
+NOTE: instead of `FACTORY_GITHUB_APP_PRIVATE_KEY_FILE`, the key can be
+inlined as `FACTORY_GITHUB_APP_PRIVATE_KEY` set to the whole PEM file.
+Set only one of the two; setting both is refused at startup. (A `.env`
+file is read by Docker Compose only — the binary itself does not load
+one, so in this flow export the variable in your shell.)
 
 ## GitHub App
 
@@ -475,11 +484,12 @@ docker run --rm -v "$PWD:/work:ro" -w /work \
   stoplight/spectral:6.15.0@sha256:b3d5a530f83c4a72df69e682c5ac928bc9821b5ca3c42529e81d926c80fa50ab \
   lint api/openapi.yaml --ruleset api/spectral.yaml --fail-severity=warn
 
-# Check that tests produced every documented (operationId, status), and that
-# each response matched the document. Needs DATABASE_URL.
-export CONFORMANCE_DIR=$(mktemp -d)
-cargo test --workspace
-cargo test -p factory-api --test conformance_coverage -- --ignored
+# Check responses against the document: tests build routers with
+# `common::build_router`, which validates every response, and the
+# conformance sweep drives the documented refusals, storage failures,
+# overloads and timeouts. Needs DATABASE_URL (sqlx::test).
+export DATABASE_URL=postgres://factory:factory_dev_password@127.0.0.1:5432/factory
+cargo test -p factory-api --test conformance_sweep
 ```
 
 - A new operation or status needs a test that provokes it. Build test routers
