@@ -70,8 +70,8 @@ rules:
         notMatch: '/(^|\n)\s*#+\s*(Errors|Panics|Safety|Examples)\b|\[`|`\]|\bcrate::|\bSelf::/'
 
 overrides:
-  # The `done` event of the run stream: clients decode it, but an event stream
-  # body cannot reference its frames' schemas.
+  # SSE event payloads: clients decode them, but an event stream body cannot
+  # reference its frames' schemas.
   - files: ["**/openapi.yaml#/components/schemas/RunStreamDoneResponse"]
     rules:
       oas3-unused-component: off
@@ -79,5 +79,8 @@ overrides:
     rules:
       oas3-unused-component: off
   - files: ["**/openapi.yaml#/components/schemas/ProcessStreamDto"]
+    rules:
+      oas3-unused-component: off
+  - files: ["**/openapi.yaml#/components/schemas/WorkflowPageResponse"]
     rules:
       oas3-unused-component: off

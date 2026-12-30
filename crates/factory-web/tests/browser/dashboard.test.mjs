@@ -346,7 +346,9 @@ test('#395 a hidden tab releases its streams and resumes from the last sequence'
   server.send(OUTPUT, 'output', { seq: 3, stream: 'stdout', content: 'hi' });
   await page.waitFor(`${panel}.textContent.includes('hi')`);
 
-  await page.cdp('Emulation.setVisibilityState', { visibilityState: 'hidden' });
+  // Opening another foreground tab in the same window genuinely hides this tab.
+  const cover = await browser.newPage('about:blank');
+  t.after(() => cover.close());
   await page.waitFor('document.hidden');
   const deadline = Date.now() + 5000;
   while (server.subscribers(`/ui/runs/${FIRST}/events`) || server.subscribers(OUTPUT)) {
@@ -354,7 +356,8 @@ test('#395 a hidden tab releases its streams and resumes from the last sequence'
     await sleep(20);
   }
 
-  await page.cdp('Emulation.setVisibilityState', { visibilityState: 'visible' });
+  await page.activate();
+  await page.waitFor('!document.hidden');
   await subscribed(server, `/ui/runs/${FIRST}/events`);
   await subscribed(server, OUTPUT);
   assert.ok(server.requests.includes(`/ui/runs/${FIRST}/events?after_seq=5`),

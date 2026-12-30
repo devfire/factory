@@ -865,7 +865,7 @@
   }
 
   function watchRun(runId) {
-    if (!runId || (watchedRunId === runId && runSource?.readyState !== EventSource.CLOSED)) return;
+    if (!runId || (watchedRunId === runId && runSource && runSource.readyState !== EventSource.CLOSED)) return;
     runSource?.close();
     cancelRefresh();
     // Following another run again starts from its beginning; resuming the

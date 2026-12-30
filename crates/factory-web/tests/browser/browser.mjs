@@ -87,7 +87,8 @@ export async function launchBrowser() {
     await waitFor("document.readyState === 'complete'");
     // Raw DevTools commands, for real keyboard and mouse input.
     const cdp = (method, params) => send(method, params, sessionId);
-    return { evaluate, waitFor, cdp, close: () => send('Target.closeTarget', { targetId }) };
+    const activate = () => send('Target.activateTarget', { targetId });
+    return { evaluate, waitFor, cdp, activate, close: () => send('Target.closeTarget', { targetId }) };
   }
 
   async function close() {
