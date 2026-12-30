@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
+use factory_core::intake::MAX_RECENT_SCHEDULE_FIRINGS;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -116,11 +117,15 @@ pub async fn get_schedule(
     Extension(auth): Extension<AuthContext>,
     ApiPath(schedule_id): ApiPath<Uuid>,
 ) -> Result<Json<ScheduleResponse>, ApiError> {
-    let schedule = state
+    let id = ScheduleId::from_uuid(schedule_id);
+    let schedule = state.schedules().get(&auth, id).await?;
+    let firings = state
         .schedules()
-        .get(&auth, ScheduleId::from_uuid(schedule_id))
+        .list_firings(&auth, id, MAX_RECENT_SCHEDULE_FIRINGS)
         .await?;
-    Ok(Json(schedule.into()))
+    Ok(Json(
+        ScheduleResponse::from(schedule).with_recent_firings(firings),
+    ))
 }
 
 /// Update an schedule's settings (tenant admin only).

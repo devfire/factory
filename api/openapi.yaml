@@ -11303,6 +11303,39 @@ components:
           type: integer
           format: int64
           description: Sequence number of the last event delivered.
+    ScheduleFiringOutcomeDto:
+      type: string
+      description: Outcome recorded for a handled schedule occurrence.
+      enum:
+      - enqueued
+      - skipped_overlap
+      - skipped_misfire
+      - failed
+    ScheduleFiringResponse:
+      type: object
+      description: One recorded firing of a recurring schedule.
+      required:
+      - scheduled_for
+      - outcome
+      - fired_at
+      properties:
+        fired_at:
+          type: string
+          format: date-time
+        outcome:
+          $ref: "#/components/schemas/ScheduleFiringOutcomeDto"
+        reason:
+          type:
+          - string
+          - "null"
+        scheduled_for:
+          type: string
+          format: date-time
+        work_item_id:
+          type:
+          - string
+          - "null"
+          format: uuid
     ScheduleListResponse:
       type: object
       required:
@@ -11376,9 +11409,20 @@ components:
           $ref: "#/components/schemas/WorkPriorityDto"
         prompt:
           type: string
+        recent_firings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScheduleFiringResponse"
+          description: Most recent recorded firing outcomes for this schedule, newest first.
         repository_id:
           type: string
           format: uuid
+        retry_at:
+          type:
+          - string
+          - "null"
+          format: date-time
+          description: Next retry attempt for a failed due occurrence, when a retry is pending.
         target_ref:
           type: string
         updated_at:

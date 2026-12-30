@@ -16,9 +16,10 @@ pub use rules::{
     IntakeRule, IntakeRuleListCursor, IntakeRulePatch, NewIntakeRule, TriggerFilter, TriggerKind,
 };
 pub use schedule::{
-    DueSchedule, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES, MAX_SCHEDULES_PAGE,
-    MAX_SCHEDULES_PAGE_QUERY, MisfirePolicy, OverlapPolicy, SCHEDULE_MISFIRE_GRACE, Schedule,
-    ScheduleListCursor, SchedulePatch, ScheduleSpec, ScheduleStore,
+    DueSchedule, FireOutcome, MAX_CONSECUTIVE_SCHEDULE_FAILURES, MAX_RECENT_SCHEDULE_FIRINGS,
+    MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PAGE_QUERY, MisfirePolicy, OverlapPolicy,
+    SCHEDULE_MISFIRE_GRACE, Schedule, ScheduleFiring, ScheduleFiringOutcome, ScheduleListCursor,
+    SchedulePatch, ScheduleSpec, ScheduleStore,
 };
 pub use types::{
     ClaimedOutboxItem, DispatchCandidate, DispatchOutcome, EnqueueOutcome,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
 use factory_core::intake::{
-    Schedule, ScheduleListCursor, SchedulePatch, ScheduleSpec, ScheduleStore,
+    Schedule, ScheduleFiring, ScheduleListCursor, SchedulePatch, ScheduleSpec, ScheduleStore,
 };
 use factory_core::ports::Clock;
 
@@ -50,6 +50,15 @@ impl ScheduleService {
 
     pub async fn get(&self, auth: &AuthContext, id: ScheduleId) -> Result<Schedule, ApiError> {
         Ok(self.store.get_schedule(auth, id).await?)
+    }
+
+    pub async fn list_firings(
+        &self,
+        auth: &AuthContext,
+        id: ScheduleId,
+        limit: u32,
+    ) -> Result<Vec<ScheduleFiring>, ApiError> {
+        Ok(self.store.list_schedule_firings(auth, id, limit).await?)
     }
 
     pub async fn update(

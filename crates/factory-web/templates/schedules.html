@@ -23,7 +23,7 @@
                 <td><a class="run-id-link" href="/ui/workflows/{{ s.workflow_id }}">{{ s.workflow_name }}</a></td>
                 <td class="font-mono">{{ s.cron_expr }}</td>
                 <td>{% if s.enabled %}enabled{% else %}disabled{% endif %}</td>
-                <td class="created-cell">{% if s.enabled %}{{ s.next_fire }}{% else %}—{% endif %}</td>
+                <td class="created-cell">{% if s.enabled %}{% if let Some(retry) = s.retry_at %}retry {{ retry }}{% else %}{{ s.next_fire }}{% endif %}{% else %}—{% endif %}</td>
                 <td class="created-cell">{% if let Some(last) = s.last_fired %}{{ last }}{% else %}—{% endif %}</td>
                 <td>
                   {% if is_admin %}

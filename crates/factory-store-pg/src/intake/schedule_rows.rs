@@ -1,9 +1,12 @@
-//! Row decoding for `schedules`.
+//! Row decoding for `schedules` and `schedule_firings`.
 
 use chrono::{DateTime, Utc};
 use factory_core::error::SharedStoreError;
-use factory_core::ids::{RepositoryId, ScheduleId, WorkflowId};
-use factory_core::intake::{MisfirePolicy, OverlapPolicy, Schedule, ScheduleSpec, WorkPriority};
+use factory_core::ids::{RepositoryId, ScheduleId, WorkItemId, WorkflowId};
+use factory_core::intake::{
+    MisfirePolicy, OverlapPolicy, Schedule, ScheduleFiring, ScheduleFiringOutcome, ScheduleSpec,
+    WorkPriority,
+};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -89,6 +92,39 @@ impl ScheduleRow {
             last_error: self.last_error,
             created_at: self.created_at,
             updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(FromRow)]
+pub(super) struct ScheduleFiringRow {
+    schedule_id: Uuid,
+    scheduled_for: DateTime<Utc>,
+    work_item_id: Option<Uuid>,
+    outcome: String,
+    reason: Option<String>,
+    fired_at: DateTime<Utc>,
+}
+
+pub(super) const SCHEDULE_FIRING_COLUMNS: &str =
+    "schedule_id, scheduled_for, work_item_id, outcome, reason, fired_at";
+
+impl ScheduleFiringRow {
+    pub(super) fn into_domain(self) -> Result<ScheduleFiring, SharedStoreError> {
+        let outcome = ScheduleFiringOutcome::parse(&self.outcome).ok_or_else(|| {
+            SharedStoreError::Decode {
+                entity: "schedule_firing",
+                message: format!("unknown outcome {:?}", self.outcome),
+                source: None,
+            }
+        })?;
+        Ok(ScheduleFiring {
+            schedule_id: ScheduleId::from_uuid(self.schedule_id),
+            scheduled_for: self.scheduled_for,
+            work_item_id: self.work_item_id.map(WorkItemId::from_uuid),
+            outcome,
+            reason: self.reason,
+            fired_at: self.fired_at,
         })
     }
 }

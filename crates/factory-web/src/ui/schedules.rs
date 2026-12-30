@@ -30,6 +30,7 @@ struct ScheduleRowView {
     cron_expr: String,
     enabled: bool,
     next_fire: String,
+    retry_at: Option<String>,
     last_fired: Option<String>,
     last_error: Option<String>,
 }
@@ -59,6 +60,7 @@ impl ScheduleRowView {
             cron_expr: schedule.spec.cron_expr,
             enabled: schedule.spec.enabled,
             next_fire: fmt_ts(schedule.next_fire_at),
+            retry_at: schedule.retry_at.map(fmt_ts),
             last_fired: schedule.last_fired_at.map(fmt_ts),
             last_error: schedule.last_error,
         }

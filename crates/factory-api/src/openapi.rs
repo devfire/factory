@@ -61,8 +61,8 @@ use crate::dto::{
     WorkItemStatusDto, WorkPriorityDto, WorkSourceKindDto,
 };
 use crate::dto::{
-    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, ScheduleListResponse,
-    ScheduleResponse, UpdateScheduleRequest,
+    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, ScheduleFiringOutcomeDto,
+    ScheduleFiringResponse, ScheduleListResponse, ScheduleResponse, UpdateScheduleRequest,
 };
 use crate::dto::{
     DeviceCodeResponse, DeviceErrorCode, DeviceErrorResponse, DeviceTokenRequest,
@@ -537,6 +537,8 @@ fn add_retry_after(response: &mut Response, description: &str) {
         WebhookAckResponse,
         OverlapPolicyDto,
         MisfirePolicyDto,
+        ScheduleFiringOutcomeDto,
+        ScheduleFiringResponse,
         CreateScheduleRequest,
         UpdateScheduleRequest,
         ScheduleResponse,

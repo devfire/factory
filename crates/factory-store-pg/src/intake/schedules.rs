@@ -9,16 +9,18 @@ use factory_core::error::IntakeStoreError;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{RepositoryId, ScheduleId};
 use factory_core::intake::{
-    CronSchedule, DueSchedule, FireOutcome, MAX_SCHEDULES_PAGE, MAX_SCHEDULES_PAGE_QUERY,
-    MAX_SCHEDULES_PER_TENANT, Schedule, ScheduleListCursor, SchedulePatch, ScheduleSpec,
-    ScheduleStore, validate_work_item_run_inputs,
+    CronSchedule, DueSchedule, FireOutcome, MAX_RECENT_SCHEDULE_FIRINGS, MAX_SCHEDULES_PAGE,
+    MAX_SCHEDULES_PAGE_QUERY, MAX_SCHEDULES_PER_TENANT, Schedule, ScheduleFiring,
+    ScheduleListCursor, SchedulePatch, ScheduleSpec, ScheduleStore, validate_work_item_run_inputs,
 };
 use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{encode_json, is_unique_violation, map_sqlx_err};
 use crate::intake::rules::{validate_workflow_ref_for_patch_tx, validate_workflow_ref_tx};
-use crate::intake::schedule_rows::{SCHEDULE_COLUMNS, ScheduleRow};
+use crate::intake::schedule_rows::{
+    SCHEDULE_COLUMNS, SCHEDULE_FIRING_COLUMNS, ScheduleFiringRow, ScheduleRow,
+};
 use crate::repositories::lock_repository_tx;
 
 /// The first occurrence of `cron_expr` after `now`.
@@ -305,8 +307,8 @@ impl ScheduleStore for PgStore {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<Vec<DueSchedule>, IntakeStoreError> {
-        let rows: Vec<(Uuid, Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT id, tenant_id, repository_id, next_fire_at FROM schedules \
+        let rows: Vec<(Uuid, Uuid, Uuid, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT id, tenant_id, repository_id, next_fire_at, retry_at FROM schedules \
              WHERE enabled = true AND archived_at IS NULL AND next_fire_at <= $1 \
              AND (retry_at IS NULL OR retry_at <= $1) \
              ORDER BY next_fire_at ASC, id ASC LIMIT $2",
@@ -319,11 +321,12 @@ impl ScheduleStore for PgStore {
         Ok(rows
             .into_iter()
             .map(
-                |(id, tenant_id, repository_id, scheduled_for)| DueSchedule {
+                |(id, tenant_id, repository_id, scheduled_for, retry_at)| DueSchedule {
                     schedule_id: ScheduleId::from_uuid(id),
                     tenant_id,
                     repository_id: RepositoryId::from_uuid(repository_id),
                     scheduled_for,
+                    retry_at,
                 },
             )
             .collect())
@@ -351,5 +354,27 @@ impl ScheduleStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<FireOutcome, IntakeStoreError> {
         self.fire_schedule_inner(due, now).await
+    }
+
+    async fn list_schedule_firings(
+        &self,
+        auth: &AuthContext,
+        schedule_id: ScheduleId,
+        limit: u32,
+    ) -> Result<Vec<ScheduleFiring>, IntakeStoreError> {
+        let rows = sqlx::query_as::<_, ScheduleFiringRow>(&format!(
+            "SELECT {SCHEDULE_FIRING_COLUMNS} FROM schedule_firings \
+             WHERE tenant_id = $1 AND schedule_id = $2 \
+             ORDER BY fired_at DESC, scheduled_for DESC LIMIT $3"
+        ))
+        .bind(auth.tenant_id)
+        .bind(schedule_id.as_uuid())
+        .bind(i64::from(limit.clamp(1, MAX_RECENT_SCHEDULE_FIRINGS)))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        rows.into_iter()
+            .map(|row| row.into_domain().map_err(Into::into))
+            .collect()
     }
 }

@@ -16,6 +16,8 @@ use super::types::WorkPriority;
 pub const MAX_CONSECUTIVE_SCHEDULE_FAILURES: u32 = 5;
 /// Lateness beyond which [`MisfirePolicy::Skip`] drops a firing.
 pub const SCHEDULE_MISFIRE_GRACE: TimeDelta = TimeDelta::minutes(5);
+/// Maximum number of recent firing records returned with a schedule.
+pub const MAX_RECENT_SCHEDULE_FIRINGS: u32 = 20;
 /// Largest page returned when listing schedules.
 pub const MAX_SCHEDULES_PAGE: u32 = 200;
 /// One above [`MAX_SCHEDULES_PAGE`] so a caller asking for `limit + 1` at
@@ -137,6 +139,37 @@ pub struct DueSchedule {
     pub repository_id: RepositoryId,
     /// The occurrence observed; firing is a no-op once it has moved on.
     pub scheduled_for: DateTime<Utc>,
+    /// The retry timestamp observed on the scan (`None` for the initial
+    /// attempt); fences concurrent replicas from recording the same failure
+    /// twice (#445).
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
+/// Outcome recorded for a handled schedule occurrence in `schedule_firings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleFiringOutcome {
+    Enqueued,
+    SkippedOverlap,
+    SkippedMisfire,
+    Failed,
+}
+
+db_enum!(ScheduleFiringOutcome, parse_opt {
+    Enqueued => "enqueued",
+    SkippedOverlap => "skipped_overlap",
+    SkippedMisfire => "skipped_misfire",
+    Failed => "failed",
+});
+
+/// One recorded firing of a schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleFiring {
+    pub schedule_id: ScheduleId,
+    pub scheduled_for: DateTime<Utc>,
+    pub work_item_id: Option<WorkItemId>,
+    pub outcome: ScheduleFiringOutcome,
+    pub reason: Option<String>,
+    pub fired_at: DateTime<Utc>,
 }
 
 /// Result of firing one [`DueSchedule`].
@@ -216,4 +249,12 @@ pub trait ScheduleStore: Send + Sync + 'static {
         due: &DueSchedule,
         now: DateTime<Utc>,
     ) -> Result<FireOutcome, IntakeStoreError>;
+
+    /// Lists recent firing records for one schedule, newest first.
+    async fn list_schedule_firings(
+        &self,
+        auth: &AuthContext,
+        schedule_id: ScheduleId,
+        limit: u32,
+    ) -> Result<Vec<ScheduleFiring>, IntakeStoreError>;
 }

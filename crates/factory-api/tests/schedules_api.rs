@@ -256,6 +256,7 @@ async fn schedule_edit_transfers_sod_block_to_editor(pool: PgPool) {
         tenant_id: w.admin_tenant,
         repository_id: RepositoryId::from_uuid(repo_id),
         scheduled_for: edited.next_fire_at,
+        retry_at: None,
     };
     let FireOutcome::Enqueued(item_id) = store
         .fire_schedule(&due, edited.next_fire_at)
@@ -339,6 +340,7 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         tenant_id: w.admin_tenant,
         repository_id: RepositoryId::from_uuid(repo_id),
         scheduled_for,
+        retry_at: None,
     };
 
     sqlx::query("UPDATE workflows SET archived_at = now() WHERE id = $1")
@@ -362,6 +364,17 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         .unwrap();
     assert_eq!(next_fire_at, scheduled_for, "occurrence must not advance");
     assert_eq!(retry_at, Some(scheduled_for + chrono::Duration::minutes(2)));
+
+    // Issue #446: GET /v1/schedules/{id} exposes retry_at while waiting for retry.
+    let schedule_uri = format!("/v1/schedules/{}", schedule_id.as_uuid());
+    let (st, fetched) = Call::new(Method::GET, &schedule_uri, &w.admin)
+        .send(&w.router)
+        .await;
+    assert_eq!(st, 200, "{fetched}");
+    let api_retry_at: chrono::DateTime<chrono::Utc> =
+        fetched["retry_at"].as_str().expect("retry_at present in /v1").parse().unwrap();
+    assert_eq!(api_retry_at, retry_at.unwrap());
+
     let firings: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM schedule_firings WHERE schedule_id = $1")
             .bind(schedule_id.as_uuid())
@@ -385,7 +398,12 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         .execute(store.pool())
         .await
         .unwrap();
-    let FireOutcome::Enqueued(enqueued_id) = store.fire_schedule(&due, retry_at).await.unwrap()
+    let retry_due = DueSchedule {
+        retry_at: Some(retry_at),
+        ..due
+    };
+    let FireOutcome::Enqueued(enqueued_id) =
+        store.fire_schedule(&retry_due, retry_at).await.unwrap()
     else {
         panic!("expected the retried occurrence to enqueue");
     };
@@ -399,7 +417,7 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
     assert_eq!(outcome, "enqueued");
     assert_eq!(recorded_item_id, Some(enqueued_id.as_uuid()));
 
-    // Given up at the failure limit, the next occurrence records why.
+    // Given up at the failure limit, the next occurrence records why (#255, #447).
     let next: (chrono::DateTime<chrono::Utc>,) =
         sqlx::query_as("SELECT next_fire_at FROM schedules WHERE id = $1")
             .bind(schedule_id.as_uuid())
@@ -418,6 +436,7 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         .unwrap();
     let due = DueSchedule {
         scheduled_for: next.0,
+        retry_at: None,
         ..due
     };
     let outcome = store.fire_schedule(&due, next.0).await.unwrap();
@@ -425,8 +444,8 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
         panic!("expected the firing to be given up at the failure limit, got {outcome:?}");
     };
     assert!(disabled);
-    let outcome: String = sqlx::query_scalar(
-        "SELECT outcome FROM schedule_firings WHERE schedule_id = $1 AND scheduled_for = $2",
+    let (outcome, reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT outcome, reason FROM schedule_firings WHERE schedule_id = $1 AND scheduled_for = $2",
     )
     .bind(schedule_id.as_uuid())
     .bind(next.0)
@@ -434,6 +453,24 @@ async fn failed_schedule_firing_retries_same_occurrence(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(outcome, "failed");
+    assert!(
+        reason.as_deref().is_some_and(|r| !r.is_empty()),
+        "failed firing row must record a reason"
+    );
+
+    // Issue #447: GET /v1/schedules/{id} returns recent_firings with the reason.
+    let (st, fetched) = Call::new(Method::GET, &schedule_uri, &w.admin)
+        .send(&w.router)
+        .await;
+    assert_eq!(st, 200, "{fetched}");
+    let recent = fetched["recent_firings"]
+        .as_array()
+        .expect("recent_firings present in /v1");
+    assert_eq!(recent.len(), 2, "{fetched}");
+    assert_eq!(recent[0]["outcome"], "failed");
+    assert_eq!(recent[0]["reason"].as_str(), reason.as_deref());
+    assert_eq!(recent[1]["outcome"], "enqueued");
+    assert!(recent[1].get("reason").is_none());
 }
 
 async fn make_schedule(
@@ -503,11 +540,12 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
     let wf_id: Uuid = wf["workflow"]["id"].as_str().unwrap().parse().unwrap();
 
     let (schedule_id, scheduled_for) = make_schedule(&w, repo_id, wf_id, "daily").await;
-    let due = DueSchedule {
+    let mut due = DueSchedule {
         schedule_id,
         tenant_id: w.admin_tenant,
         repository_id: RepositoryId::from_uuid(repo_id),
         scheduled_for,
+        retry_at: None,
     };
     sqlx::query("UPDATE workflows SET archived_at = now() WHERE id = $1")
         .bind(wf_id)
@@ -529,6 +567,7 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
                 .await
                 .unwrap();
         at = retry_at.expect("retry scheduled");
+        due.retry_at = retry_at;
     }
     let (failures, last_error): (i32, Option<String>) =
         sqlx::query_as("SELECT consecutive_failures, last_error FROM schedules WHERE id = $1")
@@ -558,6 +597,7 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
     .execute(store.pool())
     .await
     .unwrap();
+    due.retry_at = Some(now);
     let FireOutcome::Failed { disabled, .. } = store.fire_schedule(&due, now).await.unwrap() else {
         panic!("expected the firing to be given up at the failure limit");
     };
@@ -594,6 +634,7 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
         tenant_id: w.admin_tenant,
         repository_id: RepositoryId::from_uuid(repo_id),
         scheduled_for: conflict_for,
+        retry_at: None,
     };
     assert_eq!(
         store
@@ -622,6 +663,132 @@ async fn schedule_fire_retries_conflicts_and_downtime(pool: PgPool) {
         queued, 0,
         "conflict on an already-fired occurrence must not enqueue a work item"
     );
+
+    // Issue #444: misfire_policy=skip gives up a retried occurrence once
+    // now passes retry_at + grace, keeping consecutive_failures and last_error.
+    let (late_id, late_for) = make_schedule(&w, repo_id, wf_id, "daily-late-retry").await;
+    sqlx::query("UPDATE workflows SET archived_at = now() WHERE id = $1")
+        .bind(wf_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let late_due = DueSchedule {
+        schedule_id: late_id,
+        tenant_id: w.admin_tenant,
+        repository_id: RepositoryId::from_uuid(repo_id),
+        scheduled_for: late_for,
+        retry_at: None,
+    };
+    let FireOutcome::Failed { disabled, .. } = store.fire_schedule(&late_due, late_for).await.unwrap()
+    else {
+        panic!("expected initial failure on archived workflow");
+    };
+    assert!(!disabled);
+    let late_retry_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT retry_at FROM schedules WHERE id = $1")
+            .bind(late_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert!(late_retry_at.is_some());
+
+    sqlx::query("UPDATE workflows SET archived_at = NULL WHERE id = $1")
+        .bind(wf_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let eight_hours_later = late_for + chrono::Duration::hours(8);
+    let late_retry_due = DueSchedule {
+        retry_at: late_retry_at,
+        ..late_due
+    };
+    let FireOutcome::Failed { disabled, .. } = store
+        .fire_schedule(&late_retry_due, eight_hours_later)
+        .await
+        .unwrap()
+    else {
+        panic!("expected late retry to be given up as failed");
+    };
+    assert!(!disabled);
+    let late_queued: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE schedule_id = $1")
+            .bind(late_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(late_queued, 0, "late retry must not enqueue a work item");
+    let (late_failures, late_last_error, late_next_fire, late_retry_cleared): (
+        i32,
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as(
+        "SELECT consecutive_failures, last_error, next_fire_at, retry_at \
+         FROM schedules WHERE id = $1",
+    )
+    .bind(late_id.as_uuid())
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(late_failures, 1, "failure count must be kept");
+    assert!(late_last_error.is_some(), "last_error must be kept");
+    assert!(late_next_fire > eight_hours_later);
+    assert!(late_retry_cleared.is_none());
+    let (firing_outcome, firing_reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT outcome, reason FROM schedule_firings \
+         WHERE schedule_id = $1 AND scheduled_for = $2",
+    )
+    .bind(late_id.as_uuid())
+    .bind(late_for)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(firing_outcome, "failed");
+    assert!(firing_reason.as_deref().is_some_and(|r| !r.is_empty()));
+
+    // Issue #445: two replicas failing concurrently on an archived repository
+    // with the same DueSchedule count consecutive_failures exactly once.
+    let (race_id, race_for) = make_schedule(&w, repo_id, wf_id, "daily-race").await;
+    sqlx::query("UPDATE repositories SET archived_at = now() WHERE id = $1")
+        .bind(repo_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let race_due = DueSchedule {
+        schedule_id: race_id,
+        tenant_id: w.admin_tenant,
+        repository_id: RepositoryId::from_uuid(repo_id),
+        scheduled_for: race_for,
+        retry_at: None,
+    };
+    let (res_a, res_b) = tokio::join!(
+        store.fire_schedule(&race_due, race_for),
+        store.fire_schedule(&race_due, race_for),
+    );
+    let outcomes = [res_a.unwrap(), res_b.unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, FireOutcome::Failed { .. }))
+            .count(),
+        1,
+        "exactly one replica should record the failure: {outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, FireOutcome::NotDue))
+            .count(),
+        1,
+        "the second replica should be fenced as NotDue: {outcomes:?}"
+    );
+    let race_failures: i32 =
+        sqlx::query_scalar("SELECT consecutive_failures FROM schedules WHERE id = $1")
+            .bind(race_id.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(race_failures, 1);
 }
 
 #[sqlx::test(migrations = "../factory-store-pg/migrations")]

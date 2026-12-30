@@ -99,8 +99,8 @@ pub use mcp::{
     ReplaceWorkflowMcpBindingsRequest, WorkflowMcpBindingsResponse,
 };
 pub use schedules::{
-    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, ScheduleListResponse,
-    ScheduleResponse, UpdateScheduleRequest,
+    CreateScheduleRequest, MisfirePolicyDto, OverlapPolicyDto, ScheduleFiringOutcomeDto,
+    ScheduleFiringResponse, ScheduleListResponse, ScheduleResponse, UpdateScheduleRequest,
 };
 pub use skills::{
     CreateSkillApiRequest, ParseSkillApiRequest, ParsedSkillResponse, PatchSkillApiRequest,
