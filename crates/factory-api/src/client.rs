@@ -669,17 +669,21 @@ impl FactoryClient {
         Err(status_error(status, &method, url, &bytes))
     }
 
-    /// The one request builder every send path goes through: auth and
-    /// per-attempt timeout live here (including the SSE connector's), so a
-    /// change to either is made once.
+    /// The one request builder every send path goes through: auth and optional
+    /// per-attempt timeout live here (including the SSE connector's, which
+    /// passes `None` because `reqwest`'s timeout covers the whole response
+    /// body), so a change to either is made once.
     pub(crate) fn base_request(
         &self,
         method: Method,
         url: &Url,
         idempotency_key: Option<&IdempotencyKey>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> reqwest::RequestBuilder {
-        let mut builder = self.http.request(method, url.clone()).timeout(timeout);
+        let mut builder = self.http.request(method, url.clone());
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
         if let Some(api_key) = &self.api_key {
             builder = builder.header(AUTHORIZATION, format!("Bearer {}", api_key.expose_secret()));
         }
@@ -724,8 +728,12 @@ impl FactoryClient {
             let remaining = deadline.saturating_duration_since(now);
             let attempt_timeout = self.policy.per_attempt_timeout.min(remaining);
 
-            let req_builder =
-                build(self.base_request(method.clone(), url, idempotency_key, attempt_timeout));
+            let req_builder = build(self.base_request(
+                method.clone(),
+                url,
+                idempotency_key,
+                Some(attempt_timeout),
+            ));
 
             match req_builder.send().await {
                 Ok(resp) if resp.status().is_success() => {

@@ -8,7 +8,9 @@ mod common;
 use std::time::Duration;
 
 use common::driver::{Call, world};
-use factory_api::client::{ClientError, FactoryClient, RunStreamMessage, SnapshotStream};
+use factory_api::client::{
+    ClientError, ClientRetryPolicy, FactoryClient, RunStreamMessage, SnapshotStream,
+};
 use factory_api::client_intake::ListWorkItemsParams;
 use factory_api::dto::{ProcessStreamDto, RunStatusResponse, WorkItemStatusDto};
 use factory_api::services::stream::{MAX_SSE_PER_SESSION, StreamHub};
@@ -413,5 +415,42 @@ async fn streams_refuse_bad_parameters_and_exhausted_quotas(pool: PgPool) {
         let (status, body) = get(path).send(&w.router).await;
         assert_eq!(status, 503, "{path}: {body}");
     }
+    cancel.cancel();
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn idle_stream_survives_past_per_attempt_timeout(pool: PgPool) {
+    let cancel = CancellationToken::new();
+    let bus = PgEventBus::connect(pool.clone(), cancel.clone())
+        .await
+        .unwrap();
+    let streams = StreamHub::new(bus, cancel.clone());
+    let w = world(pool, |state| state.set_streams(streams)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = w.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let policy = ClientRetryPolicy {
+        per_attempt_timeout: Duration::from_secs(1),
+        ..ClientRetryPolicy::default()
+    };
+    let client =
+        FactoryClient::with_policy(&base, SecretString::from(w.admin.clone()), policy).unwrap();
+
+    let mut runs = client.stream_runs(None, None).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), runs.next())
+        .await
+        .expect("initial snapshot")
+        .unwrap();
+    assert!(first.runs.is_empty());
+
+    // Stay open well past `per_attempt_timeout`: the stream must not be cut
+    // and reconnected (which would deliver the unchanged snapshot again).
+    let second = tokio::time::timeout(Duration::from_secs(3), runs.next()).await;
+    assert!(
+        second.is_err(),
+        "idle stream should not reconnect and re-deliver snapshot: {second:?}"
+    );
     cancel.cancel();
 }

@@ -186,11 +186,11 @@ impl<'a> SseConnection<'a> {
         let client = self.client;
         let url = self.url.clone();
         loop {
-            // No request timeout: it would cut the stream off. Only the wait
-            // for the response headers is bounded (shared with the other
-            // send paths via `base_request`).
+            // No reqwest request timeout: it covers the full response body and
+            // would cut the stream off. Only the wait for response headers is
+            // bounded below, and body reads are bounded by `IDLE_TIMEOUT`.
             let request = client
-                .base_request(Method::GET, &url, None, client.policy.per_attempt_timeout)
+                .base_request(Method::GET, &url, None, None)
                 .header(ACCEPT, "text/event-stream");
             let sent =
                 tokio::time::timeout(client.policy.per_attempt_timeout, request.send()).await;
