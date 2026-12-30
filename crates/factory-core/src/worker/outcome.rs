@@ -22,7 +22,12 @@ use factory_dsl::{TaskAction, TaskState, WorkflowDef};
 pub(super) struct OutcomeContext<'a> {
     pub(super) workflow: &'a WorkflowDef,
     pub(super) task_state: &'a TaskState,
+    /// Unique attempt ordinal (log artifact paths).
     pub(super) attempt_number: u32,
+    /// Retry ordinal over attempts that really failed; drives
+    /// `max_attempts` and backoff, so pre-flight / shutdown /
+    /// lost-lease attempts do not consume the retry budget (#386).
+    pub(super) retry_attempt_number: u32,
     pub(super) active_delta: u64,
     pub(super) now: DateTime<Utc>,
     pub(super) effective_command: Option<EffectiveCommand>,
@@ -84,10 +89,10 @@ pub(super) async fn route_task_failure(
 ) -> Result<(), StoreError> {
     if failure.stage.is_repeatable(claimed.task.idempotency_policy)
         && let Some(policy) = failure.retry_policy
-        && ctx.attempt_number < policy.max_attempts
+        && ctx.retry_attempt_number < policy.max_attempts
     {
-        let delay_ms =
-            i64::try_from(policy.next_delay(ctx.attempt_number).as_millis()).unwrap_or(60_000);
+        let delay_ms = i64::try_from(policy.next_delay(ctx.retry_attempt_number).as_millis())
+            .unwrap_or(60_000);
         if let Some(next_run_at) = ctx
             .now
             .checked_add_signed(ChronoDuration::milliseconds(delay_ms))

@@ -10,13 +10,14 @@ use tracing::warn;
 
 /// Releases the lease by scheduling a retry. Waiting for lease expiry instead
 /// would fail a `RequiresReconciliation` run as `OutcomeUnknown` although
-/// nothing was executed. `attempt_number` is 0 when no attempt was recorded.
+/// nothing was executed. Both numbers are 0 when no attempt was recorded.
 pub(super) async fn retry_transient_preflight(
     deps: &WorkerDeps,
     claimed: &ClaimedTask,
     workflow: &WorkflowDef,
     task_state: &TaskState,
     attempt_number: u32,
+    retry_attempt_number: u32,
     err: &impl std::fmt::Display,
 ) -> Result<(), StoreError> {
     warn!(
@@ -36,6 +37,7 @@ pub(super) async fn retry_transient_preflight(
             workflow,
             task_state,
             attempt_number,
+            retry_attempt_number,
             active_delta: 0,
             now: deps.clock.now(),
             effective_command: None,

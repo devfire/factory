@@ -131,6 +131,23 @@ impl PgStore {
                 .await
                 .map_err(map_sqlx_err)?;
         let attempt_num_i32 = cnt.saturating_add(1);
+        // Retry ordinal (#386): only attempts that really failed count
+        // (`failed` with an error kind other than `PrepareFailed`).
+        // Pre-flight (`PrepareFailed`), shutdown-cancelled (`cancelled`)
+        // and lost-lease (`lease_expired`) attempts do not consume
+        // `max_attempts`; `attempt_number` above stays the unique
+        // ordinal over every attempt row.
+        let failed_cnt: i32 = sqlx::query_scalar(
+            "SELECT COUNT(*)::int AS cnt FROM task_attempts \
+             WHERE task_id = $1 AND status = $2 AND error_kind IS DISTINCT FROM $3",
+        )
+        .bind(task_id.as_uuid())
+        .bind(AttemptStatus::Failed.as_db_str())
+        .bind(AttemptErrorKind::PrepareFailed.as_db_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        let retry_attempt_num_i32 = failed_cnt.saturating_add(1);
         let attempt_id = AttemptId::new();
 
         // `started_at` is stamped on the database clock, like
@@ -169,6 +186,7 @@ impl PgStore {
             id: attempt_id,
             task_id,
             attempt_number: u32::try_from(attempt_num_i32).unwrap_or(1),
+            retry_attempt_number: u32::try_from(retry_attempt_num_i32).unwrap_or(1),
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
             exit_code: None,

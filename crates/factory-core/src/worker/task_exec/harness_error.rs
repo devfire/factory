@@ -34,6 +34,15 @@ pub(super) async fn handle_harness_error(
         "harness execution failed"
     );
     let shutdown_cancelled = shutdown_cancelled && matches!(herr.kind, HarnessErrorKind::Cancelled);
+    // Pre-flight failures (credential, grant, skills, MCP, sandbox
+    // launch) never invoked the harness: record `PrepareFailed` so the
+    // store excludes them from `max_agent_invocations` and from the
+    // retry-attempt count (#386). Execution-phase failures stay
+    // `HarnessError` and are counted.
+    let error_kind = match stage {
+        FailureStage::PreFlight => AttemptErrorKind::PrepareFailed,
+        FailureStage::Execution => AttemptErrorKind::HarnessError,
+    };
     let finish = FinishAttemptRequest {
         attempt_id: attempt.id,
         fence: claimed_fence(claimed),
@@ -43,7 +52,7 @@ pub(super) async fn handle_harness_error(
             AttemptStatus::Failed
         },
         exit_code: None,
-        error_kind: Some(AttemptErrorKind::HarnessError),
+        error_kind: Some(error_kind),
         llm_provider_id: None,
     };
     retry_transient_commit(

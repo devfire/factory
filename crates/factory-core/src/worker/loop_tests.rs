@@ -157,6 +157,7 @@ impl StubRunWorkerStore for FlakyStore {
             id: AttemptId::new(),
             task_id: fence.task_id,
             attempt_number: 1,
+            retry_attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
             exit_code: None,

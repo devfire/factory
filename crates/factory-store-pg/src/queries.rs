@@ -25,6 +25,7 @@ struct AttemptRow {
     id: Uuid,
     task_id: Uuid,
     attempt_number: i32,
+    retry_attempt_number: i32,
     external_execution_id: String,
     status: String,
     exit_code: Option<i32>,
@@ -50,6 +51,16 @@ impl AttemptRow {
                 RunStoreError::Decode {
                     entity: "task_attempt",
                     message: format!("invalid attempt_number: {}", self.attempt_number),
+                    source: None,
+                }
+            })?,
+            retry_attempt_number: u32::try_from(self.retry_attempt_number).map_err(|_| {
+                RunStoreError::Decode {
+                    entity: "task_attempt",
+                    message: format!(
+                        "invalid retry_attempt_number: {}",
+                        self.retry_attempt_number
+                    ),
                     source: None,
                 }
             })?,
@@ -194,7 +205,12 @@ impl RunQueryStore for PgStore {
         run_id: RunId,
     ) -> Result<Vec<TaskAttempt>, RunStoreError> {
         let rows = sqlx::query_as::<_, AttemptRow>(
-            "SELECT a.id, a.task_id, a.attempt_number, a.external_execution_id, a.status, \
+            "SELECT a.id, a.task_id, a.attempt_number, \
+             (SELECT COUNT(*)::int FROM task_attempts p \
+              WHERE p.task_id = a.task_id AND p.attempt_number < a.attempt_number \
+              AND p.status = 'failed' AND p.error_kind IS DISTINCT FROM 'PrepareFailed') + 1 \
+             AS retry_attempt_number, \
+             a.external_execution_id, a.status, \
              a.exit_code, a.cost_usd, a.error_kind, a.started_at, a.finished_at \
              FROM task_attempts a \
              JOIN workflow_tasks t ON t.id = a.task_id \

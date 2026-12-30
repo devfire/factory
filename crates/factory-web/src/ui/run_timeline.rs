@@ -370,6 +370,7 @@ mod tests {
             id: attempt_id,
             task_id: task,
             attempt_number: 1,
+            retry_attempt_number: 1,
             external_execution_id: ExternalExecutionId::fresh(),
             status: AttemptStatus::Completed,
             exit_code: Some(0),

@@ -146,8 +146,9 @@ db_enum!(AttemptStatus, kind = "attempt_status" {
 
 /// What an attempt executes, for budget accounting: `Agent` attempts alone
 /// count toward `RunLimits::max_agent_invocations`. Attempts that fail in
-/// pre-flight (`AttemptErrorKind::PrepareFailed`) never started the harness
-/// and are excluded from that count by the store.
+/// pre-flight (`AttemptErrorKind::PrepareFailed`, including credential /
+/// grant / skills / MCP / sandbox-launch failures before the harness ran)
+/// never started the harness and are excluded from that count by the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptKind {
     Agent,

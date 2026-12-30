@@ -250,7 +250,16 @@ pub struct ClaimedTask {
 pub struct TaskAttempt {
     pub id: AttemptId,
     pub task_id: TaskId,
+    /// Unique ordinal over every attempt row of the task (log paths,
+    /// display). Attempts that never really failed (pre-flight,
+    /// shutdown-cancelled, lease-expired) still advance this number.
     pub attempt_number: u32,
+    /// Retry ordinal: 1 + the number of prior attempts that really
+    /// failed (`status = failed` with an error kind other than
+    /// `PrepareFailed`). `max_attempts` and retry backoff are driven
+    /// from this number, so pre-flight/shutdown/lost-lease attempts do
+    /// not use up a step's retry budget.
+    pub retry_attempt_number: u32,
     pub external_execution_id: ExternalExecutionId,
     pub status: AttemptStatus,
     pub exit_code: Option<i32>,

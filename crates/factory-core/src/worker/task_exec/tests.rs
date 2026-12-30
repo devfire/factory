@@ -171,6 +171,7 @@ fn test_deps<S: RunWorkerStore + RunQueryStore>(
         id: AttemptId::new(),
         task_id: claimed.task.id,
         attempt_number: 1,
+        retry_attempt_number: 1,
         external_execution_id: ExternalExecutionId::fresh(),
         status: crate::model::AttemptStatus::Running,
         exit_code: None,
@@ -246,7 +247,10 @@ fn db_blip() -> RunStoreError {
 /// Accepts only a scheduled retry: failing the task is not stubbed.
 struct BlipStore {
     attempt_start_fails: bool,
+    attempt_number: u32,
+    retry_attempt_number: u32,
     retries: Mutex<Vec<String>>,
+    finished_error_kinds: Mutex<Vec<Option<AttemptErrorKind>>>,
 }
 
 impl StubRunQueryStore for BlipStore {}
@@ -266,7 +270,8 @@ impl StubRunWorkerStore for BlipStore {
         Ok(TaskAttempt {
             id: AttemptId::new(),
             task_id: fence.task_id,
-            attempt_number: 1,
+            attempt_number: self.attempt_number,
+            retry_attempt_number: self.retry_attempt_number,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
             exit_code: None,
@@ -289,9 +294,13 @@ impl StubRunWorkerStore for BlipStore {
 
     async fn record_attempt_finished(
         &self,
-        _: FinishAttemptRequest,
+        finish: FinishAttemptRequest,
         _: DateTime<Utc>,
     ) -> Result<(), RunStoreError> {
+        self.finished_error_kinds
+            .lock()
+            .unwrap()
+            .push(finish.error_kind);
         Ok(())
     }
 
@@ -317,7 +326,10 @@ async fn preflight_blip_retries_tasks_that_require_reconciliation() {
     ] {
         let store = Arc::new(BlipStore {
             attempt_start_fails,
+            attempt_number: 1,
+            retry_attempt_number: 1,
             retries: Mutex::new(Vec::new()),
+            finished_error_kinds: Mutex::new(Vec::new()),
         });
         let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore { snapshot: None });
         let (deps, mut claimed, _) = test_deps(store.clone(), Some(skill_store));
@@ -342,6 +354,48 @@ async fn preflight_blip_retries_tasks_that_require_reconciliation() {
 
         assert_eq!(*store.retries.lock().unwrap(), [error_code], "{action}");
     }
+}
+
+#[tokio::test]
+async fn preflight_failure_records_prepare_failed_and_ignores_inflated_attempt_number() {
+    // Issue #386: a pre-flight failure (skills load here) never invoked
+    // the harness, so it must record `PrepareFailed` (excluded from
+    // `max_agent_invocations`) and must not consume `max_attempts`:
+    // even with the unique `attempt_number` inflated by prior
+    // non-real attempts, `retry_attempt_number = 1` still retries.
+    let store = Arc::new(BlipStore {
+        attempt_start_fails: false,
+        attempt_number: 10,
+        retry_attempt_number: 1,
+        retries: Mutex::new(Vec::new()),
+        finished_error_kinds: Mutex::new(Vec::new()),
+    });
+    let skill_store: Arc<dyn SkillStore> = Arc::new(FakeSkillStore { snapshot: None });
+    let (deps, mut claimed, _) = test_deps(store.clone(), Some(skill_store));
+    claimed.task.idempotency_policy = crate::model::IdempotencyPolicy::RequiresReconciliation;
+    let (workflow, _) = dsl_exec::parse_workflow(
+        "version: \"1\"\nname: t\ndefault_max_output_bytes: 1024\nstart_at: T\nstates:\n  T:\n    type: task\n    action:\n      kind: omp_yolo\n      prompt: p\n      model: anthropic/claude-sonnet-4-5\n    end: true\n",
+    )
+    .unwrap();
+    let factory_dsl::StateDef::Task(task_state) = &workflow.states["T"] else {
+        panic!("T is a task state");
+    };
+
+    execute_dsl_task_state(
+        &deps,
+        &claimed,
+        &workflow,
+        task_state,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        *store.finished_error_kinds.lock().unwrap(),
+        [Some(AttemptErrorKind::PrepareFailed)]
+    );
+    assert_eq!(*store.retries.lock().unwrap(), ["HarnessError"]);
 }
 
 struct CommitBlipStore {
@@ -393,6 +447,7 @@ impl StubRunWorkerStore for CommitBlipStore {
             id: AttemptId::new(),
             task_id: fence.task_id,
             attempt_number: 1,
+            retry_attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
             exit_code: None,
@@ -602,6 +657,7 @@ impl StubRunWorkerStore for OutcomeRecordingStore {
             id: AttemptId::new(),
             task_id: fence.task_id,
             attempt_number: 1,
+            retry_attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
             exit_code: None,
@@ -854,6 +910,7 @@ impl RunWorkerStore for GatedFlushStore {
             id: AttemptId::new(),
             task_id: fence.task_id,
             attempt_number: 1,
+            retry_attempt_number: 1,
             external_execution_id: external_id.clone(),
             status: AttemptStatus::Running,
             exit_code: None,

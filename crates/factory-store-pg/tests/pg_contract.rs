@@ -785,3 +785,79 @@ async fn pg_max_agent_invocations_counts_only_agent_attempts(pool: PgPool) {
         .await
         .unwrap();
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pg_retry_attempt_number_ignores_non_real_failures(pool: PgPool) {
+    // Issue #386: `retry_attempt_number` (driving `max_attempts`) counts
+    // only attempts that really failed; pre-flight, shutdown-cancelled
+    // and lease-expired attempts advance only the unique
+    // `attempt_number`.
+    let store = PgStore::new(pool);
+    let auth = test_auth(&store).await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap();
+    let w1 = WorkerId::parse("w1").unwrap();
+    let claimed = pg_agent_limit_fresh_claimed(&store, &auth, &w1, "retry-number", now).await;
+
+    // NonAgent attempts isolate the retry count from the (limit-1)
+    // invocation cap; `max_attempts` applies to every task kind.
+    let a1 = pg_agent_limit_start(&store, &claimed, 1, AttemptKind::NonAgent, now)
+        .await
+        .unwrap();
+    assert_eq!((a1.attempt_number, a1.retry_attempt_number), (1, 1));
+    pg_agent_limit_finish(
+        &store,
+        &claimed,
+        a1.id,
+        AttemptStatus::Failed,
+        Some(AttemptErrorKind::PrepareFailed),
+        now,
+    )
+    .await;
+
+    let a2 = pg_agent_limit_start(&store, &claimed, 2, AttemptKind::NonAgent, now)
+        .await
+        .unwrap();
+    assert_eq!((a2.attempt_number, a2.retry_attempt_number), (2, 1));
+    pg_agent_limit_finish(
+        &store,
+        &claimed,
+        a2.id,
+        AttemptStatus::Cancelled,
+        Some(AttemptErrorKind::HarnessError),
+        now,
+    )
+    .await;
+
+    let a3 = pg_agent_limit_start(&store, &claimed, 3, AttemptKind::NonAgent, now)
+        .await
+        .unwrap();
+    assert_eq!((a3.attempt_number, a3.retry_attempt_number), (3, 1));
+    pg_agent_limit_finish(
+        &store,
+        &claimed,
+        a3.id,
+        AttemptStatus::LeaseExpired,
+        None,
+        now,
+    )
+    .await;
+
+    let a4 = pg_agent_limit_start(&store, &claimed, 4, AttemptKind::NonAgent, now)
+        .await
+        .unwrap();
+    assert_eq!((a4.attempt_number, a4.retry_attempt_number), (4, 1));
+    pg_agent_limit_finish(
+        &store,
+        &claimed,
+        a4.id,
+        AttemptStatus::Failed,
+        Some(AttemptErrorKind::HarnessError),
+        now,
+    )
+    .await;
+
+    let a5 = pg_agent_limit_start(&store, &claimed, 5, AttemptKind::NonAgent, now)
+        .await
+        .unwrap();
+    assert_eq!((a5.attempt_number, a5.retry_attempt_number), (5, 2));
+}

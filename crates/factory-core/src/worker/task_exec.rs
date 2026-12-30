@@ -193,7 +193,8 @@ pub(super) async fn execute_dsl_task_state(
             return Ok(());
         }
         Err(err) if err.is_transient() => {
-            return retry_transient_preflight(deps, claimed, workflow, task_state, 0, &err).await;
+            return retry_transient_preflight(deps, claimed, workflow, task_state, 0, 0, &err)
+                .await;
         }
         Err(err) => return Err(err.into()),
     };
@@ -288,6 +289,7 @@ pub(super) async fn execute_dsl_task_state(
                     workflow,
                     task_state,
                     attempt.attempt_number,
+                    attempt.retry_attempt_number,
                     &err,
                 )
                 .await;
@@ -430,6 +432,7 @@ pub(super) async fn execute_dsl_task_state(
                         workflow,
                         task_state,
                         attempt_number: attempt.attempt_number,
+                        retry_attempt_number: attempt.retry_attempt_number,
                         active_delta,
                         now: finished_at,
                         effective_command,
@@ -447,6 +450,7 @@ pub(super) async fn execute_dsl_task_state(
                     workflow,
                     task_state,
                     attempt_number: attempt.attempt_number,
+                    retry_attempt_number: attempt.retry_attempt_number,
                     active_delta,
                     now: finished_at,
                     effective_command,
