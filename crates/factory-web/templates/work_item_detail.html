@@ -28,6 +28,9 @@
           {% if let Some(url) = item.external_url %}
           <dt>External Link</dt><dd><a href="{{ url }}" rel="noopener noreferrer">{{ url }}</a></dd>
           {% endif %}
+          {% if let Some(url) = change_request_url %}
+          <dt>Pull Request</dt><dd><a href="{{ url }}" rel="noopener noreferrer" target="_blank">Open pull request</a></dd>
+          {% endif %}
           {% if let Some(detail) = status_detail %}
           <dt>Status Detail</dt><dd>{{ detail }}</dd>
           {% endif %}

@@ -146,6 +146,28 @@ pub(super) async fn all_repositories(
     }
 }
 
+/// Returns `url` only when it is a credential-free `https:` URL with a
+/// host, so a stored `change_request_url` rendered as an `href` can never
+/// become `javascript:`, `http:`, or a credential-bearing link (#389).
+pub(super) fn https_url(url: Option<String>) -> Option<String> {
+    let url = url?;
+    let trimmed = url.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    // `Url::parse` collapses `https:///pull/1` to a hostless URL; require
+    // the literal `https://<host>` prefix so that form is rejected too.
+    let has_host = trimmed
+        .strip_prefix("https://")
+        .is_some_and(|rest| !rest.starts_with('/'));
+    if parsed.scheme() != "https"
+        || !has_host
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub(super) fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.format("%b %d, %Y · %H:%M UTC").to_string()
 }
@@ -175,7 +197,7 @@ mod tests {
     use factory_core::identity::{AuthContext, TenantMembershipInfo, TenantRole};
     use uuid::Uuid;
 
-    use super::tenant_switcher_from;
+    use super::{https_url, tenant_switcher_from};
 
     fn membership(slug: &str, tenant_id: Uuid) -> TenantMembershipInfo {
         TenantMembershipInfo {
@@ -216,5 +238,28 @@ mod tests {
         assert_eq!(fallback.tenants.len(), 1);
         assert!(fallback.tenants[0].current);
         assert_eq!(fallback.tenants[0].slug, "github-user-111");
+    }
+
+    #[test]
+    fn https_url_only_keeps_credential_free_https_urls() {
+        assert_eq!(
+            https_url(Some("https://github.com/o/r/pull/1".to_owned())),
+            Some("https://github.com/o/r/pull/1".to_owned())
+        );
+        for rejected in [
+            "javascript:alert(1)",
+            "http://github.com/o/r/pull/1",
+            "https://user:pass@github.com/o/r/pull/1",
+            "https:///pull/1",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(
+                https_url(Some(rejected.to_owned())),
+                None,
+                "should reject {rejected}"
+            );
+        }
+        assert_eq!(https_url(None), None);
     }
 }

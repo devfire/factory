@@ -12,7 +12,9 @@ use factory_core::intake::{WorkItem, WorkItemFilter, WorkItemPatch, WorkItemStat
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::common::{TenantSwitcher, fmt_ts, render_html, require_csrf, tenant_switcher};
+use super::common::{
+    TenantSwitcher, fmt_ts, https_url, render_html, require_csrf, tenant_switcher,
+};
 use crate::WebState;
 use crate::auth::CsrfToken;
 
@@ -91,6 +93,7 @@ struct WorkItemDetailTemplate {
     status_detail: Option<String>,
     decline_reason: Option<String>,
     dispatch_attempts: u32,
+    change_request_url: Option<String>,
 }
 
 /// What the backlog page lists and its live stream follows: active work only,
@@ -150,6 +153,23 @@ pub async fn work_item_detail(
     let status_detail = item.status_detail.clone();
     let decline_reason = item.decline_reason.clone();
     let dispatch_attempts = item.dispatch_attempts;
+    // The pull request lives on the linked run, not on the work item; a
+    // missing/unvisible run simply leaves the page without the link.
+    let change_request_url = match item.run_id {
+        Some(run_id) => match state.api.runs().get(&auth, run_id).await {
+            Ok(run) => https_url(run.change_request_url),
+            Err(err) => {
+                tracing::warn!(
+                    work_item_id = %id,
+                    run_id = %run_id,
+                    error = %err.detail,
+                    "failed to load run for work item pull request link"
+                );
+                None
+            }
+        },
+        None => None,
+    };
     render_html(&WorkItemDetailTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
@@ -159,6 +179,7 @@ pub async fn work_item_detail(
         status_detail,
         decline_reason,
         dispatch_attempts,
+        change_request_url,
     })
 }
 

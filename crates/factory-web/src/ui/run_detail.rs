@@ -18,7 +18,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::common::{
-    SanitizedHtml, TenantSwitcher, fmt_ts, internal_error, render_html, require_csrf,
+    SanitizedHtml, TenantSwitcher, fmt_ts, https_url, internal_error, render_html, require_csrf,
     tenant_switcher,
 };
 use super::rows::{StepRow, TaskRow};
@@ -65,6 +65,7 @@ struct RunTemplate {
     created: String,
     transitions_count: u32,
     repo_url: String,
+    change_request_url: Option<String>,
     base_commit_sha: String,
     plan_html: Option<SanitizedHtml>,
     plan_truncated: bool,
@@ -318,6 +319,7 @@ pub async fn run_detail(
     let can_cancel = can_decide && !run.status.is_terminal();
     let trace = run_trace::load(&state, &auth, id).await;
     let (failure_error_code, failure_message) = failure_fields(&run.status);
+    let change_request_url = https_url(run.change_request_url.clone());
     render_html(&RunTemplate {
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
@@ -328,6 +330,7 @@ pub async fn run_detail(
         created: fmt_ts(run.created_at),
         transitions_count: run.transitions_count,
         repo_url: run.repo_url,
+        change_request_url,
         base_commit_sha: run.base_commit_sha.to_string(),
         plan_html: plan.html,
         plan_truncated: plan.truncated,
@@ -581,6 +584,7 @@ mod tests {
             created: String::new(),
             transitions_count: run.transitions_count,
             repo_url: run.repo_url.clone(),
+            change_request_url: https_url(Some("https://github.com/o/r/pull/42".to_owned())),
             base_commit_sha: run.base_commit_sha.to_string(),
             plan_html: None,
             plan_truncated: false,
@@ -602,6 +606,11 @@ mod tests {
         .unwrap();
         assert!(html.contains("BudgetExceeded"), "{html}");
         assert!(html.contains(message), "{html}");
+        assert!(
+            html.contains("href=\"https://github.com/o/r/pull/42\"")
+                && html.contains("Open pull request"),
+            "{html}"
+        );
     }
 
     #[test]
