@@ -67,14 +67,6 @@ fn unattributed_id(attempt: AttemptId) -> [u8; 8] {
     span_id_of(&bytes)
 }
 
-fn node_error(node: &TraceNode) -> Option<String> {
-    matches!(
-        node.status,
-        "failed" | "cancelled" | "timed_out" | "rejected" | "expired" | "outcome_unknown"
-    )
-    .then(|| node.status.to_owned())
-}
-
 fn decode_id(hex_id: &str) -> Option<[u8; 8]> {
     let mut id = [0; 8];
     hex::decode_to_slice(hex_id, &mut id).ok()?;
@@ -94,7 +86,7 @@ fn node_span(
         started_at: node.started_at,
         ended_at: node.ended_at.unwrap_or(fallback_end).max(node.started_at),
         detail,
-        error_type: node_error(node),
+        error_type: node.error_type.clone(),
         error_message: None,
         content: SpanContent::default(),
     })

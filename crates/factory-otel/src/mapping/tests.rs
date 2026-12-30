@@ -66,6 +66,7 @@ fn planted() -> ExportSource {
                 task_id: task,
                 number: 1,
                 status: AttemptStatus::Failed,
+                exit_code: None,
                 started_at: now,
                 finished_at: Some(now),
                 cost: None,

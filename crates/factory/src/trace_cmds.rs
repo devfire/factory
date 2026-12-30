@@ -122,7 +122,17 @@ fn node_line(node: &TraceNodeResponse) -> String {
     let cost = node
         .cost_micros
         .map_or_else(String::new, |cost| format!(" {}", usd(cost)));
-    one_line(&format!("{} {} {duration}{cost}", node.name, node.status))
+    let exit = node
+        .exit_code
+        .map_or_else(String::new, |code| format!(" exit={code}"));
+    let error = node
+        .error_type
+        .as_deref()
+        .map_or_else(String::new, |kind| format!(" error={kind}"));
+    one_line(&format!(
+        "{} {} {duration}{cost}{exit}{error}",
+        node.name, node.status
+    ))
 }
 
 fn append(out: &mut String, text: &str) {

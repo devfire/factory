@@ -102,6 +102,12 @@ pub struct TraceNodeResponse {
     pub attempt_id: Option<Uuid>,
     /// Recorded cost in micro-USD, on run and attempt spans.
     pub cost_micros: Option<i64>,
+    /// Harness exit code, on attempt spans. A completed attempt with a
+    /// non-zero code failed.
+    pub exit_code: Option<i32>,
+    /// Failure category (`failed`, `lease_expired`, `exit_1`, …), when the
+    /// span did not succeed.
+    pub error_type: Option<String>,
 }
 
 impl From<TraceNode> for TraceNodeResponse {
@@ -112,6 +118,9 @@ impl From<TraceNode> for TraceNodeResponse {
             kind,
             name,
             status,
+            tone: _tone,
+            error_type,
+            exit_code,
             started_at,
             ended_at,
             task_id,
@@ -134,6 +143,8 @@ impl From<TraceNode> for TraceNodeResponse {
             task_id: task_id.map(|id| id.as_uuid()),
             attempt_id: attempt_id.map(|id| id.as_uuid()),
             cost_micros: cost.map(usd),
+            exit_code,
+            error_type,
         }
     }
 }

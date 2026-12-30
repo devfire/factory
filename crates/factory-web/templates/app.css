@@ -1821,5 +1821,6 @@ select.form-input { appearance: none; -webkit-appearance: none; padding-right: 3
 .trace-track { position: relative; height: 10px; border-radius: var(--r-pill); background: var(--bg-bay); overflow: hidden; }
 .trace-bar { position: absolute; top: 0; bottom: 0; border-radius: var(--r-pill); background: var(--cobalt); }
 .trace-row.is-leaf .trace-bar { background: var(--violet-soft); }
-.trace-row .trace-bar.is-error, .trace-row .trace-bar.is-failed, .trace-row .trace-bar.is-aborted, .trace-row .trace-bar.is-refused, .trace-row .trace-bar.is-rejected { background: var(--rose); }
-.trace-row .trace-bar.is-cancelled { background: var(--amber); }
+.trace-row .trace-bar.is-bad { background: var(--rose); }
+.trace-row .trace-bar.is-warn { background: var(--amber); }
+.trace-row .trace-bar.is-ok { background: var(--cobalt); }

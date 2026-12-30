@@ -155,7 +155,7 @@
           {% for row in trace.rows %}
           <li class="trace-row" data-span-id="{{ row.span_id }}" data-depth="{{ row.depth }}" data-start="{{ row.start_ms }}" data-end="{{ row.end_ms }}">
             <span class="trace-label">{{ row.name }}</span>
-            <span class="trace-track"><span class="trace-bar is-{{ row.status }}"></span></span>
+            <span class="trace-track"><span class="trace-bar is-{{ row.tone }}"></span></span>
             <span class="trace-meta">{{ row.status }} {{ row.cost }}</span>
           </li>
           {% endfor %}

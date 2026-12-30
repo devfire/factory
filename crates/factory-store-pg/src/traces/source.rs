@@ -118,8 +118,8 @@ impl PgStore {
 
     async fn trace_attempts(&self, run_id: RunId) -> Result<Vec<TraceAttempt>, RunStoreError> {
         let rows = sqlx::query(
-            "SELECT a.id, a.task_id, a.attempt_number, a.status, a.started_at, a.finished_at, \
-                    a.cost_usd, a.error_kind, a.skills_json, a.mcp_servers_json \
+            "SELECT a.id, a.task_id, a.attempt_number, a.status, a.exit_code, a.started_at, \
+                    a.finished_at, a.cost_usd, a.error_kind, a.skills_json, a.mcp_servers_json \
              FROM task_attempts a JOIN workflow_tasks t ON t.id = a.task_id \
              WHERE t.run_id = $1 \
              ORDER BY a.started_at, a.id",
@@ -139,6 +139,7 @@ impl PgStore {
                     number: u32::try_from(number)
                         .map_err(|_| decode_error("task_attempt", "attempt_number".to_owned()))?,
                     status: AttemptStatus::from_str(&status)?,
+                    exit_code: get(row, "exit_code")?,
                     started_at: get(row, "started_at")?,
                     finished_at: get(row, "finished_at")?,
                     cost: cost.map(CostUsd::try_from_micros).transpose()?,

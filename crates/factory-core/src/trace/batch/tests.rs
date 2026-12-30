@@ -47,6 +47,7 @@ fn fixture(recorded: Option<i64>, called: i64) -> Fixture {
             task_id: task,
             number: 1,
             status: AttemptStatus::Completed,
+            exit_code: Some(0),
             started_at: now,
             finished_at: Some(now),
             cost: recorded.map(usd),
@@ -135,6 +136,30 @@ fn unattributed_cost(batch: &ExportBatch) -> Option<i64> {
         | ExportDetail::Approval
         | ExportDetail::Call(_) => None,
     })
+}
+
+#[test]
+fn lease_expired_and_non_zero_exit_attempts_export_an_error_type() {
+    // #503: "lease_expired" must not fall through the old "expired" typo.
+    let mut lost = fixture(Some(100), 100);
+    lost.source.source.attempts[0].status = AttemptStatus::LeaseExpired;
+    let out = batch(lost, false, false);
+    assert_eq!(
+        out.spans.first().and_then(|s| s.error_type.as_deref()),
+        Some("lease_expired")
+    );
+
+    // #504: the common failure — a command/agent exiting 1.
+    let mut failed = fixture(Some(100), 100);
+    failed.source.source.attempts[0].exit_code = Some(1);
+    let out = batch(failed, false, false);
+    assert_eq!(
+        out.spans.first().and_then(|s| s.error_type.as_deref()),
+        Some("exit_1")
+    );
+
+    let ok = batch(fixture(Some(100), 100), false, false);
+    assert_eq!(ok.spans.first().and_then(|s| s.error_type.as_deref()), None);
 }
 
 #[test]

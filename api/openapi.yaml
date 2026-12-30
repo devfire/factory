@@ -12284,6 +12284,21 @@ components:
           - string
           - "null"
           format: date-time
+        error_type:
+          type:
+          - string
+          - "null"
+          description: |-
+            Failure category (`failed`, `lease_expired`, `exit_1`, …), when the
+            span did not succeed.
+        exit_code:
+          type:
+          - integer
+          - "null"
+          format: int32
+          description: |-
+            Harness exit code, on attempt spans. A completed attempt with a
+            non-zero code failed.
         kind:
           $ref: "#/components/schemas/TraceNodeKindDto"
         name:

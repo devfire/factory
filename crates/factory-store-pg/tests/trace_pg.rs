@@ -12,8 +12,8 @@ use factory_core::ids::{AttemptId, IdempotencyKey, RunId, WorkerId};
 use factory_core::model::{CostUsd, HarnessRequest, OutputSink, TaskOutcome};
 use factory_core::ports::{HarnessRunner, RunControlStore, RunWorkerStore};
 use factory_core::trace::{
-    LlmCall, SpanDetail, SpanRecord, SpanStatus, TokenCounts, ToolCall, TraceSettings, TraceSink,
-    TraceStore, assemble_trace,
+    ExportSource, ExportUnit, LlmCall, SpanDetail, SpanRecord, SpanStatus, TokenCounts, ToolCall,
+    TraceSettings, TraceSink, TraceStore, assemble_trace, build_export_batch,
 };
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
@@ -248,6 +248,34 @@ async fn concurrent_and_late_batches_are_kept_and_tenants_are_isolated(pool: PgP
             "{result:?}"
         );
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_non_zero_exit_attempt_is_exported_as_an_error(pool: PgPool) {
+    // #504: exit_code must reach the trace, and the exported attempt span
+    // must carry an error_type instead of looking successful.
+    let (store, auth, run_id) = traced_run(pool, 1).await;
+    let attempt = attempt_of(&store, run_id).await;
+    let source = store.load_trace_source(&auth, run_id).await.unwrap();
+    assert_eq!(source.attempts[0].exit_code, Some(1));
+    let batch = build_export_batch(
+        auth.tenant_id,
+        ExportUnit::Attempt(attempt),
+        ExportSource {
+            source,
+            spans: Vec::new(),
+            transcript: None,
+        },
+        false,
+        false,
+    );
+    assert_eq!(
+        batch
+            .spans
+            .first()
+            .and_then(|span| span.error_type.as_deref()),
+        Some("exit_1")
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

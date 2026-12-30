@@ -10,6 +10,7 @@ fn attempt(task: TaskId, cost: Option<i64>) -> TraceAttempt {
         task_id: task,
         number: 1,
         status: AttemptStatus::Completed,
+        exit_code: Some(0),
         started_at: Utc::now(),
         finished_at: Some(Utc::now()),
         cost: cost.map(usd),
@@ -91,6 +92,127 @@ fn cost_reconciles_exactly_over_and_under_the_recorded_calls() {
             .collect::<Vec<_>>(),
         vec![CostUsd::ZERO, usd(180), CostUsd::ZERO]
     );
+}
+
+#[test]
+fn lease_expired_and_non_zero_exit_attempts_are_failures() {
+    // #503/#504: lost and non-zero-exit attempts must not look successful.
+    assert_eq!(
+        attempt_outcome(AttemptStatus::LeaseExpired, None),
+        (SpanTone::Bad, Some("lease_expired".to_owned()))
+    );
+    assert_eq!(
+        attempt_outcome(AttemptStatus::Completed, Some(1)),
+        (SpanTone::Bad, Some("exit_1".to_owned()))
+    );
+    assert_eq!(
+        attempt_outcome(AttemptStatus::Completed, Some(0)),
+        (SpanTone::Ok, None)
+    );
+    assert_eq!(
+        attempt_outcome(AttemptStatus::Completed, None),
+        (SpanTone::Ok, None)
+    );
+    for status in [
+        AttemptStatus::Running,
+        AttemptStatus::Completed,
+        AttemptStatus::Failed,
+        AttemptStatus::LeaseExpired,
+        AttemptStatus::Cancelled,
+    ] {
+        let (tone, error) = attempt_outcome(status, Some(0));
+        assert_eq!(tone == SpanTone::Ok, status == AttemptStatus::Completed);
+        assert_eq!(
+            error.is_some(),
+            matches!(
+                status,
+                AttemptStatus::Failed | AttemptStatus::LeaseExpired | AttemptStatus::Cancelled
+            )
+        );
+    }
+}
+
+#[test]
+fn outcome_unknown_and_timed_out_spans_are_failures() {
+    // #505: these must not render with the successful colour.
+    assert_eq!(
+        task_outcome(TaskStatus::OutcomeUnknown),
+        (SpanTone::Bad, Some("outcome_unknown".to_owned()))
+    );
+    assert_eq!(
+        run_outcome(&RunStatus::TimedOut),
+        (SpanTone::Bad, Some("timed_out".to_owned()))
+    );
+    assert_eq!(
+        approval_outcome(ApprovalStatus::TimedOut),
+        (SpanTone::Bad, Some("timed_out".to_owned()))
+    );
+    for status in [
+        TaskStatus::Blocked,
+        TaskStatus::Ready,
+        TaskStatus::Running,
+        TaskStatus::WaitingApproval,
+        TaskStatus::Succeeded,
+        TaskStatus::Failed,
+        TaskStatus::RetryScheduled,
+        TaskStatus::OutcomeUnknown,
+        TaskStatus::Cancelled,
+    ] {
+        let (tone, error) = task_outcome(status);
+        assert_eq!(tone == SpanTone::Ok, status == TaskStatus::Succeeded);
+        assert_eq!(
+            error.is_some(),
+            matches!(
+                status,
+                TaskStatus::Failed | TaskStatus::OutcomeUnknown | TaskStatus::Cancelled
+            )
+        );
+    }
+    for status in [
+        ApprovalStatus::Pending,
+        ApprovalStatus::Approved,
+        ApprovalStatus::Rejected,
+        ApprovalStatus::TimedOut,
+        ApprovalStatus::Cancelled,
+    ] {
+        let (tone, error) = approval_outcome(status);
+        assert_eq!(tone == SpanTone::Ok, status == ApprovalStatus::Approved);
+        assert_eq!(
+            error.is_some(),
+            matches!(
+                status,
+                ApprovalStatus::Rejected | ApprovalStatus::TimedOut | ApprovalStatus::Cancelled
+            )
+        );
+    }
+}
+
+#[test]
+fn run_statuses_map_to_a_tone() {
+    for status in [
+        RunStatus::Pending,
+        RunStatus::Running,
+        RunStatus::WaitingApproval {
+            approval_id: ApprovalId::from_uuid(Uuid::new_v4()),
+        },
+        RunStatus::Succeeded,
+        RunStatus::Failed {
+            error_code: "x".to_owned(),
+            message: "y".to_owned(),
+        },
+        RunStatus::Cancelled,
+        RunStatus::TimedOut,
+    ] {
+        let (tone, error) = run_outcome(&status);
+        assert_eq!(tone == SpanTone::Ok, status == RunStatus::Succeeded);
+        assert_eq!(
+            error.is_some(),
+            matches!(
+                status,
+                RunStatus::Failed { .. } | RunStatus::Cancelled | RunStatus::TimedOut
+            )
+        );
+    }
 }
 
 #[test]

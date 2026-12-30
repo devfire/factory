@@ -16,6 +16,9 @@ pub(super) struct TraceRow {
     pub(super) depth: u8,
     pub(super) name: String,
     pub(super) status: &'static str,
+    /// Presentation tone (`ok`/`warn`/`bad`) shared with the exporter;
+    /// never derived from the raw status string.
+    pub(super) tone: &'static str,
     pub(super) start_ms: i64,
     /// Empty while the span is open.
     pub(super) end_ms: String,
@@ -88,6 +91,7 @@ fn tree_rows(nodes: &[TraceNode]) -> Vec<TraceRow> {
             depth,
             name: node.name.clone(),
             status: node.status,
+            tone: node.tone.as_str(),
             start_ms: node.started_at.timestamp_millis(),
             end_ms: node
                 .ended_at
@@ -108,4 +112,48 @@ fn tree_rows(nodes: &[TraceNode]) -> Vec<TraceRow> {
         );
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use factory_core::trace::{NodeKind, SpanTone};
+
+    fn node(status: &'static str, tone: SpanTone) -> TraceNode {
+        TraceNode {
+            span_id: "span".to_owned(),
+            parent_span_id: None,
+            kind: NodeKind::Attempt,
+            name: "attempt 1".to_owned(),
+            status,
+            tone,
+            error_type: None,
+            exit_code: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            task_id: None,
+            attempt_id: None,
+            cost: None,
+        }
+    }
+
+    #[test]
+    fn rows_carry_the_shared_tone_not_the_raw_status() {
+        // #505: lease_expired / outcome_unknown / timed_out must not render
+        // with the successful (ok) colour.
+        let rows = tree_rows(&[
+            node("lease_expired", SpanTone::Bad),
+            node("outcome_unknown", SpanTone::Bad),
+            node("timed_out", SpanTone::Bad),
+            node("completed", SpanTone::Ok),
+            node("cancelled", SpanTone::Warn),
+        ]);
+        assert_eq!(
+            rows.iter().map(|r| r.tone).collect::<Vec<_>>(),
+            ["bad", "bad", "bad", "ok", "warn"]
+        );
+        // The raw status is still shown as text.
+        assert_eq!(rows[0].status, "lease_expired");
+    }
 }

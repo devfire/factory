@@ -16,9 +16,9 @@ mod sink;
 mod store;
 
 pub use assemble::{
-    AttemptTrace, MAX_TRACE_NODES, ModelTotal, NodeKind, PromptRevision, Trace, TraceApproval,
-    TraceAttempt, TraceNode, TraceRevisions, TraceRun, TraceSource, TraceTask, TraceTotals,
-    assemble_trace, span_id, trace_id,
+    AttemptTrace, MAX_TRACE_NODES, ModelTotal, NodeKind, PromptRevision, SpanTone, Trace,
+    TraceApproval, TraceAttempt, TraceNode, TraceRevisions, TraceRun, TraceSource, TraceTask,
+    TraceTotals, assemble_trace, span_id, trace_id,
 };
 pub use batch::{ExportBatch, ExportDetail, ExportSpan, build_export_batch};
 pub use content::SpanContent;
