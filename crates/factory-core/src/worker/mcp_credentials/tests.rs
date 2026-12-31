@@ -3,8 +3,8 @@ use crate::error::McpStoreError;
 use crate::ids::McpServerId;
 use crate::ids::RunId;
 use crate::llm_crypto::{SecretEncryption, generate_keypair};
-use crate::mcp::{McpAuthStatus, McpOAuthMetadata, McpServerName, McpTransport};
-use crate::mcp_oauth::{McpRefreshError, McpRefreshedTokens};
+use crate::mcp::{McpAuthStatus, McpEndpointUrl, McpOAuthMetadata, McpServerName, McpTransport};
+use crate::mcp_oauth::{McpRefreshError, McpRefreshedTokens, McpTokenRefreshRequest};
 use async_trait::async_trait;
 use std::sync::Mutex;
 

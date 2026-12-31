@@ -1,9 +1,9 @@
+use super::skills::resolve_and_record_task_skills;
 use super::*;
-use crate::error::SkillStoreError;
+use crate::error::{HarnessError, SkillStoreError};
 use crate::ids::SkillId;
 use crate::ids::{AttemptId, TaskId};
-use crate::model::TaskAttempt;
-use crate::model::{NetworkAccess, OutputByteLimit, WorkspaceMode};
+use crate::model::{CostUsd, NetworkAccess, OutputByteLimit, TaskAttempt, WorkspaceMode};
 use crate::ports::{
     CompleteTaskTransition, FinishAttemptRequest, HarnessRunner, RunQueryStore, RunWorkerStore,
     ScheduleRetryTransition, SkillStore,

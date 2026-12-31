@@ -1,5 +1,8 @@
+mod local_credentials;
+mod oauth;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use factory_core::error::IdentityStoreError;
 use factory_core::identity::{
     AuthContext, ConsumedAuthRequest, DeviceCodeInfo, DevicePoll, ExternalIdentity, GroupSync,
@@ -7,17 +10,14 @@ use factory_core::identity::{
     NewSession, ResolvedSession, SyncOutcome, TenantMembershipInfo, TenantRole,
 };
 use factory_core::ids::Sha256Hex;
-use secrecy::{ExposeSecret, SecretString};
-use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::PgStore;
 use crate::db::{map_sqlx_err, purge_expired_rows};
-
 use crate::identity_helpers::{
-    DeviceCodeRow, MEMBERSHIP_ORDER, MembershipRow, MembershipSource, ResolvedRow, backend,
-    ensure_identity, insert_membership_audit, insert_session, lock_user, parse_kind, parse_role,
-    revoke_all_user_access, revoke_tenant_access, sync_login_in_tx, upsert_membership,
+    MEMBERSHIP_ORDER, MembershipRow, MembershipSource, ResolvedRow, ensure_identity,
+    insert_membership_audit, insert_session, lock_user, parse_kind, parse_role,
+    revoke_tenant_access, sync_login_in_tx, upsert_membership,
 };
 
 #[async_trait]
@@ -160,19 +160,7 @@ impl IdentityStore for PgStore {
         &self,
         request: &NewAuthRequest,
     ) -> Result<(), IdentityStoreError> {
-        sqlx::query(
-            "INSERT INTO oauth_auth_requests (state_sha256, code_verifier, next, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(request.state_sha256.as_str())
-        .bind(request.code_verifier.expose_secret())
-        .bind(&request.next)
-        .bind(request.expires_at)
-        .bind(request.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(())
+        self.create_auth_request_inner(request).await
     }
 
     async fn consume_auth_request(
@@ -180,68 +168,18 @@ impl IdentityStore for PgStore {
         state_sha256: &Sha256Hex,
         now: DateTime<Utc>,
     ) -> Result<Option<ConsumedAuthRequest>, IdentityStoreError> {
-        #[derive(FromRow)]
-        struct ConsumedRow {
-            code_verifier: String,
-            next: String,
-        }
-        let row = sqlx::query_as::<_, ConsumedRow>(
-            "DELETE FROM oauth_auth_requests \
-             WHERE state_sha256 = $1 AND expires_at > $2 \
-             RETURNING code_verifier, next",
-        )
-        .bind(state_sha256.as_str())
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(row.map(|r| ConsumedAuthRequest {
-            code_verifier: SecretString::from(r.code_verifier),
-            next: r.next,
-        }))
+        self.consume_auth_request_inner(state_sha256, now).await
     }
 
     async fn create_device_code(&self, code: &NewDeviceCode) -> Result<(), IdentityStoreError> {
-        sqlx::query(
-            "INSERT INTO oauth_device_codes \
-                 (device_code_sha256, user_code, interval_secs, next_poll_at, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(code.device_code_sha256.as_str())
-        .bind(&code.user_code)
-        .bind(i32::try_from(code.interval_secs).map_err(|_| backend("interval_secs out of range"))?)
-        .bind(code.next_poll_at)
-        .bind(code.expires_at)
-        .bind(code.created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(())
+        self.create_device_code_inner(code).await
     }
 
     async fn get_device_code_by_user_code(
         &self,
         user_code: &str,
     ) -> Result<Option<DeviceCodeInfo>, IdentityStoreError> {
-        let row = sqlx::query_as::<_, DeviceCodeRow>(
-            "SELECT user_code, expires_at, interval_secs, next_poll_at, \
-                    authorized_at, consumed_at, user_id, tenant_id, \
-                    approver_session_expires_at \
-             FROM oauth_device_codes WHERE user_code = $1",
-        )
-        .bind(user_code)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(row.map(|r| DeviceCodeInfo {
-            user_code: r.user_code,
-            expires_at: r.expires_at,
-            authorized_at: r.authorized_at,
-            consumed_at: r.consumed_at,
-            user_id: r.user_id,
-            tenant_id: r.tenant_id,
-            approver_session_expires_at: r.approver_session_expires_at,
-        }))
+        self.get_device_code_by_user_code_inner(user_code).await
     }
 
     async fn authorize_device_code(
@@ -252,22 +190,14 @@ impl IdentityStore for PgStore {
         approver_session_expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, IdentityStoreError> {
-        let res = sqlx::query(
-            "UPDATE oauth_device_codes \
-             SET authorized_at = $2, user_id = $3, tenant_id = $4, \
-                 approver_session_expires_at = $5 \
-             WHERE user_code = $1 AND consumed_at IS NULL \
-               AND expires_at > $2 AND authorized_at IS NULL",
+        self.authorize_device_code_inner(
+            user_code,
+            user_id,
+            tenant_id,
+            approver_session_expires_at,
+            now,
         )
-        .bind(user_code)
-        .bind(now)
-        .bind(user_id)
-        .bind(tenant_id)
-        .bind(approver_session_expires_at)
-        .execute(&self.pool)
         .await
-        .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected() > 0)
     }
 
     async fn poll_device_code(
@@ -276,101 +206,8 @@ impl IdentityStore for PgStore {
         new_session: &NewSession,
         now: DateTime<Utc>,
     ) -> Result<DevicePoll, IdentityStoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let row = sqlx::query_as::<_, DeviceCodeRow>(
-            "SELECT user_code, expires_at, interval_secs, next_poll_at, \
-                    authorized_at, consumed_at, user_id, tenant_id, \
-                    approver_session_expires_at \
-             FROM oauth_device_codes WHERE device_code_sha256 = $1 FOR UPDATE",
-        )
-        .bind(device_code_sha256.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        let Some(row) = row else {
-            return Ok(DevicePoll::Unknown);
-        };
-        // Consumed is checked before expiry: a consumed code stays consumed.
-        if row.consumed_at.is_some() {
-            return Ok(DevicePoll::Consumed);
-        }
-        if row.expires_at <= now {
-            return Ok(DevicePoll::Expired);
-        }
-        if row.authorized_at.is_some() {
-            // user_id/tenant_id are SET NULL on user/tenant delete, and
-            // callers pass Uuid::nil() placeholders in new_session: never
-            // fall back to them (FK violation / 500). Reject cleanly and
-            // verify the approved pair still holds a membership.
-            let (Some(uid), Some(tid)) = (row.user_id, row.tenant_id) else {
-                return Ok(DevicePoll::Denied);
-            };
-            // The approval is only as fresh as the session that signed it.
-            if let Some(cap) = row.approver_session_expires_at
-                && cap <= now
-            {
-                return Ok(DevicePoll::Denied);
-            }
-            let is_member: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM tenant_memberships m \
-                 WHERE m.tenant_id = $1 AND m.user_id = $2 \
-                   AND NOT EXISTS(SELECT 1 FROM local_credentials c \
-                       WHERE c.user_id = m.user_id AND c.disabled_at IS NOT NULL))",
-            )
-            .bind(tid)
-            .bind(uid)
-            .fetch_one(&mut *tx)
+        self.poll_device_code_inner(device_code_sha256, new_session, now)
             .await
-            .map_err(map_sqlx_err)?;
-            if !is_member {
-                return Ok(DevicePoll::Denied);
-            }
-            let mut session = new_session.clone();
-            session.user_id = uid;
-            session.tenant_id = tid;
-            if let Some(cap) = row.approver_session_expires_at {
-                session.expires_at = session.expires_at.min(cap);
-            }
-            let expires_at = session.expires_at;
-            insert_session(&mut tx, &session).await?;
-            sqlx::query(
-                "UPDATE oauth_device_codes SET consumed_at = $2 WHERE device_code_sha256 = $1",
-            )
-            .bind(device_code_sha256.as_str())
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            tx.commit().await.map_err(map_sqlx_err)?;
-            return Ok(DevicePoll::Authorized { expires_at });
-        }
-        if now < row.next_poll_at {
-            let interval_secs = i64::from((row.interval_secs * 2).min(60));
-            let next_poll_at = now + Duration::seconds(interval_secs);
-            sqlx::query(
-                "UPDATE oauth_device_codes SET interval_secs = $2, next_poll_at = $3 \
-                 WHERE device_code_sha256 = $1",
-            )
-            .bind(device_code_sha256.as_str())
-            .bind(i32::try_from(interval_secs).map_err(|_| backend("interval_secs out of range"))?)
-            .bind(next_poll_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-            tx.commit().await.map_err(map_sqlx_err)?;
-            return Ok(DevicePoll::SlowDown { interval_secs });
-        }
-        let next_poll_at = now + Duration::seconds(i64::from(row.interval_secs));
-        sqlx::query(
-            "UPDATE oauth_device_codes SET next_poll_at = $2 WHERE device_code_sha256 = $1",
-        )
-        .bind(device_code_sha256.as_str())
-        .bind(next_poll_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(DevicePoll::Pending)
     }
 
     async fn list_user_tenants(
@@ -534,50 +371,15 @@ impl IdentityStore for PgStore {
         password_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<SyncOutcome, IdentityStoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        let outcome = sync_login_in_tx(
-            &mut tx,
-            "local",
-            &ExternalIdentity {
-                subject: username.to_owned(),
-                login: username.to_owned(),
-                email: None,
-            },
-            &[],
-            now,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO local_credentials (user_id, username, password_hash, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $4) \
-             ON CONFLICT (username) DO UPDATE SET user_id = EXCLUDED.user_id, \
-                 password_hash = EXCLUDED.password_hash, updated_at = EXCLUDED.updated_at, \
-                 disabled_at = NULL",
-        )
-        .bind(outcome.user_id)
-        .bind(username)
-        .bind(password_hash)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        revoke_all_user_access(&mut tx, outcome.user_id, now).await?;
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(outcome)
+        self.upsert_local_user_inner(username, password_hash, now)
+            .await
     }
 
     async fn local_password_hash(
         &self,
         username: &str,
     ) -> Result<Option<String>, IdentityStoreError> {
-        sqlx::query_scalar(
-            "SELECT password_hash FROM local_credentials \
-             WHERE username = $1 AND disabled_at IS NULL",
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
+        self.local_password_hash_inner(username).await
     }
 
     async fn insert_local_user_if_absent(
@@ -586,55 +388,12 @@ impl IdentityStore for PgStore {
         password_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, IdentityStoreError> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
-        // Fast path check inside the transaction; the INSERT below is the
-        // race arbiter (ON CONFLICT DO NOTHING), so two first-start replicas
-        // cannot both insert. sync_login is idempotent for the same subject,
-        // so the losing replica's user/tenant creation is harmless.
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM local_credentials WHERE username = $1)",
-        )
-        .bind(username)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?;
-        if exists {
-            tx.commit().await.map_err(map_sqlx_err)?;
-            return Ok(false);
-        }
-        let outcome = sync_login_in_tx(
-            &mut tx,
-            "local",
-            &ExternalIdentity {
-                subject: username.to_owned(),
-                login: username.to_owned(),
-                email: None,
-            },
-            &[],
-            now,
-        )
-        .await?;
-        let inserted = sqlx::query(
-            "INSERT INTO local_credentials (user_id, username, password_hash, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $4) ON CONFLICT (username) DO NOTHING",
-        )
-        .bind(outcome.user_id)
-        .bind(username)
-        .bind(password_hash)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_err)?
-        .rows_affected();
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(inserted > 0)
+        self.insert_local_user_if_absent_inner(username, password_hash, now)
+            .await
     }
 
     async fn has_local_user(&self) -> Result<bool, IdentityStoreError> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_credentials)")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| IdentityStoreError::from(map_sqlx_err(e)))
+        self.has_local_user_inner().await
     }
 
     async fn purge_identity_transients(

@@ -1,25 +1,27 @@
+mod editor;
+mod mcp_bindings;
+
 use askama::Template;
-use axum::extract::{Extension, Form, Path, Query, State};
-use axum::http::HeaderMap;
-use axum::response::{Redirect, Response};
-use factory_api::dto::{
-    CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, MAX_WORKFLOWS_LIST_LIMIT,
-    WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
-};
+use axum::extract::{Extension, Path, Query, State};
+use axum::response::Response;
+use factory_api::dto::MAX_WORKFLOWS_LIST_LIMIT;
 use factory_api::error::ApiError;
-use factory_api::handlers::{ApiJson, idempotency_key, idempotent_json};
 use factory_api::services::runs::WorkflowSnapshot;
 use factory_core::identity::AuthContext;
-use factory_core::ids::{McpServerId, WorkflowId};
-use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
+use factory_core::ids::WorkflowId;
 use factory_core::model::{Workflow, WorkflowDetail, WorkflowRevision};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub use editor::{
+    SafeScriptJson, create_workflow, create_workflow_revision, delete_workflow, workflow_edit,
+    workflow_new,
+};
+pub use mcp_bindings::{bind_workflow_mcp, unbind_workflow_mcp};
+
+use self::mcp_bindings::{McpBindingRow, McpServerOption, load_mcp_bindings};
 use super::common::{
-    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, TenantSwitcher, fmt_ts, internal_error, render_html,
-    require_csrf, tenant_switcher,
+    MAX_UI_RUNS, MAX_UI_WORKFLOW_RUNS, TenantSwitcher, fmt_ts, render_html, tenant_switcher,
 };
 use super::rows::RunRow;
 use super::states::{WorkflowStateRow, state_rows};
@@ -27,36 +29,6 @@ use super::workflow::{Pipeline, preview_pipeline};
 use super::workflow_llm_bindings::{LlmBindingRow, LlmProviderOption, load_workflow_llm_bindings};
 use crate::WebState;
 use crate::auth::CsrfToken;
-
-/// JSON escaped for safe embedding inside `<script type="application/json">`.
-pub struct SafeScriptJson(String);
-
-impl SafeScriptJson {
-    /// Serializes `value` to JSON.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ApiError` if serialization fails.
-    pub fn from_value<T: Serialize>(value: &T) -> Result<Self, ApiError> {
-        let raw = serde_json::to_string(value)
-            .map_err(|_| internal_error("failed to serialize editor payload"))?;
-        // Escape `<`, `>`, `&` so `<!--` cannot enter the script-data
-        // double-escaped state (WHATWG HTML5 §13.2.5.17–19) and corrupt the
-        // DOM / break out of the `<script>` block, plus U+2028/2029.
-        Ok(Self(
-            raw.replace('&', "\\u0026")
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029"),
-        ))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 /// One saved workflow: rendered in the SSR table and serialized in the
 /// `/ui/workflows/events` SSE snapshot, so the client renders rows
@@ -128,6 +100,7 @@ pub(crate) fn workflows_snapshot(
     })?;
     Ok(WorkflowsSnapshot { signature, json })
 }
+
 struct SnapshotRow {
     name: String,
     sha256: String,
@@ -135,6 +108,7 @@ struct SnapshotRow {
     runs_count: u64,
     latest_run: String,
 }
+
 struct RevisionRow {
     revision: u32,
     sha_short: String,
@@ -150,22 +124,6 @@ struct WorkflowsTemplate {
     tenant_switcher: TenantSwitcher,
     saved: Vec<SavedRow>,
     snapshots: Vec<SnapshotRow>,
-}
-
-pub struct McpBindingRow {
-    pub server_id: String,
-    pub name: String,
-    pub ceiling: String,
-}
-
-pub struct McpServerOption {
-    pub id: String,
-    pub name: String,
-    pub bound: bool,
-    /// Comma-joined current ceiling, prefilled into the bind form so
-    /// re-submitting a bound server cannot silently widen it to all tools.
-    /// Empty when unbound or when the binding already allows all tools.
-    pub allowed_tools: String,
 }
 
 /// The saved-workflow view carries identity, revisions and bindings;
@@ -265,31 +223,9 @@ struct WorkflowDetailTemplate {
     yaml: String,
 }
 
-#[derive(Template)]
-#[template(path = "workflow_editor.html")]
-struct WorkflowEditorTemplate {
-    csrf_token: String,
-    tenant_switcher: TenantSwitcher,
-    title: String,
-    back_href: String,
-    initial_json: SafeScriptJson,
-}
-
 #[derive(Deserialize)]
 pub struct RevisionQuery {
     revision: Option<u32>,
-}
-
-#[derive(Deserialize)]
-pub struct NewWorkflowQuery {
-    from_snapshot: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArchiveWorkflowForm {
-    #[serde(default)]
-    csrf_token: String,
 }
 
 async fn load_revision(
@@ -307,22 +243,6 @@ async fn load_revision(
         Some(n) => workflows.revision(auth, wf_id, n).await?,
     };
     Ok((detail, rev))
-}
-
-fn editor_page(
-    csrf: String,
-    tenant_switcher: TenantSwitcher,
-    title: String,
-    back_href: String,
-    payload: &Value,
-) -> Result<Response, ApiError> {
-    render_html(&WorkflowEditorTemplate {
-        csrf_token: csrf,
-        tenant_switcher,
-        title,
-        back_href,
-        initial_json: SafeScriptJson::from_value(payload)?,
-    })
 }
 
 fn fill_from_yaml(yaml: &str) -> (String, String, Option<Pipeline>, Vec<WorkflowStateRow>) {
@@ -387,170 +307,6 @@ pub async fn workflows(
     })
 }
 
-pub const ALL_TOOLS_COPY: &str =
-    "All tools (includes any current and future tools exposed by this server)";
-
-#[must_use]
-pub fn ceiling_copy(allowed_tools: Option<&[String]>) -> String {
-    match allowed_tools {
-        None => ALL_TOOLS_COPY.to_owned(),
-        Some(tools) => tools.join(", "),
-    }
-}
-
-/// Loads the tenant's MCP servers and the bindings of `workflow_id` (none for
-/// an unsaved workflow). Store failures propagate: rendered as empty lists
-/// they would tell an admin that nothing is bound.
-async fn load_mcp(
-    state: &WebState,
-    auth: &AuthContext,
-    workflow_id: Option<Uuid>,
-) -> Result<(Vec<WorkflowMcpBinding>, Vec<McpServerRecord>), ApiError> {
-    let service = state.api.mcp_servers();
-    let bindings = match workflow_id {
-        Some(id) => service.workflow_bindings(auth, id).await?,
-        None => Vec::new(),
-    };
-    let servers = service.list(auth).await?;
-    Ok((bindings, servers))
-}
-
-async fn load_mcp_bindings(
-    state: &WebState,
-    auth: &AuthContext,
-    workflow_id: Uuid,
-) -> Result<(Vec<McpBindingRow>, Vec<McpServerOption>), ApiError> {
-    let (bindings, servers) = load_mcp(state, auth, Some(workflow_id)).await?;
-    let by_server: std::collections::HashMap<_, String> = bindings
-        .iter()
-        .map(|b| {
-            (
-                b.mcp_server_id,
-                b.allowed_tools
-                    .as_deref()
-                    .map_or_else(String::new, |tools| tools.join(", ")),
-            )
-        })
-        .collect();
-    let bindings = bindings
-        .into_iter()
-        .map(|b| McpBindingRow {
-            server_id: b.mcp_server_id.to_string(),
-            ceiling: ceiling_copy(b.allowed_tools.as_deref()),
-            name: b.name,
-        })
-        .collect();
-    let servers = servers
-        .iter()
-        .map(|s| {
-            let bound = by_server.contains_key(&s.id);
-            McpServerOption {
-                id: s.id.to_string(),
-                name: s.name.as_str().to_owned(),
-                bound,
-                allowed_tools: by_server.get(&s.id).cloned().unwrap_or_default(),
-            }
-        })
-        .collect();
-    Ok((bindings, servers))
-}
-
-async fn editor_mcp_payload(
-    state: &WebState,
-    auth: &AuthContext,
-    workflow_id: Option<Uuid>,
-) -> Result<Value, ApiError> {
-    let (bindings, servers) = load_mcp(state, auth, workflow_id).await?;
-    let list: Vec<Value> = servers
-        .iter()
-        .map(|s| {
-            let binding = bindings.iter().find(|b| b.mcp_server_id == s.id);
-            json!({
-                "id": s.id.to_string(),
-                "name": s.name.as_str(),
-                "bound": binding.is_some(),
-                "binding_allowed_tools": binding.and_then(|b| b.allowed_tools.clone()),
-                "ceiling_copy": binding.map_or_else(|| ALL_TOOLS_COPY.to_owned(), |b| ceiling_copy(b.allowed_tools.as_deref())),
-            })
-        })
-        .collect();
-    Ok(Value::Array(list))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BindMcpForm {
-    #[serde(default)]
-    csrf_token: String,
-    #[serde(default)]
-    allowed_tools: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnbindMcpForm {
-    #[serde(default)]
-    csrf_token: String,
-}
-
-/// Splits the form's comma-separated ceiling. A blank field means all tools;
-/// anything else is a list, which the service rejects if it names none.
-fn parse_allowed_tools(raw: Option<&str>) -> Option<Vec<String>> {
-    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(
-        raw.split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    )
-}
-
-/// `POST /ui/workflows/{workflow_id}/mcp-servers/{server_id}/bind` (admin)
-///
-/// # Errors
-///
-/// Returns `ApiError` on CSRF/admin failure, invalid tool names, or store failure.
-pub async fn bind_workflow_mcp(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    Path((workflow_id, server_id)): Path<(Uuid, Uuid)>,
-    Form(form): Form<BindMcpForm>,
-) -> Result<Redirect, ApiError> {
-    require_csrf(&csrf, Some(&form.csrf_token))?;
-    state
-        .api
-        .mcp_servers()
-        .bind_workflow(
-            &auth,
-            workflow_id,
-            McpServerId::from_uuid(server_id),
-            parse_allowed_tools(form.allowed_tools.as_deref()),
-        )
-        .await?;
-    Ok(Redirect::to(&format!("/ui/workflows/{workflow_id}")))
-}
-
-/// `POST /ui/workflows/{workflow_id}/mcp-servers/{server_id}/unbind` (admin)
-///
-/// # Errors
-///
-/// Returns `ApiError` on CSRF/admin failure or store failure.
-pub async fn unbind_workflow_mcp(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    Path((workflow_id, server_id)): Path<(Uuid, Uuid)>,
-    Form(form): Form<UnbindMcpForm>,
-) -> Result<Redirect, ApiError> {
-    require_csrf(&csrf, Some(&form.csrf_token))?;
-    state
-        .api
-        .mcp_servers()
-        .unbind_workflow(&auth, workflow_id, McpServerId::from_uuid(server_id))
-        .await?;
-    Ok(Redirect::to(&format!("/ui/workflows/{workflow_id}")))
-}
 /// `GET /ui/workflows/{workflow_id}?revision=N` — saved workflow detail & revision history.
 ///
 /// # Errors
@@ -668,157 +424,6 @@ pub async fn workflow_snapshot(
         runs: runs.iter().map(RunRow::from).collect(),
         yaml,
     })
-}
-
-/// `GET /ui/workflows/new` — editor initialized blank or from an inline run snapshot.
-///
-/// # Errors
-///
-/// Returns `ApiError` on store failure or unknown snapshot.
-pub async fn workflow_new(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    Query(q): Query<NewWorkflowQuery>,
-) -> Result<Response, ApiError> {
-    let (snapshot_yaml, from_snapshot) = match &q.from_snapshot {
-        Some(raw) => {
-            let snapshot = state.api.runs().snapshot(&auth, raw, 1).await?;
-            (Some(snapshot.workflow_yaml), Some(raw.clone()))
-        }
-        None => (None, None),
-    };
-    // Existing definitions (snapshot, older revision) parse leniently:
-    // they were valid when written and must stay openable. A new workflow
-    // has nothing to parse: the canvas starts blank.
-    let parsed = snapshot_yaml
-        .as_deref()
-        .map(factory_dsl::parse_and_validate_existing);
-    let def = parsed.as_ref().and_then(|p| p.as_ref().ok());
-    let def_error = parsed
-        .as_ref()
-        .and_then(|p| p.as_ref().err())
-        .map(ToString::to_string);
-    let yaml = snapshot_yaml.unwrap_or_default();
-    let name = def.map_or("", |d| d.name.as_str());
-    let (title, back_href) = match &from_snapshot {
-        Some(sha) => (
-            format!(
-                "Open {} in Designer",
-                if name.is_empty() { "snapshot" } else { name }
-            ),
-            format!("/ui/workflows/snapshots/{sha}"),
-        ),
-        None => ("New Workflow".to_owned(), "/ui/workflows".to_owned()),
-    };
-    let mcp_servers = editor_mcp_payload(&state, &auth, None).await?;
-    let payload = json!({ "mode": "new", "draftScope": format!("{}:{}", auth.user_id, auth.tenant_id), "tenantSlug": auth.tenant_slug, "csrfToken": csrf.0, "yaml": yaml, "def": def, "defError": def_error, "layout": null, "name": name, "description": "", "archived": false, "fromSnapshot": from_snapshot, "mcpServers": mcp_servers });
-    editor_page(
-        csrf.0,
-        tenant_switcher(&state, &auth).await,
-        title,
-        back_href,
-        &payload,
-    )
-}
-
-/// `GET /ui/workflows/{workflow_id}/edit?revision=N` — editor preloaded with a revision.
-///
-/// # Errors
-///
-/// Returns `ApiError` on store failure or unknown workflow.
-pub async fn workflow_edit(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    Path(id): Path<Uuid>,
-    Query(q): Query<RevisionQuery>,
-) -> Result<Response, ApiError> {
-    let (detail, rev) = load_revision(&state, &auth, WorkflowId::from_uuid(id), q.revision).await?;
-    let parsed = factory_dsl::parse_and_validate_existing(&rev.workflow_yaml);
-    let def = parsed.as_ref().ok();
-    let def_error = parsed.as_ref().err().map(ToString::to_string);
-    let mcp_servers = editor_mcp_payload(&state, &auth, Some(id)).await?;
-    let payload = json!({ "mode": "edit", "draftScope": format!("{}:{}", auth.user_id, auth.tenant_id), "tenantSlug": auth.tenant_slug, "workflowId": id, "csrfToken": csrf.0, "name": detail.workflow.name, "description": detail.workflow.description, "editingRevision": rev.revision, "latestRevision": detail.workflow.latest_revision, "latestSha256": detail.revision.workflow_sha256.as_str(), "archived": detail.workflow.archived_at.is_some(), "yaml": rev.workflow_yaml, "def": def, "defError": def_error, "layout": rev.layout.map(WorkflowLayoutDto::from), "mcpServers": mcp_servers });
-    editor_page(
-        csrf.0,
-        tenant_switcher(&state, &auth).await,
-        format!("Edit {} (r{})", detail.workflow.name, rev.revision),
-        format!("/ui/workflows/{id}"),
-        &payload,
-    )
-}
-
-fn csrf_header(headers: &HeaderMap) -> Option<&str> {
-    headers.get("x-csrf-token").and_then(|v| v.to_str().ok())
-}
-
-/// `POST /ui/workflows` — create a new saved workflow (`r1`).
-///
-/// # Errors
-///
-/// Returns `ApiError` on CSRF check, a missing `Idempotency-Key`, RBAC,
-/// validation, or store failure.
-pub async fn create_workflow(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    headers: HeaderMap,
-    ApiJson(body): ApiJson<CreateWorkflowApiRequest>,
-) -> Result<Response, ApiError> {
-    require_csrf(&csrf, csrf_header(&headers))?;
-    let key = idempotency_key(&headers)?;
-    let outcome = state
-        .api
-        .workflows()
-        .create(&auth, &key, body.into())
-        .await?;
-    Ok(idempotent_json::<_, WorkflowDetailResponse>(outcome))
-}
-
-/// `POST /ui/workflows/{workflow_id}/revisions` — publish `rN+1`.
-///
-/// # Errors
-///
-/// Returns `ApiError` on CSRF check, a missing `Idempotency-Key`, RBAC,
-/// validation, a revision or archive conflict, or store failure.
-pub async fn create_workflow_revision(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    Path(id): Path<Uuid>,
-    headers: HeaderMap,
-    ApiJson(body): ApiJson<CreateWorkflowRevisionApiRequest>,
-) -> Result<Response, ApiError> {
-    require_csrf(&csrf, csrf_header(&headers))?;
-    let key = idempotency_key(&headers)?;
-    let outcome = state
-        .api
-        .workflows()
-        .create_revision(&auth, WorkflowId::from_uuid(id), &key, body.into())
-        .await?;
-    Ok(idempotent_json::<_, WorkflowRevisionResponse>(outcome))
-}
-
-/// `POST /ui/workflows/{workflow_id}/delete` — archive (soft-delete) workflow → `303` to `/ui/workflows`.
-///
-/// # Errors
-///
-/// Returns `ApiError` on CSRF check, RBAC, or store failure.
-pub async fn delete_workflow(
-    State(state): State<WebState>,
-    Extension(auth): Extension<AuthContext>,
-    Extension(csrf): Extension<CsrfToken>,
-    Path(id): Path<Uuid>,
-    Form(form): Form<ArchiveWorkflowForm>,
-) -> Result<Redirect, ApiError> {
-    require_csrf(&csrf, Some(&form.csrf_token))?;
-    state
-        .api
-        .workflows()
-        .archive(&auth, WorkflowId::from_uuid(id))
-        .await?;
-    Ok(Redirect::to("/ui/workflows"))
 }
 
 #[cfg(test)]

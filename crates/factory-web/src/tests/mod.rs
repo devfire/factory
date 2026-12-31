@@ -3,14 +3,17 @@ mod tenant_switch;
 mod workflow_validate;
 
 use crate::UiRoute;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::middleware::{
     CSP_HEADER, STRICT_UI_CSP, X_CONTENT_TYPE_OPTIONS, loopback_csp, metric_method,
+    security_headers_middleware,
 };
 use async_trait::async_trait;
 use axum::extract::Request;
+use axum::middleware as axum_mw;
+use axum::routing::post;
 use chrono::{DateTime, TimeZone, Utc};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
 use factory_core::identity::{

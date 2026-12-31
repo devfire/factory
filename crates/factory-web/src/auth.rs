@@ -1,27 +1,33 @@
+mod cookies;
+mod session;
+
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Extension, Form, FromRequest, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use factory_api::auth::{LoginAllowlist, hash_session_token};
-use factory_api::auth_service::{AuthError, AuthService, IssuedSession, mint_session_id};
-use factory_api::dto::TenantSwitchRequest;
-use factory_api::error::ApiError;
-use factory_api::handlers::ApiJson;
-use factory_core::identity::{
-    AuthContext, IdentityProvider, IdentityStore, ResolvedSession, SessionKind,
-};
+use factory_api::auth_service::{AuthError, AuthService, mint_session_id};
+use factory_core::identity::{IdentityProvider, IdentityStore, SessionKind};
 use factory_core::ports::Clock;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use url::Url;
 
 pub use crate::connect_flow::BrowserFlowState;
+pub use crate::origin::reject_cross_origin_post;
+pub(crate) use cookies::{
+    append_cookie, clear_state_cookie_value, cookie_named, cookie_session_id, require_csrf,
+    safe_next, session_cookie_value, start_session, state_cookie_value, tokens_match,
+    verify_state_cookie,
+};
+pub use cookies::{csrf_matches, csrf_token_for};
+pub(crate) use session::{
+    authenticate_request, authenticate_request_full, session_store_unavailable,
+};
+pub use session::{csrf_endpoint, require_ui_auth, tenant_switch};
 
 /// Name of the `HttpOnly` cookie carrying the UI session.
 pub const SESSION_COOKIE: &str = "factory_session";
@@ -133,7 +139,7 @@ pub(crate) fn render_login_opts(
     } else {
         let seed = mint_session_id();
         let secure = auth.origin_policy().request_is_https(headers, peer);
-        let cookie = login_csrf_cookie_value(&seed, secure);
+        let cookie = cookies::login_csrf_cookie_value(&seed, secure);
         (seed, Some(cookie))
     };
     let template = LoginTemplate {
@@ -161,264 +167,6 @@ pub(crate) fn render_login_opts(
         append_cookie(&mut res, &cookie);
     }
     res
-}
-
-/// One-way derivation: `SHA-256("factory-csrf-v1\0" || token)`, hex-encoded.
-/// Leaking a rendered token therefore does not leak the session token.
-#[must_use]
-pub fn csrf_token_for(token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"factory-csrf-v1\0");
-    hasher.update(token.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
-
-/// Constant-time equality so token checks do not leak prefix matches.
-pub(crate) fn tokens_match(expected: &str, provided: &str) -> bool {
-    expected.as_bytes().ct_eq(provided.as_bytes()).into()
-}
-
-/// True when `provided` matches the session-bound [`CsrfToken`] extension
-/// populated once by [`require_ui_auth`].
-///
-/// Performs a pure constant-time comparison without hitting the store
-/// a second time.
-#[must_use]
-pub fn csrf_matches(expected: &CsrfToken, provided: Option<&str>) -> bool {
-    provided.is_some_and(|candidate| tokens_match(&expected.0, candidate))
-}
-
-/// Rejects requests whose candidate CSRF token does not match the session's
-/// [`CsrfToken`] extension.
-///
-/// # Errors
-///
-/// Returns a `403 Forbidden` [`ApiError`] on mismatch or missing token.
-pub(crate) fn require_csrf(csrf: &CsrfToken, token: Option<&str>) -> Result<(), ApiError> {
-    if csrf_matches(csrf, token) {
-        Ok(())
-    } else {
-        Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "urn:factory:error:csrf",
-            "Forbidden",
-            "CSRF validation failed",
-        ))
-    }
-}
-
-pub use crate::origin::reject_cross_origin_post;
-
-/// Only same-origin UI paths may be post-login destinations; anything else
-/// (absolute URLs, `//host`, backslash tricks) falls back to `/ui`.
-pub(crate) fn safe_next(next: Option<&str>) -> String {
-    let Some(next) = next.map(str::trim).filter(|n| !n.is_empty()) else {
-        return "/ui".to_owned();
-    };
-    // The device-approval page is the one non-`/ui` post-login destination:
-    // `factory login` sends unauthenticated browsers there, and sign-in must
-    // return them to it (with `?user_code=…`) so they can approve the CLI.
-    let is_ui_path = next == "/ui"
-        || next.starts_with("/ui/")
-        || next.starts_with("/ui?")
-        || next.starts_with("/ui#")
-        || next == "/auth/device"
-        || next.starts_with("/auth/device?")
-        || next.starts_with("/auth/device#");
-    // `is_ascii` matters: `Redirect::to` panics on non-ASCII bytes in axum 0.8.
-    if next.is_ascii() && is_ui_path && !next.contains('\\') && !next.chars().any(char::is_control)
-    {
-        next.to_owned()
-    } else {
-        "/ui".to_owned()
-    }
-}
-
-pub(crate) fn session_cookie_value(
-    session_id: &str,
-    secure: bool,
-    max_age_secs: Option<u32>,
-) -> String {
-    // `SameSite=Lax; Path=/` (spec): deep links into /ui stay logged in and
-    // /auth can share the cookie; UI POSTs are protected by CSRF tokens.
-    let max_age = max_age_secs.unwrap_or(0);
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!(
-        "{SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}"
-    )
-}
-
-/// Pre-session CSRF cookie. `Lax` rather than `Strict`: a cross-site link to
-/// the sign-in page must still send it, or each such visit would replace it and
-/// invalidate forms already open. Neither is sent on a cross-site POST.
-fn login_csrf_cookie_value(seed: &str, secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!("{LOGIN_CSRF_COOKIE}={seed}; Path=/; HttpOnly; SameSite=Lax{secure_attr}")
-}
-
-/// OAuth state cookie: `SameSite=Lax` is load-bearing — GitHub's callback
-/// redirect is a cross-site top-level navigation, and `Strict` would
-/// withhold the cookie and break every login.
-pub(crate) fn state_cookie_value(state: &str, secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!(
-        "{STATE_COOKIE}={state}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age={AUTH_REQUEST_TTL_SECS}{secure_attr}"
-    )
-}
-
-pub(crate) fn clear_state_cookie_value(secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!("{STATE_COOKIE}=; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}")
-}
-
-pub(crate) fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
-    // `get_all`: cookies may be split across multiple Cookie headers (HTTP/2).
-    for raw in headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-    {
-        for pair in raw.split(';') {
-            let Some(value) = pair
-                .trim()
-                .strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix('='))
-            else {
-                continue;
-            };
-            let value = value.trim();
-            if !value.is_empty() && value.len() <= 128 && value.is_ascii() {
-                return Some(value.to_owned());
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn append_cookie(res: &mut Response, value: &str) {
-    if let Ok(cookie) = HeaderValue::try_from(value) {
-        res.headers_mut().append(header::SET_COOKIE, cookie);
-    }
-}
-
-/// Plants the cookie of a freshly issued browser session.
-pub(crate) fn append_session_cookie(res: &mut Response, session: &IssuedSession, secure: bool) {
-    let cookie = session_cookie_value(
-        session.token.expose_secret(),
-        secure,
-        Some(session.expires_in),
-    );
-    append_cookie(res, &cookie);
-}
-
-/// Lands a completed sign-in on `next` with its session cookie.
-pub(crate) fn start_session(session: &IssuedSession, secure: bool, next: &str) -> Response {
-    let mut res = Redirect::to(next).into_response();
-    append_session_cookie(&mut res, session, secure);
-    res
-}
-
-pub(crate) fn verify_state_cookie(
-    headers: &HeaderMap,
-    code: Option<String>,
-    state: Option<String>,
-) -> Result<(String, String), &'static str> {
-    let (Some(code), Some(query_state)) = (code, state) else {
-        return Err(
-            "Missing code or state: the provider callback URL did not carry both the \
-             `code` and `state` query parameters, so there is nothing to verify or \
-             exchange. Restart the connection from Factory and let the provider \
-             redirect back without editing the callback URL.",
-        );
-    };
-    let Some(cookie_state) = cookie_named(headers, STATE_COOKIE) else {
-        return Err(
-            "Missing state cookie: the browser did not send the `factory_oauth_state` \
-             cookie that Factory set when this login started, so the callback cannot \
-             be tied to the login attempt and was rejected before any credential was \
-             exchanged. This usually means the callback arrived on a different host \
-             than the page you started from (for example starting on `localhost` but \
-             returning to `127.0.0.1` — cookies are not shared between those hosts), \
-             the cookie expired (logins must finish within 10 minutes), it was \
-             cleared, or the browser blocked it. Restart the connection from the \
-             same address you will return to, in the same browser and window, and \
-             complete the provider sign-in promptly.",
-        );
-    };
-    if !tokens_match(&cookie_state, &query_state) {
-        return Err(
-            "State mismatch: the `state` in the provider callback URL does not match \
-             the `factory_oauth_state` cookie set when this login started, so the \
-             callback was rejected as a possible forgery or mix-up between two \
-             login attempts (starting a new attempt replaces the cookie). Restart \
-             the connection and authorize only the most recent provider page.",
-        );
-    }
-    Ok((code, query_state))
-}
-
-pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<String> {
-    cookie_named(headers, SESSION_COOKIE)
-}
-
-/// Resolves the browser session cookie to the full [`ResolvedSession`]
-/// plus the CSRF seed (the session token hash hex). Cookie-only: `/ui/*`
-/// never accepts Bearer/Basic headers, and `/v1/*` never accepts cookies.
-/// Callers that need the session's expiry (device approval, which caps
-/// the minted CLI session at it) use this directly.
-pub(crate) async fn authenticate_request_full(
-    headers: &HeaderMap,
-    auth: &AuthState,
-) -> Result<Option<(ResolvedSession, String)>, factory_core::error::IdentityStoreError> {
-    let Some(session_id) = cookie_session_id(headers) else {
-        return Ok(None);
-    };
-    let token_sha256 = hash_session_token(&session_id);
-    let now = auth.clock.now();
-    let Some(record) = auth
-        .identity_store
-        .resolve_session(&token_sha256, now)
-        .await?
-    else {
-        return Ok(None);
-    };
-    Ok((record.kind == SessionKind::Browser).then(|| (record, token_sha256.as_str().to_owned())))
-}
-
-/// Resolves the browser session cookie to an [`AuthContext`] plus the CSRF
-/// seed (the session token hash hex). Cookie-only: `/ui/*` never accepts
-/// Bearer/Basic headers, and `/v1/*` never accepts cookies.
-pub(crate) async fn authenticate_request(
-    headers: &HeaderMap,
-    auth: &AuthState,
-) -> Result<Option<(AuthContext, String)>, factory_core::error::IdentityStoreError> {
-    Ok(authenticate_request_full(headers, auth)
-        .await?
-        .map(|(record, seed)| (record.context(), seed)))
-}
-
-/// A session-store outage is not a sign-out: answer 503 so page fetches
-/// retry it instead of concluding the session is gone.
-pub(crate) fn session_store_unavailable(err: &factory_core::error::IdentityStoreError) -> Response {
-    tracing::error!(error = %err, "ui session lookup failed");
-    ApiError::service_unavailable("session lookup failed; try again").into_response()
-}
-
-/// `GET /ui/csrf` — returns the active session's synchronizer CSRF token
-/// plus the session's user/tenant scope so callers holding cross-request
-/// state (notably the workflow editor's draft) can refuse to resume when
-/// a re-authenticated session lands in a different tenant (#396).
-pub async fn csrf_endpoint(
-    axum::extract::Extension(csrf): axum::extract::Extension<CsrfToken>,
-    axum::extract::Extension(context): axum::extract::Extension<AuthContext>,
-) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "csrf_token": csrf.0,
-        "user_id": context.user_id,
-        "tenant_id": context.tenant_id,
-        "tenant_slug": context.tenant_slug,
-        "draft_scope": format!("{}:{}", context.user_id, context.tenant_id),
-    }))
 }
 
 /// `GET /ui/login` — the in-page sign-in screen. Already-authenticated
@@ -599,162 +347,6 @@ where
 pub struct LogoutForm {
     #[serde(default)]
     csrf_token: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TenantSwitchForm {
-    slug: String,
-    #[serde(default)]
-    csrf_token: String,
-    #[serde(default)]
-    next: Option<String>,
-}
-
-fn is_media_type(headers: &HeaderMap, expected: &str) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|mt| mt.trim().eq_ignore_ascii_case(expected))
-}
-
-/// `POST /ui/tenant/switch` — rotates the authenticated browser session onto
-/// another of the caller's tenants (by slug or UUID), preserving the original
-/// session expiry. Accepts either `application/x-www-form-urlencoded` (with
-/// `csrf_token` field, returning `303 See Other` to a sanitized UI path) or
-/// `application/json` (with `X-CSRF-Token` header, returning `200 OK` JSON).
-/// The rotated session token is delivered solely via `Set-Cookie`
-/// (`HttpOnly; SameSite=Lax; Path=/`, plus `Secure` over HTTPS) and never
-/// appears in the response body.
-///
-/// # Errors
-///
-/// Returns [`ApiError`] (`401`, `403`, `404`, `415`, `422`, or `500`).
-pub async fn tenant_switch(
-    State(auth): State<AuthState>,
-    peer: crate::origin::MaybeConnectInfo,
-    Extension(csrf): Extension<CsrfToken>,
-    headers: HeaderMap,
-    req: Request,
-) -> Result<Response, ApiError> {
-    let Some(old_session) = cookie_session_id(&headers) else {
-        return Err(ApiError::from(AuthError::Unauthenticated));
-    };
-    let (slug, next, wants_json) = if is_media_type(&headers, "application/json") {
-        require_csrf(
-            &csrf,
-            headers.get("x-csrf-token").and_then(|v| v.to_str().ok()),
-        )?;
-        let ApiJson(body) = ApiJson::<TenantSwitchRequest>::from_request(req, &()).await?;
-        if !body.is_within_bounds() {
-            return Err(ApiError::unprocessable("slug must be 1 to 128 characters"));
-        }
-        (body.slug, None, true)
-    } else if is_media_type(&headers, "application/x-www-form-urlencoded") {
-        let Form(form) = Form::<TenantSwitchForm>::from_request(req, &())
-            .await
-            .map_err(|err| ApiError::bad_request(err.body_text()))?;
-        require_csrf(&csrf, Some(&form.csrf_token))?;
-        let request = TenantSwitchRequest { slug: form.slug };
-        if !request.is_within_bounds() {
-            return Err(ApiError::unprocessable("slug must be 1 to 128 characters"));
-        }
-        (request.slug, form.next, false)
-    } else {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "urn:factory:error:unsupported-media-type",
-            "Unsupported Media Type",
-            "expected application/x-www-form-urlencoded or application/json",
-        ));
-    };
-
-    let switched = auth
-        .service()
-        .switch_tenant(
-            &hash_session_token(&old_session),
-            SessionKind::Browser,
-            &slug,
-        )
-        .await?;
-    let secure = auth
-        .origin_policy()
-        .request_is_https(&headers, crate::origin::connect_peer(peer));
-    let mut res = if wants_json {
-        Json(serde_json::json!({
-            "tenant_slug": switched.tenant_slug,
-            "expires_in": switched.session.expires_in,
-        }))
-        .into_response()
-    } else {
-        Redirect::to(&safe_next(next.as_deref())).into_response()
-    };
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    append_session_cookie(&mut res, &switched.session, secure);
-    Ok(res)
-}
-
-/// Authenticates UI/SSE requests via the opaque `factory_session` cookie
-/// planted by [`github_callback`] (resolved once per request via
-/// [`IdentityStore::resolve_session`]). Bearer/Basic headers are not accepted.
-///
-/// Unauthenticated page loads get the in-page login screen (never a
-/// `WWW-Authenticate` challenge, so no native browser prompt); other
-/// unauthenticated requests get a `401` problem document.
-pub async fn require_ui_auth(
-    State(auth): State<AuthState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let resolved = match authenticate_request(req.headers(), &auth).await {
-        Ok(resolved) => resolved,
-        Err(err) => return session_store_unavailable(&err),
-    };
-    let Some((context, seed)) = resolved else {
-        // Script assets, the SSE stream, and non-browser clients get a bare
-        // 401; only genuine page loads get the in-page login screen (no Accept
-        // header means a browser page load, so it still gets the login page).
-        let path = req.uri().path();
-        let wants_html = req
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|accept| accept.contains("text/html"));
-        let is_asset_or_stream = std::path::Path::new(path)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
-            || path.ends_with("/events")
-            || path == "/ui/csrf";
-        if (req.method() == Method::GET || req.method() == Method::HEAD)
-            && wants_html
-            && !is_asset_or_stream
-        {
-            let destination = req
-                .uri()
-                .path_and_query()
-                .map_or_else(|| "/ui".to_owned(), |pq| pq.as_str().to_owned());
-            return render_login(
-                &auth,
-                req.headers(),
-                crate::origin::peer_ip(&req),
-                LoginError::None,
-                &destination,
-                StatusCode::UNAUTHORIZED,
-            );
-        }
-        // Problem details like `/v1`, but with no `WWW-Authenticate`
-        // challenge: these callers authenticate with a cookie.
-        let mut err = ApiError::unauthorized("invalid or expired session token");
-        err.www_authenticate_bearer = false;
-        return err.into_response();
-    };
-
-    req.extensions_mut().insert(context);
-    req.extensions_mut()
-        .insert(CsrfToken(csrf_token_for(&seed)));
-    next.run(req).await
 }
 
 #[cfg(test)]

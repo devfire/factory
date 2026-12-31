@@ -1,26 +1,34 @@
 //! Wire DTOs for forge connections and repositories.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod bulk;
+mod limits;
+
+pub use bulk::{
+    BulkCreateOutcomeDto, BulkCreateRepositoriesRequest, BulkCreateRepositoriesResponse,
+    BulkCreateRepositoryResult,
+};
+pub use limits::{MAX_RUN_ACCESS_USERS, RunAccessDto, RunLimitsPatchDto, WorkflowPolicyDto};
+pub(crate) use limits::{validate_ceiling, validate_ceiling_patch};
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use factory_core::forge::{ForgeAccountType, ForgeRepository};
 use factory_core::ids::ForgeConnectionId;
-use factory_core::model::{CostUsd, LimitCeiling, LimitCeilingPatch, RunLimits};
+use factory_core::model::CostUsd;
 use factory_core::repository::{
     ForgeConnection, MAX_CONCURRENT_RUNS_CAP, Repository, RepositorySettings,
     RepositorySettingsPatch, RunAccess, WorkflowPolicy,
 };
-use factory_dsl::{MAX_ENV_VARS, is_reserved_env_name, is_valid_env_name, is_valid_env_value};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use self::limits::{run_access, validate_environment, workflow_policy};
 use super::{RunLimitsApiDto, ValidationError, schema};
 
 /// Longest GitHub account or repository name accepted.
 pub const MAX_FORGE_NAME_BYTES: usize = 100;
-/// Most members a repository's run access list may name.
-pub const MAX_RUN_ACCESS_USERS: usize = 200;
 
 fn validate_forge_name(value: &str, field: &str) -> Result<(), ValidationError> {
     let valid = !value.is_empty()
@@ -128,27 +136,6 @@ pub struct ForgeConnectionListResponse {
     pub connections: Vec<ForgeConnectionResponse>,
 }
 
-/// Who may start runs and decide their approval gates. Tenant admins and
-/// owners always may.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RunAccessDto {
-    // Braces, not unit variants: serde ignores unknown fields on those.
-    Members {},
-    Admins {},
-    Users {
-        #[schema(max_items = 200)]
-        user_ids: BTreeSet<Uuid>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowPolicyDto {
-    Any,
-    SavedOnly,
-}
-
 /// Request body for `POST /v1/repositories`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -172,97 +159,6 @@ pub struct CreateRepositoryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 1, maximum = 50)]
     pub max_concurrent_runs: Option<u32>,
-}
-
-/// Field-by-field change to run ceilings. An omitted field leaves that ceiling
-/// unchanged; an explicit `null` clears it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RunLimitsPatchDto {
-    #[serde(
-        default,
-        deserialize_with = "super::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<u32>, minimum = 1, maximum = 1000)]
-    pub max_transitions: Option<Option<u32>>,
-    #[serde(
-        default,
-        deserialize_with = "super::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<u32>, minimum = 1, maximum = 200)]
-    pub max_agent_invocations: Option<Option<u32>>,
-    #[serde(
-        default,
-        deserialize_with = "super::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<u32>, minimum = 0, maximum = 50)]
-    pub max_repair_iterations: Option<Option<u32>>,
-    #[serde(
-        default,
-        deserialize_with = "super::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<i64>, minimum = 1, maximum = 10_000_000_000_i64)]
-    pub max_cost_micros_usd: Option<Option<i64>>,
-    #[serde(
-        default,
-        deserialize_with = "super::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<u64>, minimum = 1, maximum = 86_400)]
-    pub max_active_seconds: Option<Option<u64>>,
-    #[serde(
-        default,
-        deserialize_with = "super::double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = Option<u64>, minimum = 1, maximum = 2_592_000)]
-    pub max_wall_clock_seconds: Option<Option<u64>>,
-}
-
-impl From<RunLimitsApiDto> for RunLimitsPatchDto {
-    fn from(dto: RunLimitsApiDto) -> Self {
-        let RunLimitsApiDto {
-            max_transitions,
-            max_agent_invocations,
-            max_repair_iterations,
-            max_cost_micros_usd,
-            max_active_seconds,
-            max_wall_clock_seconds,
-        } = dto;
-        Self {
-            max_transitions: Some(max_transitions),
-            max_agent_invocations: Some(max_agent_invocations),
-            max_repair_iterations: Some(max_repair_iterations),
-            max_cost_micros_usd: Some(max_cost_micros_usd),
-            max_active_seconds: Some(max_active_seconds),
-            max_wall_clock_seconds: Some(max_wall_clock_seconds),
-        }
-    }
-}
-
-impl From<RunLimitsPatchDto> for RunLimitsApiDto {
-    fn from(dto: RunLimitsPatchDto) -> Self {
-        let RunLimitsPatchDto {
-            max_transitions,
-            max_agent_invocations,
-            max_repair_iterations,
-            max_cost_micros_usd,
-            max_active_seconds,
-            max_wall_clock_seconds,
-        } = dto;
-        Self {
-            max_transitions: max_transitions.flatten(),
-            max_agent_invocations: max_agent_invocations.flatten(),
-            max_repair_iterations: max_repair_iterations.flatten(),
-            max_cost_micros_usd: max_cost_micros_usd.flatten(),
-            max_active_seconds: max_active_seconds.flatten(),
-            max_wall_clock_seconds: max_wall_clock_seconds.flatten(),
-        }
-    }
 }
 
 /// Request body for `PATCH /v1/repositories/{repository_id}`. Omitted fields
@@ -307,145 +203,6 @@ pub struct UpdateRepositoryRequest {
     )]
     #[schema(value_type = u32, minimum = 1, maximum = 50)]
     pub max_concurrent_runs: Option<u32>,
-}
-
-fn validate_environment(
-    environment: BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, ValidationError> {
-    if environment.len() > MAX_ENV_VARS
-        || !environment
-            .iter()
-            .all(|(name, value)| is_valid_env_name(name) && is_valid_env_value(value))
-    {
-        return Err(ValidationError::Invalid(format!(
-            "environment must hold at most {MAX_ENV_VARS} valid variable names and values"
-        )));
-    }
-    if let Some((name, _)) = environment
-        .iter()
-        .find(|(name, _)| is_reserved_env_name(name))
-    {
-        return Err(ValidationError::Invalid(format!(
-            "environment variable `{name}` is reserved by Factory and is never forwarded to the sandbox"
-        )));
-    }
-    Ok(environment)
-}
-
-/// Checks a ceiling against the same bounds as a run's own limits.
-pub(crate) fn validate_ceiling(dto: &RunLimitsApiDto) -> Result<LimitCeiling, ValidationError> {
-    let RunLimitsApiDto {
-        max_transitions,
-        max_agent_invocations,
-        max_repair_iterations,
-        max_cost_micros_usd,
-        max_active_seconds,
-        max_wall_clock_seconds,
-    } = *dto;
-    let ceiling = LimitCeiling {
-        max_transitions,
-        max_agent_invocations,
-        max_repair_iterations,
-        max_cost_usd: max_cost_micros_usd
-            .map(CostUsd::try_from_micros)
-            .transpose()
-            .map_err(|e| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {e}")))?,
-        max_active_seconds,
-        max_wall_clock_seconds,
-    };
-    validate_limit_ceiling(&ceiling)
-}
-
-/// Validates the set values of a ceiling patch against the same bounds as a
-/// full ceiling.
-pub(crate) fn validate_ceiling_patch(
-    dto: &RunLimitsPatchDto,
-) -> Result<LimitCeilingPatch, ValidationError> {
-    let RunLimitsPatchDto {
-        max_transitions,
-        max_agent_invocations,
-        max_repair_iterations,
-        max_cost_micros_usd,
-        max_active_seconds,
-        max_wall_clock_seconds,
-    } = dto;
-    let ceiling = LimitCeiling {
-        max_transitions: max_transitions.flatten(),
-        max_agent_invocations: max_agent_invocations.flatten(),
-        max_repair_iterations: max_repair_iterations.flatten(),
-        max_cost_usd: max_cost_micros_usd
-            .flatten()
-            .map(CostUsd::try_from_micros)
-            .transpose()
-            .map_err(|e| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {e}")))?,
-        max_active_seconds: max_active_seconds.flatten(),
-        max_wall_clock_seconds: max_wall_clock_seconds.flatten(),
-    };
-    validate_limit_ceiling(&ceiling)?;
-    Ok(LimitCeilingPatch {
-        max_transitions: *max_transitions,
-        max_agent_invocations: *max_agent_invocations,
-        max_repair_iterations: *max_repair_iterations,
-        max_cost_usd: max_cost_micros_usd
-            .map(|micros| micros.map(CostUsd::try_from_micros).transpose())
-            .transpose()
-            .map_err(|e| ValidationError::Invalid(format!("limits.max_cost_micros_usd: {e}")))?,
-        max_active_seconds: *max_active_seconds,
-        max_wall_clock_seconds: *max_wall_clock_seconds,
-    })
-}
-
-fn validate_limit_ceiling(ceiling: &LimitCeiling) -> Result<LimitCeiling, ValidationError> {
-    let ceiling = ceiling.clone();
-    ceiling
-        .clamp(&RunLimits::default())
-        .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-    // Clamping only lowers, so bounds above the defaults are checked apart.
-    let mut builder = RunLimits::builder();
-    if let Some(v) = ceiling.max_transitions {
-        builder = builder.max_transitions(v);
-    }
-    if let Some(v) = ceiling.max_agent_invocations {
-        builder = builder.max_agent_invocations(v);
-    }
-    if let Some(v) = ceiling.max_repair_iterations {
-        builder = builder.max_repair_iterations(v);
-    }
-    if let Some(v) = ceiling.max_cost_usd {
-        builder = builder.max_cost_usd(v);
-    }
-    if let Some(v) = ceiling.max_active_seconds {
-        builder = builder.max_active_seconds(v);
-    }
-    if let Some(v) = ceiling.max_wall_clock_seconds {
-        builder = builder.max_wall_clock_seconds(v);
-    }
-    builder
-        .build()
-        .map_err(|e| ValidationError::Invalid(e.to_string()))?;
-    Ok(ceiling)
-}
-
-fn run_access(dto: RunAccessDto) -> Result<RunAccess, ValidationError> {
-    Ok(match dto {
-        RunAccessDto::Members {} => RunAccess::Members,
-        RunAccessDto::Admins {} => RunAccess::Admins,
-        RunAccessDto::Users { user_ids } => {
-            if user_ids.len() > MAX_RUN_ACCESS_USERS {
-                return Err(ValidationError::Invalid(format!(
-                    "run_access.user_ids exceeds max {MAX_RUN_ACCESS_USERS}"
-                )));
-            }
-            RunAccess::Users(user_ids)
-        }
-    })
-}
-
-const fn workflow_policy(dto: WorkflowPolicyDto) -> WorkflowPolicy {
-    match dto {
-        WorkflowPolicyDto::Any => WorkflowPolicy::Any,
-        WorkflowPolicyDto::SavedOnly => WorkflowPolicy::SavedOnly,
-    }
 }
 
 impl UpdateRepositoryRequest {
@@ -605,73 +362,6 @@ impl From<ForgeRepository> for AvailableRepositoryResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AvailableRepositoriesResponse {
     pub repositories: Vec<AvailableRepositoryResponse>,
-}
-
-/// Most repositories one bulk request may register.
-pub const MAX_BULK_REGISTRATIONS: usize = 100;
-
-/// How one name in a bulk registration ended up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BulkCreateOutcomeDto {
-    /// Newly registered.
-    Registered,
-    /// Already registered; a retry of the same request reports this.
-    AlreadyRegistered,
-    /// Not registered; `error` carries why.
-    Failed,
-}
-
-/// Per-name result of `POST /v1/repositories/bulk`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct BulkCreateRepositoryResult {
-    /// The requested repository name.
-    pub name: String,
-    /// How this name ended up.
-    pub outcome: BulkCreateOutcomeDto,
-    /// The registered repository, when it is registered.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repository: Option<RepositoryResponse>,
-    /// Why registration failed, when it did.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Response body for `POST /v1/repositories/bulk`: one result per
-/// requested name, in request order.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct BulkCreateRepositoriesResponse {
-    pub results: Vec<BulkCreateRepositoryResult>,
-}
-
-/// Request body for `POST /v1/repositories/bulk`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BulkCreateRepositoriesRequest {
-    pub connection_id: Uuid,
-    /// Repository names within the connection's account.
-    #[schema(schema_with = schema::forge_names)]
-    pub names: Vec<String>,
-}
-
-impl BulkCreateRepositoriesRequest {
-    /// Splits the request into its target and validated names.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ValidationError`] for an empty or oversized list, or an
-    /// invalid name.
-    pub fn into_parts(self) -> Result<(ForgeConnectionId, Vec<String>), ValidationError> {
-        if self.names.is_empty() || self.names.len() > MAX_BULK_REGISTRATIONS {
-            return Err(ValidationError::Invalid(format!(
-                "names must hold 1..={MAX_BULK_REGISTRATIONS} entries"
-            )));
-        }
-        for name in &self.names {
-            validate_forge_name(name, "names")?;
-        }
-        Ok((ForgeConnectionId::from_uuid(self.connection_id), self.names))
-    }
 }
 
 #[cfg(test)]
