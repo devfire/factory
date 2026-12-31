@@ -25,6 +25,7 @@ mod workflow_cmds;
 
 use anyhow::Result;
 use api_args::ApiClientArgs;
+use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use std::net::SocketAddr;
@@ -199,7 +200,14 @@ pub(crate) struct WorkerArgs {
     pub otlp_private_allowlist: Option<String>,
     /// PEM file of certificate authorities trace export trusts besides the
     /// public ones; the system store is not read.
-    #[arg(long, env = "FACTORY_OTLP_CA_CERT")]
+    // Use OsStringValueParser so an empty `FACTORY_OTLP_CA_CERT=""` from
+    // `docker-compose.yml` is accepted and treated as unset by `TraceExport::start`
+    // (clap's default PathBufValueParser rejects empty values).
+    #[arg(
+        long,
+        env = "FACTORY_OTLP_CA_CERT",
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
     pub otlp_ca_cert: Option<PathBuf>,
     #[arg(long)]
     pub omp_bin: Option<PathBuf>,
@@ -766,5 +774,44 @@ async fn run() -> Result<()> {
         Commands::WorkItem { api, command } => intake_cmds::cmd_work_item(&api, command).await,
         Commands::IntakeRule { api, command } => intake_cmds::cmd_intake_rule(&api, command).await,
         Commands::Schedule { api, command } => schedule_cmds::cmd_schedule(&api, command).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn otlp_ca_cert_accepts_empty_value_from_compose() {
+        let cli = Cli::try_parse_from([
+            "factory",
+            "dev",
+            "--database-url",
+            "postgres://localhost/factory",
+            "--otlp-ca-cert",
+            "",
+        ])
+        .expect("empty --otlp-ca-cert must be accepted");
+        let Commands::Dev { worker, .. } = cli.command else {
+            panic!("expected Dev command");
+        };
+        assert_eq!(worker.otlp_ca_cert, Some(PathBuf::new()));
+    }
+
+    #[test]
+    fn otlp_ca_cert_parses_non_empty_path() {
+        let cli = Cli::try_parse_from([
+            "factory",
+            "worker",
+            "--database-url",
+            "postgres://localhost/factory",
+            "--otlp-ca-cert",
+            "/certs/ca.crt",
+        ])
+        .expect("non-empty --otlp-ca-cert must be accepted");
+        let Commands::Worker { worker, .. } = cli.command else {
+            panic!("expected Worker command");
+        };
+        assert_eq!(worker.otlp_ca_cert, Some(PathBuf::from("/certs/ca.crt")));
     }
 }
