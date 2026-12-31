@@ -9,6 +9,7 @@
 - All-in-Docker: `docker compose up` (port 8888, `FACTORY_PORT`; generated local password in `docker compose logs factory`). Bare-metal default bind is 8080.
 - `cargo run -p factory -- dev --bind 127.0.0.1:8080` — API + Web UI + worker. Add `--allow-local-repos` only for a trusted local deployment.
 - `cargo run -p factory -- serve` and `cargo run -p factory -- worker --concurrency 4 --bwrap-bin /usr/bin/bwrap` — separate active-active roles. Workers need task/LLM/forge credentials; `serve` must not hold forge tokens. Metrics: `curl 127.0.0.1:9464/metrics` (serve/dev), `curl 127.0.0.1:9465/metrics` (worker); a second worker on one host needs its own `--worker-metrics-bind`.
+- `FACTORY_OTLP_CA_CERT=""` (as shipped in `docker-compose.yml`) is accepted and treated as unset by `TraceExport::start`; only a non-empty path sets an extra CA file.
 - `cargo run -p factory -- secret-keygen --key-id v1` — print HPKE env lines for LLM provider secret sealing; keep the private key worker-only.
 
 ## Client
