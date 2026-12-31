@@ -262,16 +262,61 @@ async fn cancel_waiting_approval_run(pool: PgPool) {
     );
 }
 
+/// Returns once some backend is waiting on a lock held by `holder`'s session.
+async fn wait_until_blocking(pool: &PgPool, holder: &mut sqlx::PgConnection) {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(holder)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing blocked on the held lock");
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn cancel_deadlocks_with_claim_of_just_inserted_task_and_retries(pool: PgPool) {
-    // #466: a claim holding a just-inserted task T2 and waiting for the
-    // run row deadlocks with a cancel holding the run row and waiting
-    // for T2. PostgreSQL aborts one side with 40P01; cancelling (which
-    // retries on deadlock) must still succeed, and T2's running attempt
-    // must be ended by the run_id join, not the earlier locked id list.
+    // #466: a cancel locks the run's tasks, then its row. A task inserted in
+    // between is not locked, so a claim holding it and waiting for the run
+    // row deadlocks with the cancel's task update. The cancel must retry,
+    // and end the new task's running attempt.
     let store = PgStore::new(pool.clone());
     let auth = test_auth(&store).await;
     let run_id = create(&store, &auth, "cancel-deadlock-run").await;
+
+    // Stall the cancel on the run row, after it has locked the tasks. This
+    // lock mode still admits the foreign-key check of the insert below.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM workflow_runs WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(run_id.as_uuid())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let cancel = tokio::spawn({
+        let (store, auth) = (PgStore::new(pool.clone()), auth.clone());
+        async move {
+            store
+                .cancel_run_idempotent(
+                    &auth,
+                    &IdempotencyKey::parse("cancel-deadlock").unwrap(),
+                    run_id,
+                    now(),
+                )
+                .await
+        }
+    });
+    wait_until_blocking(&pool, &mut blocker).await;
 
     // Insert T2 and a running attempt for it, as a completing step would.
     let t2: uuid::Uuid = sqlx::query_scalar(
@@ -296,62 +341,26 @@ async fn cancel_deadlocks_with_claim_of_just_inserted_task_and_retries(pool: PgP
     .await
     .unwrap();
 
-    // Two connections: one holds the run row and then updates tasks by
-    // run_id (the cancel order), the other holds T2 and then updates
-    // the run row (the claim order). They must deadlock (40P01).
-    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
-    let pool_b = pool.clone();
-    let cancel_side = tokio::spawn(async move {
-        let mut tx = pool_b.begin().await.unwrap();
-        sqlx::query_scalar::<_, uuid::Uuid>(
-            "SELECT id FROM workflow_runs WHERE id = $1 FOR UPDATE",
-        )
-        .bind(run_id.as_uuid())
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        assert!(locked_tx.send(()).is_ok());
-        // Blocks on T2, held by the claim side below.
-        sqlx::query("UPDATE workflow_tasks SET status = 'cancelled' WHERE run_id = $1")
-            .bind(run_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-    });
-    locked_rx.await.unwrap();
-
-    let mut claim_tx = pool.begin().await.unwrap();
-    sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM workflow_tasks WHERE id = $1 FOR UPDATE")
+    // The claim side holds T2; released from the run row, the cancel then
+    // blocks on it, and the claim's run update closes the cycle.
+    let mut claim = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM workflow_tasks WHERE id = $1 FOR UPDATE")
         .bind(t2)
-        .fetch_one(&mut *claim_tx)
+        .execute(&mut *claim)
         .await
         .unwrap();
-    // Blocks on the run row, held by the cancel side: deadlock.
-    let claim_res = sqlx::query("UPDATE workflow_runs SET updated_at = $1 WHERE id = $2")
+    blocker.commit().await.unwrap();
+    wait_until_blocking(&pool, &mut claim).await;
+    // The cancel has waited longest, so PostgreSQL aborts it, not the claim.
+    sqlx::query("UPDATE workflow_runs SET updated_at = $1 WHERE id = $2")
         .bind(now())
         .bind(run_id.as_uuid())
-        .execute(&mut *claim_tx)
-        .await;
-    let cancel_res = cancel_side.await.unwrap();
-    let deadlock = [claim_res, cancel_res].iter().any(|res| {
-        res.as_ref().is_err_and(|err| {
-            err.as_database_error()
-                .and_then(sqlx::error::DatabaseError::code)
-                .is_some_and(|code| code == "40P01")
-        })
-    });
-    assert!(deadlock, "expected a 40P01 deadlock between the two orders");
-    drop(claim_tx);
-
-    // The store cancel retries on deadlock and ends T2's attempt.
-    let outcome = store
-        .cancel_run_idempotent(
-            &auth,
-            &IdempotencyKey::parse("cancel-deadlock").unwrap(),
-            run_id,
-            now(),
-        )
+        .execute(&mut *claim)
         .await
-        .unwrap();
+        .expect("the claim side must survive the deadlock");
+    claim.rollback().await.unwrap();
+
+    let outcome = cancel.await.unwrap().expect("cancel must retry");
     assert!(outcome.transitioned);
     let attempts = store.list_attempts(&auth, run_id).await.unwrap();
     assert_eq!(attempts.len(), 1);

@@ -220,9 +220,9 @@ async fn gate_to_gate_enters_waiting_state_directly(pool: PgPool) {
     assert_eq!(gate_two[0].visit_index, 1);
 }
 
-// #472: GateTwo's plan artifact is declared only by a state the run never
-// visits, so approving GateOne must commit the decision and fail the run
-// with the reason — not roll back into a 409 that repeats until timeout.
+// #472: GateTwo's plan artifact is declared, so the workflow validates, but
+// was never stored. Approving GateOne must commit the decision and fail the
+// run with the reason — not roll back into a 409 that repeats until timeout.
 const GATE_TO_GATE_MISSING_YAML: &str = r#"
 version: "1"
 name: gate-to-gate-missing
@@ -238,6 +238,7 @@ states:
       network: disabled
       outputs:
         - plan.md
+        - report.md
     idempotency: safe_to_repeat
     next: GateOne
   GateOne:
@@ -261,8 +262,6 @@ states:
       argv: []
       workspace: writable_worktree
       network: disabled
-      outputs:
-        - report.md
     idempotency: safe_to_repeat
     end: true
 "#;
