@@ -213,7 +213,7 @@ export FACTORY_GITHUB_CLIENT_ID=...
 export FACTORY_GITHUB_CLIENT_SECRET=...
 export FACTORY_ALLOWED_GITHUB_USER_IDS=...   # gh api user --jq .id
 export OPENROUTER_API_KEY=...
-# to enroll LLM providers / connect MCP OAuth in the UI (not needed for
+# to enroll LLM providers, connect MCP OAuth or export traces with an API key (not needed for
 # env-provided keys like OPENROUTER_API_KEY above): generate the HPKE
 # secret-sealing keys once and load them. Keep this file private — it
 # holds the worker's decryption key; do not commit it.
@@ -368,9 +368,38 @@ or with `POST /v1/trace-destinations` (tenant admin).
 
 ### Authentication
 
-Factory stores no export credential. Each request carries a token valid for five
-minutes, signed with a key that exists only in the worker's memory. Receivers
-verify it with the public keys at `/.well-known/jwks.json`.
+A destination authenticates in one of two ways: with a token Factory signs (the
+default), or with a credential you supply.
+
+#### API keys
+
+`basic` (username and password) and `headers` (any fixed headers) work with
+receivers that issue keys. Set up the [secret-sealing keys](#setup-1)
+first: `serve` encrypts the credential with the public key and only a worker
+holding `FACTORY_SECRET_DECRYPTION_KEYS` can open it. Values are never returned
+by the API, the CLI or the Web UI; only header names are shown.
+
+For Langfuse, the username is the public key and the password the secret key.
+The last header makes spans appear without Langfuse's ingestion delay:
+
+```sh
+export LANGFUSE_SECRET_KEY=sk-lf-...
+factory trace destinations create --name langfuse \
+  --endpoint https://cloud.langfuse.com/api/public/otel \
+  --basic-username pk-lf-... --basic-password-env LANGFUSE_SECRET_KEY \
+  --header x-langfuse-ingestion-version=4
+```
+
+For a secret header use `--header-env x-api-key=VARIABLE`. To rotate a key, or
+to switch mode, run `update <id>` with the same flags (or `--signed-token`),
+then `requeue <id>` if exports were given up on. Keep a decryption key in the
+worker's ring while a destination was sealed with it.
+
+#### Signed tokens
+
+Nothing is stored. Each request carries a token valid for five minutes, signed
+with a key that exists only in the worker's memory. Receivers verify it with the
+public keys at `/.well-known/jwks.json`.
 
 - `FACTORY_OIDC_ISSUER` (on `serve`) is the token's `iss` and where receivers
   fetch the keys. It defaults to `FACTORY_PUBLIC_BASE_URL` and is copied onto a
@@ -404,9 +433,9 @@ worker:
   blocked.
 - `FACTORY_OTLP_CA_CERT` adds a PEM file of certificate authorities.
 
-### Langfuse
+### Keeping the Langfuse key out of Factory
 
-The Collector holds the Langfuse key and forwards to
+With signed tokens, a Collector holds the Langfuse key and forwards to
 `https://cloud.langfuse.com/api/public/otel` (or your own instance). Create an
 API key that expires, with the **Application** preset, which can ingest without
 reading your project. [`examples/observability`](examples/observability) runs

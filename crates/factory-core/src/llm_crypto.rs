@@ -78,6 +78,13 @@ pub fn canonical_mcp_aad(tenant_id: Uuid, id: Uuid, auth_mode: &str, key_id: &st
     canonical_aad_for_domain("factory-mcp-v1", tenant_id, id, auth_mode, key_id)
 }
 
+/// AAD of trace export headers, domain `factory-trace-v1`. It binds the
+/// endpoint, so a credential is never sent anywhere but where it was given for.
+#[must_use]
+pub fn canonical_trace_aad(tenant_id: Uuid, id: Uuid, endpoint: &str, key_id: &str) -> Vec<u8> {
+    canonical_aad_for_domain("factory-trace-v1", tenant_id, id, endpoint, key_id)
+}
+
 fn decode_key(what: &'static str, encoded: &str) -> Result<Zeroizing<Vec<u8>>, LlmCryptoError> {
     BASE64
         .decode(encoded.trim())

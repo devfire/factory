@@ -108,8 +108,8 @@ pub use skills::{
 };
 pub use trace_destinations::{
     CreateTraceDestinationRequest, JsonWebKey, JsonWebKeySet, OpenIdConfiguration,
-    RequeueTraceExportsResponse, TraceDestinationListResponse, TraceDestinationResponse,
-    UpdateTraceDestinationRequest,
+    RequeueTraceExportsResponse, TraceAuthRequest, TraceAuthTypeDto, TraceDestinationListResponse,
+    TraceDestinationResponse, UpdateTraceDestinationRequest,
 };
 pub use traces::{
     AttemptTraceResponse, ModelTotalResponse, PromptRevisionResponse, PutTraceSettingsRequest,

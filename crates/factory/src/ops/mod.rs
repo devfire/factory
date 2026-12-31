@@ -149,6 +149,7 @@ pub(crate) async fn run_dev(
         &TraceExportOptions {
             private_allowlist: worker_opts.otlp_private_allowlist.clone(),
             ca_cert: worker_opts.otlp_ca_cert.clone(),
+            secrets: worker::decryption_ring(&worker_opts)?,
         },
         srv.store.clone(),
         srv.event_bus.clone(),

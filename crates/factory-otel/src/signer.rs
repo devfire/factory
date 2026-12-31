@@ -71,6 +71,7 @@ impl Signer {
     pub(crate) async fn token(
         &self,
         target: &ExportTarget,
+        issuer: &str,
         now: DateTime<Utc>,
     ) -> Result<String, ExportError> {
         let mut current = self.current.lock().await;
@@ -80,7 +81,7 @@ impl Signer {
         };
         let header = serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": key.kid});
         let claims = serde_json::json!({
-            "iss": target.issuer,
+            "iss": issuer,
             "sub": target.tenant_id,
             "tenant_id": target.tenant_id,
             "aud": destination_audience(target.id),
@@ -101,9 +102,12 @@ mod tests {
     use async_trait::async_trait;
     use factory_core::error::RunStoreError;
     use factory_core::ids::TraceDestinationId;
+    use factory_core::trace::StoredAuth;
     use ring::signature::{ED25519, UnparsedPublicKey};
 
     use super::*;
+
+    const ISSUER: &str = "https://factory.example.com";
 
     #[derive(Default)]
     struct Keys(StdMutex<Vec<(TraceSigningKey, DateTime<Utc>)>>);
@@ -153,15 +157,17 @@ mod tests {
             id: TraceDestinationId::new(),
             tenant_id: Uuid::new_v4(),
             endpoint: "https://otel.example.com".to_owned(),
-            issuer: "https://factory.example.com".to_owned(),
+            auth: StoredAuth::SignedToken {
+                issuer: ISSUER.to_owned(),
+            },
             capture_content: false,
         };
         let start = Utc::now();
-        signer.token(&target, start).await.expect("token");
+        signer.token(&target, ISSUER, start).await.expect("token");
         let last = start + KEY_ROTATION - TimeDelta::seconds(1);
-        let before = signer.token(&target, last).await.expect("token");
+        let before = signer.token(&target, ISSUER, last).await.expect("token");
         let after = signer
-            .token(&target, start + KEY_ROTATION)
+            .token(&target, ISSUER, start + KEY_ROTATION)
             .await
             .expect("token");
 
@@ -169,7 +175,7 @@ mod tests {
         let claims = verify(&keys, &before, expiry);
         assert_eq!(claims["exp"], expiry.timestamp());
         assert_eq!(claims["aud"], destination_audience(target.id));
-        assert_eq!(claims["iss"], target.issuer.as_str());
+        assert_eq!(claims["iss"], ISSUER);
         assert_eq!(claims["sub"], target.tenant_id.to_string());
         verify(&keys, &after, start + KEY_ROTATION);
         let published = keys

@@ -130,7 +130,9 @@ async fn seed_trace_destination(
             id: TraceDestinationId::new(),
             name: "foreign".to_owned(),
             endpoint: OtlpEndpoint::parse("https://collector.example.com:4318").unwrap(),
-            issuer: "https://factory.example.com".to_owned(),
+            auth: factory_core::trace::StoredAuth::SignedToken {
+                issuer: "https://factory.example.com".to_owned(),
+            },
             capture_content: false,
             enabled: true,
         },

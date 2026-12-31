@@ -14,6 +14,7 @@ use factory_core::trace::{
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use super::auth_columns::AuthColumns;
 use crate::PgStore;
 use crate::db::{due_in, lease_ttl_micros, map_sqlx_err};
 
@@ -22,7 +23,11 @@ struct ClaimRow {
     destination_id: Uuid,
     tenant_id: Uuid,
     endpoint: String,
-    issuer: String,
+    auth_type: String,
+    issuer: Option<String>,
+    header_names: Vec<String>,
+    credential: Option<Vec<u8>>,
+    credential_key_id: Option<String>,
     capture_content: bool,
     run_id: Uuid,
     unit: String,
@@ -48,12 +53,20 @@ impl TryFrom<ClaimRow> for ClaimedExport {
                 });
             }
         };
+        let auth = AuthColumns {
+            auth_type: row.auth_type,
+            issuer: row.issuer,
+            header_names: row.header_names,
+            credential: row.credential,
+            credential_key_id: row.credential_key_id,
+        }
+        .stored()?;
         Ok(Self {
             target: ExportTarget {
                 id: TraceDestinationId::from_uuid(row.destination_id),
                 tenant_id: row.tenant_id,
                 endpoint: row.endpoint,
-                issuer: row.issuer,
+                auth,
                 capture_content: row.capture_content,
             },
             run_id: RunId::from_uuid(row.run_id),
@@ -206,7 +219,8 @@ impl TraceExportStore for PgStore {
              FROM due, trace_destinations d \
              WHERE e.destination_id = due.destination_id AND e.unit_id = due.unit_id \
                AND d.id = e.destination_id \
-             RETURNING e.destination_id, d.tenant_id, d.endpoint, d.issuer, d.capture_content, \
+             RETURNING e.destination_id, d.tenant_id, d.endpoint, d.auth_type, d.issuer, \
+                 d.header_names, d.credential, d.credential_key_id, d.capture_content, \
                  e.run_id, e.unit, e.unit_id, e.generation, e.claim_token, e.attempts, \
                  (e.first_sent_at IS NOT NULL) AS sent_before",
         )

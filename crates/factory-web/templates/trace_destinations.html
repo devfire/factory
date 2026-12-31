@@ -11,21 +11,22 @@
         </div>
       </header>
 
-      {% if let Some(reason) = unavailable %}
-      <section class="table-card" aria-label="Unavailable"><div class="table-toolbar"><p class="detail-sub">{{ reason }}</p></div></section>
+      {% if let Some(reason) = no_issuer %}
+      <section class="table-card" aria-label="Signed tokens unavailable"><div class="table-toolbar"><p class="detail-sub">{{ reason }}</p></div></section>
       {% endif %}
 
       <div class="live-region" data-live="/ui/trace-destinations/events">
       <section class="table-card" aria-label="Trace destinations">
-        <div class="table-toolbar"><p class="detail-sub">Each finished attempt and run is sent to every enabled destination over OTLP. Factory signs each request with a short-lived token and stores no export credential. To move a destination, add a new one and update the audience in its Collector.</p></div>
+        <div class="table-toolbar"><p class="detail-sub">Each finished attempt and run is sent to every enabled destination over OTLP. Requests carry a short-lived token Factory signs, or a credential you supply, stored encrypted and never shown again. To move a destination, add a new one.</p></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Name</th><th>Endpoint</th><th>Content</th><th>State</th><th>Last sent</th><th>Dead letters</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Name</th><th>Endpoint</th><th>Authentication</th><th>Content</th><th>State</th><th>Last sent</th><th>Dead letters</th><th>Actions</th></tr></thead>
             <tbody>
               {% for d in destinations %}
               <tr>
                 <td>{{ d.name }}{% if let Some(err) = d.failing %}<div class="detail-sub">{{ err }}</div>{% endif %}</td>
                 <td class="font-mono">{{ d.endpoint }}</td>
+                <td>{{ d.auth }}</td>
                 <td>{% if d.capture_content %}captured{% else %}metadata only{% endif %}</td>
                 <td>{% if d.enabled %}enabled{% else %}disabled{% endif %}</td>
                 <td class="created-cell">{% if let Some(at) = d.last_success %}{{ at }}{% else %}—{% endif %}</td>
@@ -55,14 +56,16 @@
                   {% endif %}
                 </td>
               </tr>
+              {% if let Some(config) = d.collector_config %}
               <tr>
-                <td colspan="7">
-                  <details><summary>Collector configuration for {{ d.name }}</summary><pre class="json-block">{{ d.collector_config }}</pre></details>
+                <td colspan="8">
+                  <details><summary>Collector configuration for {{ d.name }}</summary><pre class="json-block">{{ config }}</pre></details>
                 </td>
               </tr>
+              {% endif %}
               {% endfor %}
               {% if destinations.is_empty() %}
-              <tr><td colspan="7" class="empty-state">No destinations yet.</td></tr>
+              <tr><td colspan="8" class="empty-state">No destinations yet.</td></tr>
               {% endif %}
             </tbody>
           </table>
@@ -70,7 +73,43 @@
       </section>
       </div>
 
-      {% if is_admin && unavailable.is_none() %}
+      {# Outside the live region, so an update does not wipe what is being typed. #}
+      {% if is_admin && !destinations.is_empty() %}
+      <section class="table-card" aria-label="Replace authentication">
+        {% for d in destinations %}
+        <details class="table-toolbar">
+          <summary>Replace authentication for {{ d.name }}</summary>
+          <form method="post" action="/ui/trace-destinations/{{ d.id }}/update">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <div class="form-field">
+              <label class="form-label" for="auth_type_{{ d.id }}">Authentication</label>
+              <select class="form-input" id="auth_type_{{ d.id }}" name="auth_type" required>
+                {% if no_issuer.is_none() %}<option value="signed_token">Token signed by Factory</option>{% endif %}
+                {% if accepts_credentials %}<option value="basic">Basic (username and password)</option><option value="headers">Headers (API key)</option>{% endif %}
+              </select>
+            </div>
+            <div class="form-row">
+              <div class="form-field">
+                <label class="form-label" for="username_{{ d.id }}">Username <span class="form-optional">(Basic)</span></label>
+                <input class="form-input font-mono" id="username_{{ d.id }}" name="username" type="text" autocomplete="off" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="password_{{ d.id }}">Password <span class="form-optional">(Basic)</span></label>
+                <input class="form-input font-mono" id="password_{{ d.id }}" name="password" type="password" autocomplete="new-password" />
+              </div>
+            </div>
+            <div class="form-field">
+              <label class="form-label" for="headers_{{ d.id }}">Headers <span class="form-optional">(one “Name: value” per line)</span></label>
+              <textarea class="form-input font-mono" id="headers_{{ d.id }}" name="headers" rows="3" autocomplete="off" spellcheck="false"></textarea>
+            </div>
+            <button class="btn btn-primary" type="submit">Replace</button>
+          </form>
+        </details>
+        {% endfor %}
+      </section>
+      {% endif %}
+
+      {% if is_admin && (no_issuer.is_none() || accepts_credentials) %}
       <section class="table-card" aria-label="New destination">
         <form method="post" action="/ui/trace-destinations">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -78,7 +117,7 @@
             <div class="form-section-head">
               <div>
                 <h2 class="form-title">New destination</h2>
-                <p class="form-sub">An OpenTelemetry Collector or any OTLP/HTTP receiver that verifies the token.</p>
+                <p class="form-sub">Langfuse, an OpenTelemetry Collector or any OTLP/HTTP receiver.</p>
               </div>
             </div>
             <div class="form-section-body">
@@ -91,6 +130,28 @@
                   <label class="form-label" for="endpoint">Endpoint <span class="form-optional">(https, cannot be changed later)</span></label>
                   <input class="form-input font-mono" id="endpoint" name="endpoint" type="url" maxlength="2048" placeholder="https://collector.example.com:4318" required />
                 </div>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="auth_type">Authentication</label>
+                <select class="form-input" id="auth_type" name="auth_type">
+                  {% if no_issuer.is_none() %}<option value="signed_token">Token signed by Factory</option>{% endif %}
+                  {% if accepts_credentials %}<option value="basic">Basic (username and password)</option><option value="headers">Headers (API key)</option>{% endif %}
+                </select>
+                {% if accepts_credentials %}<span class="form-note">For Langfuse choose Basic: the public key is the username, the secret key the password, and the endpoint ends in /api/public/otel.</span>{% else %}<span class="form-note">To send an API key, set the server's secret encryption key.</span>{% endif %}
+              </div>
+              <div class="form-row">
+                <div class="form-field">
+                  <label class="form-label" for="username">Username <span class="form-optional">(Basic)</span></label>
+                  <input class="form-input font-mono" id="username" name="username" type="text" autocomplete="off" />
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="password">Password <span class="form-optional">(Basic)</span></label>
+                  <input class="form-input font-mono" id="password" name="password" type="password" autocomplete="new-password" />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="headers">Headers <span class="form-optional">(one “Name: value” per line)</span></label>
+                <textarea class="form-input font-mono" id="headers" name="headers" rows="3" autocomplete="off" spellcheck="false" placeholder="x-langfuse-ingestion-version: 4"></textarea>
               </div>
               <div class="form-field">
                 <label class="form-label" for="capture_content"><input id="capture_content" name="capture_content" type="checkbox" /> Capture content</label>

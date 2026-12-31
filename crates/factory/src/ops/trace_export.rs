@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use factory_core::egress::parse_egress_allowlist;
 use factory_core::events::EventBus;
+use factory_core::llm_crypto::SecretDecryptionRing;
 use factory_core::trace::TraceExportLoop;
 use factory_otel::{OtlpConfig, OtlpExporter};
 use factory_store_pg::PgStore;
@@ -21,6 +22,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) struct TraceExportOptions {
     pub(super) private_allowlist: Option<String>,
     pub(super) ca_cert: Option<PathBuf>,
+    pub(super) secrets: Option<Arc<SecretDecryptionRing>>,
 }
 
 /// The running export loop.
@@ -59,6 +61,7 @@ impl TraceExport {
             OtlpConfig {
                 private_allowlist,
                 ca_cert_pem,
+                secrets: options.secrets.clone(),
             },
             store.clone(),
         )

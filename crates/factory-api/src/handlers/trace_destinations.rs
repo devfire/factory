@@ -6,19 +6,45 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use factory_core::identity::AuthContext;
 use factory_core::ids::TraceDestinationId;
-use factory_core::trace::TraceDestinationPatch;
+use secrecy::SecretString;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::ApiState;
 use crate::dto::{
-    CreateTraceDestinationRequest, RequeueTraceExportsResponse, TraceDestinationListResponse,
-    TraceDestinationResponse, UpdateTraceDestinationRequest,
+    CreateTraceDestinationRequest, RequeueTraceExportsResponse, TraceAuthRequest,
+    TraceDestinationListResponse, TraceDestinationResponse, UpdateTraceDestinationRequest,
 };
 use crate::error::{ApiError, ProblemDetails};
 use crate::handlers::streams::sse;
 use crate::handlers::{ApiJson, ApiPath};
 use crate::services::stream::SessionRef;
-use crate::services::trace_destinations::CreateDestination;
+use crate::services::trace_destinations::{AuthInput, CreateDestination, UpdateDestination};
+
+fn secrets(headers: BTreeMap<String, String>) -> BTreeMap<String, SecretString> {
+    headers
+        .into_iter()
+        .map(|(name, value)| (name, value.into()))
+        .collect()
+}
+
+fn auth_input(request: TraceAuthRequest) -> AuthInput {
+    match request {
+        TraceAuthRequest::SignedToken => AuthInput::SignedToken,
+        TraceAuthRequest::Basic {
+            username,
+            password,
+            headers,
+        } => AuthInput::Basic {
+            username,
+            password: password.into(),
+            headers: secrets(headers),
+        },
+        TraceAuthRequest::Headers { headers } => AuthInput::Headers {
+            headers: secrets(headers),
+        },
+    }
+}
 
 /// List the trace export destinations and how delivery to each is going.
 #[utoipa::path(
@@ -48,8 +74,8 @@ pub async fn list_trace_destinations(
         (status = 201, description = "Created", body = TraceDestinationResponse),
         (status = 403, description = "Not a tenant admin", body = ProblemDetails),
         (status = 409, description = "Name taken, or too many destinations", body = ProblemDetails),
-        (status = 422, description = "Invalid name or endpoint", body = ProblemDetails),
-        (status = 503, description = "No token issuer is configured", body = ProblemDetails),
+        (status = 422, description = "Invalid name, endpoint or credential", body = ProblemDetails),
+        (status = 503, description = "No token issuer or encryption key is configured", body = ProblemDetails),
     )
 )]
 pub async fn create_trace_destination(
@@ -64,6 +90,7 @@ pub async fn create_trace_destination(
             CreateDestination {
                 name: request.name,
                 endpoint: request.endpoint,
+                auth: request.auth.map_or(AuthInput::SignedToken, auth_input),
                 capture_content: request.capture_content,
                 enabled: request.enabled,
             },
@@ -96,8 +123,8 @@ pub async fn get_trace_destination(
     Ok(Json(destination.into()))
 }
 
-/// Change a destination's name, content capture or whether it is enabled.
-/// Tenant admins only.
+/// Change a destination's name, content capture, authentication or whether it
+/// is enabled. Tenant admins only.
 #[utoipa::path(
     patch,
     path = "/v1/trace-destinations/{destination_id}",
@@ -111,6 +138,7 @@ pub async fn get_trace_destination(
         (status = 404, description = "Destination not found", body = ProblemDetails),
         (status = 409, description = "Name taken", body = ProblemDetails),
         (status = 422, description = "Invalid change", body = ProblemDetails),
+        (status = 503, description = "No token issuer or encryption key is configured", body = ProblemDetails),
     )
 )]
 pub async fn update_trace_destination(
@@ -124,10 +152,11 @@ pub async fn update_trace_destination(
         .update(
             &auth,
             TraceDestinationId::from_uuid(id),
-            TraceDestinationPatch {
+            UpdateDestination {
                 name: request.name,
                 capture_content: request.capture_content,
                 enabled: request.enabled,
+                auth: request.auth.map(auth_input),
             },
         )
         .await?;

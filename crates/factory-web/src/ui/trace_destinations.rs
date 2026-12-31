@@ -1,15 +1,18 @@
 //! Trace export settings (`/ui/trace-destinations*`), over the same service as
 //! `/v1/trace-destinations`.
 
+use std::collections::BTreeMap;
+
 use askama::Template;
 use axum::extract::{Extension, Form, Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use factory_api::dto::TraceDestinationResponse;
+use factory_api::dto::{TraceAuthTypeDto, TraceDestinationResponse};
 use factory_api::error::ApiError;
-use factory_api::services::trace_destinations::CreateDestination;
+use factory_api::services::trace_destinations::{AuthInput, CreateDestination, UpdateDestination};
 use factory_core::identity::AuthContext;
 use factory_core::ids::TraceDestinationId;
-use factory_core::trace::{TraceDestination, TraceDestinationPatch};
+use factory_core::trace::TraceDestination;
+use secrecy::SecretString;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -30,7 +33,8 @@ struct DestinationView {
     /// The last failure, when nothing succeeded after it.
     failing: Option<String>,
     dead_letters: u64,
-    collector_config: String,
+    auth: String,
+    collector_config: Option<String>,
 }
 
 impl From<TraceDestination> for DestinationView {
@@ -44,7 +48,14 @@ impl From<TraceDestination> for DestinationView {
         };
         let last_success = destination.last_success_at.map(fmt_ts);
         let response = TraceDestinationResponse::from(destination);
+        let auth = match response.auth_type {
+            TraceAuthTypeDto::SignedToken => "signed token".to_owned(),
+            TraceAuthTypeDto::Basic | TraceAuthTypeDto::Headers => {
+                format!("stored: {}", response.header_names.join(", "))
+            }
+        };
         Self {
+            auth,
             id: response.id,
             name: response.name,
             endpoint: response.endpoint,
@@ -65,8 +76,9 @@ struct DestinationsTemplate {
     tenant_switcher: TenantSwitcher,
     is_admin: bool,
     destinations: Vec<DestinationView>,
-    /// Why no destination can be added, if none can.
-    unavailable: Option<String>,
+    /// Why signed tokens cannot be used, if they cannot.
+    no_issuer: Option<String>,
+    accepts_credentials: bool,
 }
 
 /// `GET /ui/trace-destinations`: destinations and delivery health, with a
@@ -87,17 +99,69 @@ pub async fn list_trace_destinations(
         tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
         destinations: destinations.into_iter().map(Into::into).collect(),
-        unavailable: service.issuer().err().map(|error| error.detail),
+        no_issuer: service.issuer().err().map(|error| error.detail),
+        accepts_credentials: service.accepts_credentials(),
     })
 }
 
-#[derive(Debug, Deserialize)]
+/// The authentication fields of the forms. No `Debug`: they hold secrets.
+#[derive(Deserialize)]
+pub struct AuthForm {
+    /// Absent or empty leaves authentication as it is.
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    /// One `Name: value` line each.
+    #[serde(default)]
+    pub headers: String,
+}
+
+fn header_lines(text: &str) -> Result<BTreeMap<String, SecretString>, ApiError> {
+    let mut headers = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        // The line is not echoed: it may be a secret.
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| ApiError::unprocessable("write each header as `Name: value`"))?;
+        if headers
+            .insert(name.trim().to_ascii_lowercase(), value.trim().into())
+            .is_some()
+        {
+            return Err(ApiError::unprocessable("a header is given twice"));
+        }
+    }
+    Ok(headers)
+}
+
+impl AuthForm {
+    fn input(self) -> Result<Option<AuthInput>, ApiError> {
+        Ok(match self.auth_type.as_deref() {
+            None | Some("") => None,
+            Some("signed_token") => Some(AuthInput::SignedToken),
+            Some("basic") => Some(AuthInput::Basic {
+                username: self.username,
+                password: self.password.into(),
+                headers: header_lines(&self.headers)?,
+            }),
+            Some("headers") => Some(AuthInput::Headers {
+                headers: header_lines(&self.headers)?,
+            }),
+            Some(_) => return Err(ApiError::unprocessable("unknown authentication type")),
+        })
+    }
+}
+
+#[derive(Deserialize)]
 pub struct DestinationForm {
     pub csrf_token: String,
     pub name: String,
     pub endpoint: String,
     /// Present when the box is ticked.
     pub capture_content: Option<String>,
+    #[serde(flatten)]
+    pub auth: AuthForm,
 }
 
 /// `POST /ui/trace-destinations`: add a destination.
@@ -120,6 +184,7 @@ pub async fn create_trace_destination(
             CreateDestination {
                 name: form.name,
                 endpoint: form.endpoint,
+                auth: form.auth.input()?.unwrap_or(AuthInput::SignedToken),
                 capture_content: form.capture_content.is_some(),
                 enabled: true,
             },
@@ -128,15 +193,22 @@ pub async fn create_trace_destination(
     Ok(Redirect::to(PAGE).into_response())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct DestinationUpdateForm {
     pub csrf_token: String,
     pub enabled: Option<bool>,
     pub capture_content: Option<bool>,
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub headers: String,
 }
 
-/// `POST /ui/trace-destinations/{id}/update`: pause, resume, or change what is
-/// captured.
+/// `POST /ui/trace-destinations/{id}/update`: pause, resume, change what is
+/// captured, or replace the authentication.
 ///
 /// # Errors
 ///
@@ -155,10 +227,17 @@ pub async fn update_trace_destination(
         .update(
             &auth,
             TraceDestinationId::from_uuid(id),
-            TraceDestinationPatch {
+            UpdateDestination {
                 name: None,
                 capture_content: form.capture_content,
                 enabled: form.enabled,
+                auth: AuthForm {
+                    auth_type: form.auth_type,
+                    username: form.username,
+                    password: form.password,
+                    headers: form.headers,
+                }
+                .input()?,
             },
         )
         .await?;

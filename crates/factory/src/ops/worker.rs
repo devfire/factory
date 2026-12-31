@@ -33,10 +33,9 @@ struct LlmProviderSetup {
     proxy_providers: Vec<ProviderConfig>,
 }
 
-fn configure_llm_providers(opts: &WorkerArgs, dev_loopback: bool) -> Result<LlmProviderSetup> {
-    // Fail fast on a malformed ring. An unset ring resolves no
-    // stored-secret connections (fail closed per task, issue #52 Phase 2).
-    let ring = opts
+/// The keys that open tenant secrets; `None` when unset.
+pub(super) fn decryption_ring(opts: &WorkerArgs) -> Result<Option<Arc<SecretDecryptionRing>>> {
+    Ok(opts
         .secret_decryption_keys
         .as_ref()
         .map(|ring| {
@@ -44,7 +43,13 @@ fn configure_llm_providers(opts: &WorkerArgs, dev_loopback: bool) -> Result<LlmP
                 .context("invalid FACTORY_SECRET_DECRYPTION_KEYS")
         })
         .transpose()?
-        .map(Arc::new);
+        .map(Arc::new))
+}
+
+fn configure_llm_providers(opts: &WorkerArgs, dev_loopback: bool) -> Result<LlmProviderSetup> {
+    // Fail fast on a malformed ring. An unset ring resolves no
+    // stored-secret connections (fail closed per task, issue #52 Phase 2).
+    let ring = decryption_ring(opts)?;
 
     // Bedrock federation (issue #52 Phase 3): the deployment AWS
     // identity allowed to AssumeRole tenant roles. Unset => federated
@@ -323,6 +328,7 @@ pub(crate) async fn run_worker(
         &TraceExportOptions {
             private_allowlist: opts.otlp_private_allowlist.clone(),
             ca_cert: opts.otlp_ca_cert.clone(),
+            secrets: decryption_ring(&opts)?,
         },
         store.clone(),
         events.clone(),

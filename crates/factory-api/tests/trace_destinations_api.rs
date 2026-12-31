@@ -7,7 +7,11 @@ mod common;
 
 use axum::http::Method;
 use common::driver::{Call, world};
+use factory_core::llm_crypto::{
+    SecretDecryptionRing, SecretEncryption, canonical_trace_aad, generate_keypair,
+};
 use factory_core::trace::{TraceSigningKey, TraceSigningKeyStore};
+use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -185,4 +189,130 @@ async fn without_an_issuer_nothing_can_be_exported_to(pool: PgPool) {
     )
     .await;
     assert_eq!(status, 503);
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn supplied_credentials_are_sealed_and_never_returned(pool: PgPool) {
+    let (public_key, private_key) = generate_keypair();
+    let sealer = SecretEncryption::from_base64("trace", &public_key).unwrap();
+    let w = world(pool, |state| state.set_secret_sealer(Some(sealer))).await;
+    let admin = Some(w.admin.as_str());
+    let (status, created) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        admin,
+        Some(json!({
+            "name": "langfuse",
+            "endpoint": "https://cloud.langfuse.com/api/public/otel",
+            "auth": {
+                "type": "basic",
+                "username": "pk-lf-public",
+                "password": "sk-lf-very-secret",
+                "headers": { "x-langfuse-ingestion-version": "4" },
+            },
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["auth_type"], "basic");
+    assert_eq!(
+        created["header_names"],
+        json!(["x-langfuse-ingestion-version", "authorization"])
+    );
+    for field in ["issuer", "audience", "collector_config"] {
+        assert_eq!(created[field], Value::Null, "{field}");
+    }
+    let shown = created.to_string();
+    assert!(!shown.contains("very-secret") && !shown.contains("pk-lf-public"));
+
+    let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let stored = || async {
+        sqlx::query_as::<_, (Uuid, String, Vec<u8>)>(
+            "SELECT tenant_id, endpoint, credential FROM trace_destinations WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+    };
+    let (tenant, endpoint, ciphertext) = stored().await;
+    let mut ring = SecretDecryptionRing::new();
+    ring.insert_base64("trace", private_key.expose_secret())
+        .unwrap();
+    let aad = canonical_trace_aad(tenant, id, &endpoint, "trace");
+    let opened = ring.open("trace", &ciphertext, &aad).unwrap();
+    assert!(
+        std::str::from_utf8(opened.expose_secret())
+            .unwrap()
+            .contains("authorization:Basic ")
+    );
+
+    let uri = format!("/v1/trace-destinations/{id}");
+    let (status, refused) = send(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        admin,
+        Some(json!({ "auth": { "type": "headers", "headers": { "host": "very-secret" } } })),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    assert!(!refused.to_string().contains("very-secret"));
+    assert_eq!(stored().await.2, ciphertext, "a refused change keeps it");
+
+    let (status, updated) = send(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        admin,
+        Some(json!({ "auth": { "type": "signed_token" } })),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["auth_type"], "signed_token");
+    assert_eq!(updated["issuer"], ISSUER);
+    assert_eq!(updated["header_names"], json!([]));
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn credentials_need_an_encryption_key_but_no_issuer(pool: PgPool) {
+    let body = json!({
+        "name": "vendor",
+        "endpoint": "https://otel.example.com",
+        "auth": { "type": "headers", "headers": { "x-api-key": "k" } },
+    });
+    let w = world(pool.clone(), |state| state.set_secret_sealer(None)).await;
+    let (status, refused) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        Some(&w.admin),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("FACTORY_SECRET_ENCRYPTION_PUBKEY")
+    );
+
+    let (public_key, _) = generate_keypair();
+    let mut state = w.state.clone();
+    state.set_secret_sealer(Some(
+        SecretEncryption::from_base64("v1", &public_key).unwrap(),
+    ));
+    state.config.oidc_issuer = None;
+    let (status, created) = send(
+        &common::build_router(state),
+        Method::POST,
+        "/v1/trace-destinations",
+        Some(&w.admin),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["auth_type"], "headers");
 }

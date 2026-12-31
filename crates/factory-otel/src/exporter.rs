@@ -6,12 +6,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use factory_core::egress::{AddressScope, EgressHost, EgressNetworkPolicy, EgressResolveError};
+use factory_core::llm_crypto::SecretDecryptionRing;
 use factory_core::trace::{
-    ExportBatch, ExportError, ExportTarget, TraceExporter, TraceSigningKeyStore,
+    ExportBatch, ExportError, ExportTarget, SealedHeaders, StoredAuth, TraceExporter,
+    TraceSigningKeyStore,
 };
 use factory_egress::{ClientTimeouts, PinnedEgressResolver, outbound_client, read_body_capped};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use prost::Message as _;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use url::Url;
 
 use crate::mapping::encode_batch;
@@ -31,6 +34,8 @@ pub struct OtlpConfig {
     pub private_allowlist: Vec<EgressHost>,
     /// PEM certificates trusted besides the bundled public roots.
     pub ca_cert_pem: Option<Vec<u8>>,
+    /// Opens supplied credentials. Without it, such destinations fail.
+    pub secrets: Option<Arc<SecretDecryptionRing>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +51,7 @@ pub struct OtlpExporter {
     public: reqwest::Client,
     private: reqwest::Client,
     signer: Signer,
+    secrets: Option<Arc<SecretDecryptionRing>>,
 }
 
 fn client(
@@ -75,6 +81,13 @@ fn egress_error(error: &reqwest::Error) -> Option<&EgressResolveError> {
         source = inner.source();
     }
     None
+}
+
+/// A header value that is kept out of debug output and HPACK tables.
+fn secret_value(value: &str) -> Result<HeaderValue, ExportError> {
+    let mut value = HeaderValue::from_str(value).map_err(|_| ExportError::Credential)?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// The traces path under an OTLP base URL.
@@ -107,10 +120,37 @@ impl OtlpExporter {
             public: client(AddressScope::Public, &roots)?,
             private: client(AddressScope::PrivateAllowed, &roots)?,
             signer: Signer::new(keys),
+            secrets: config.secrets,
         })
     }
 
-    async fn post(&self, url: &Url, token: &str, body: Vec<u8>) -> Result<(), ExportError> {
+    /// The supplied headers of a destination, opened for this send only.
+    fn supplied_headers(
+        &self,
+        target: &ExportTarget,
+        boxed: &SealedHeaders,
+    ) -> Result<HeaderMap, ExportError> {
+        let Some(ring) = &self.secrets else {
+            tracing::warn!("trace export needs FACTORY_SECRET_DECRYPTION_KEYS");
+            return Err(ExportError::Credential);
+        };
+        let opened = boxed
+            .open(ring, target.tenant_id, target.id, &target.endpoint)
+            .map_err(|error| {
+                tracing::warn!(%error, "failed to open a trace export credential");
+                ExportError::Credential
+            })?;
+        opened
+            .iter()
+            .map(|(name, value)| {
+                let name =
+                    HeaderName::from_bytes(name.as_bytes()).map_err(|_| ExportError::Credential)?;
+                Ok((name, secret_value(value)?))
+            })
+            .collect()
+    }
+
+    async fn post(&self, url: &Url, auth: HeaderMap, body: Vec<u8>) -> Result<(), ExportError> {
         // IP literals skip the resolver, so they are checked here.
         let client = match self.policy.scope_for_url(url) {
             Ok(AddressScope::Public) => &self.public,
@@ -124,7 +164,7 @@ impl OtlpExporter {
         };
         let response = client
             .post(url.clone())
-            .bearer_auth(token)
+            .headers(auth)
             .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
             .body(body)
             .send()
@@ -162,9 +202,21 @@ impl TraceExporter for OtlpExporter {
     async fn export(&self, target: &ExportTarget, batch: &ExportBatch) -> Result<(), ExportError> {
         let url = traces_url(&target.endpoint)?;
         let mut rejected = false;
+        let supplied = match &target.auth {
+            StoredAuth::SignedToken { .. } => None,
+            StoredAuth::Static(boxed) => Some(self.supplied_headers(target, boxed)?),
+        };
         for body in encode_batch(batch) {
-            let token = self.signer.token(target, Utc::now()).await?;
-            match self.post(&url, &token, body).await {
+            let auth = match (&target.auth, &supplied) {
+                (StoredAuth::SignedToken { issuer }, _) => {
+                    let token = self.signer.token(target, issuer, Utc::now()).await?;
+                    let bearer = secret_value(&format!("Bearer {token}"))?;
+                    HeaderMap::from_iter([(AUTHORIZATION, bearer)])
+                }
+                (StoredAuth::Static(_), Some(headers)) => headers.clone(),
+                (StoredAuth::Static(_), None) => return Err(ExportError::Credential),
+            };
+            match self.post(&url, auth, body).await {
                 Err(ExportError::Rejected) => rejected = true,
                 result => result?,
             }
@@ -181,16 +233,22 @@ impl TraceExporter for OtlpExporter {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use factory_core::egress::parse_egress_allowlist;
     use factory_core::error::RunStoreError;
+    use factory_core::ids::TraceDestinationId;
+    use factory_core::llm_crypto::{SecretEncryption, generate_keypair};
+    use factory_core::trace::{AuthHeaders, ExportTarget, StoredAuth};
     use factory_core::trace::{ExportError, TraceSigningKey, TraceSigningKeyStore};
+    use reqwest::header::HeaderMap;
+    use secrecy::{ExposeSecret as _, SecretString};
     use url::Url;
 
-    use super::{OtlpConfig, OtlpExporter, traces_url};
+    use super::{OtlpConfig, OtlpExporter, SecretDecryptionRing, traces_url};
 
     struct NoKeys;
 
@@ -214,6 +272,7 @@ mod tests {
             OtlpConfig {
                 private_allowlist,
                 ca_cert_pem: None,
+                secrets: None,
             },
             Arc::new(NoKeys),
         )?;
@@ -223,11 +282,15 @@ mod tests {
             "https://169.254.169.254/v1/traces",
             "https://10.0.0.1/v1/traces",
         ] {
-            let sent = exporter.post(&Url::parse(url)?, "token", Vec::new()).await;
+            let sent = exporter
+                .post(&Url::parse(url)?, HeaderMap::new(), Vec::new())
+                .await;
             assert_eq!(sent, Err(ExportError::Blocked), "{url}");
         }
         let plaintext = Url::parse("http://93.184.216.34/v1/traces")?;
-        let sent = exporter.post(&plaintext, "token", Vec::new()).await;
+        let sent = exporter
+            .post(&plaintext, HeaderMap::new(), Vec::new())
+            .await;
         assert_eq!(sent, Err(ExportError::Connect));
         Ok(())
     }
@@ -240,8 +303,48 @@ mod tests {
         // refuses it, and the refusal must survive as `Blocked` (pointing
         // at the private allowlist), not flatten to `Connect`.
         let url = Url::parse("https://localhost:4318/v1/traces")?;
-        let sent = exporter.post(&url, "token", Vec::new()).await;
+        let sent = exporter.post(&url, HeaderMap::new(), Vec::new()).await;
         assert_eq!(sent, Err(ExportError::Blocked));
+        Ok(())
+    }
+
+    #[test]
+    fn supplied_headers_are_opened_marked_sensitive_and_need_a_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (public, private) = generate_keypair();
+        let sealer = SecretEncryption::from_base64("v1", &public)?;
+        let mut ring = SecretDecryptionRing::new();
+        ring.insert_base64("v1", private.expose_secret())?;
+        let target = ExportTarget {
+            id: TraceDestinationId::new(),
+            tenant_id: uuid::Uuid::new_v4(),
+            endpoint: "https://otel.example.com/".to_owned(),
+            auth: StoredAuth::SignedToken {
+                issuer: String::new(),
+            },
+            capture_content: false,
+        };
+        let supplied = BTreeMap::from([("x-api-key".to_owned(), SecretString::from("k-1"))]);
+        let boxed = AuthHeaders::headers(&supplied)?.seal(
+            &sealer,
+            target.tenant_id,
+            target.id,
+            &target.endpoint,
+        )?;
+        let with_ring = OtlpExporter::new(
+            OtlpConfig {
+                secrets: Some(Arc::new(ring)),
+                ..OtlpConfig::default()
+            },
+            Arc::new(NoKeys),
+        )?;
+        let headers = with_ring.supplied_headers(&target, &boxed)?;
+        assert_eq!(headers["x-api-key"], "k-1");
+        assert!(headers["x-api-key"].is_sensitive());
+
+        let without = OtlpExporter::new(OtlpConfig::default(), Arc::new(NoKeys))?;
+        let refused = without.supplied_headers(&target, &boxed);
+        assert_eq!(refused.map(|_| ()), Err(ExportError::Credential));
         Ok(())
     }
 

@@ -80,6 +80,7 @@ impl ApiState {
             Arc::clone(&self.trace_destination_store),
             Arc::clone(&self.clock),
             self.config.oidc_issuer.clone(),
+            self.secret_sealer.clone(),
         )
     }
 

@@ -1,10 +1,56 @@
 //! Wire shapes of trace export destinations and the public key endpoints.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
-use factory_core::trace::{TraceDestination, destination_audience};
+use factory_core::trace::{
+    DestinationAuth, StaticAuthKind, TraceDestination, destination_audience,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
+
+/// How export requests authenticate. Values are write-only: they are stored
+/// encrypted and never returned.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TraceAuthRequest {
+    /// A short-lived token Factory signs; the receiver verifies it.
+    SignedToken,
+    /// HTTP Basic, such as a Langfuse public key and secret key.
+    Basic {
+        username: String,
+        #[schema(write_only)]
+        password: String,
+        /// Further headers sent with each request.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+    },
+    /// Fixed headers, such as an API key.
+    Headers {
+        #[schema(write_only)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+/// Names the mode only, so a credential cannot reach a log.
+impl std::fmt::Debug for TraceAuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SignedToken => "SignedToken",
+            Self::Basic { .. } => "Basic(..)",
+            Self::Headers { .. } => "Headers(..)",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceAuthTypeDto {
+    SignedToken,
+    Basic,
+    Headers,
+}
 
 /// A new destination. Its endpoint cannot be changed later.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -15,6 +61,14 @@ pub struct CreateTraceDestinationRequest {
     /// Base `https` URL of an OTLP/HTTP receiver.
     #[schema(max_length = 2048)]
     pub endpoint: String,
+    /// Defaults to a signed token.
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = TraceAuthRequest)]
+    pub auth: Option<TraceAuthRequest>,
     /// Also send messages and tool input and output, redacted.
     #[serde(default)]
     pub capture_content: bool,
@@ -51,6 +105,14 @@ pub struct UpdateTraceDestinationRequest {
     )]
     #[schema(value_type = bool)]
     pub enabled: Option<bool>,
+    /// Replaces how requests authenticate, and any stored credential.
+    #[serde(
+        default,
+        deserialize_with = "super::non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = TraceAuthRequest)]
+    pub auth: Option<TraceAuthRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -58,10 +120,13 @@ pub struct TraceDestinationResponse {
     pub id: Uuid,
     pub name: String,
     pub endpoint: String,
-    /// The `iss` claim of tokens sent to this destination.
-    pub issuer: String,
-    /// The `aud` claim the receiver must require.
-    pub audience: String,
+    pub auth_type: TraceAuthTypeDto,
+    /// Names of the headers sent with a stored credential.
+    pub header_names: Vec<String>,
+    /// The `iss` claim of signed tokens; null for a stored credential.
+    pub issuer: Option<String>,
+    /// The `aud` claim the receiver must require of signed tokens.
+    pub audience: Option<String>,
     pub capture_content: bool,
     pub enabled: bool,
     pub last_success_at: Option<DateTime<Utc>>,
@@ -70,14 +135,14 @@ pub struct TraceDestinationResponse {
     pub last_error: Option<String>,
     /// Exports given up on until requeued.
     pub dead_letters: u64,
-    /// OpenTelemetry Collector configuration that accepts these tokens.
-    pub collector_config: String,
+    /// OpenTelemetry Collector configuration that accepts signed tokens.
+    pub collector_config: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
-/// A Collector that checks Factory's tokens and forwards to Langfuse. The
-/// Langfuse key lives only in the Collector.
+/// A Collector that checks Factory's tokens and forwards to Langfuse, for
+/// those who keep the Langfuse key out of Factory.
 fn collector_config(issuer: &str, audience: &str) -> String {
     format!(
         "# OpenTelemetry Collector (contrib) v0.166.0 or later\n\
@@ -114,14 +179,33 @@ fn collector_config(issuer: &str, audience: &str) -> String {
 
 impl From<TraceDestination> for TraceDestinationResponse {
     fn from(destination: TraceDestination) -> Self {
-        let audience = destination_audience(destination.id);
+        let (auth_type, header_names, issuer) = match destination.auth {
+            DestinationAuth::SignedToken { issuer } => {
+                (TraceAuthTypeDto::SignedToken, Vec::new(), Some(issuer))
+            }
+            DestinationAuth::Static { kind, header_names } => {
+                let auth_type = match kind {
+                    StaticAuthKind::Basic => TraceAuthTypeDto::Basic,
+                    StaticAuthKind::Headers => TraceAuthTypeDto::Headers,
+                };
+                (auth_type, header_names, None)
+            }
+        };
+        let audience = issuer
+            .as_ref()
+            .map(|_| destination_audience(destination.id));
         Self {
             id: destination.id.as_uuid(),
-            collector_config: collector_config(&destination.issuer, &audience),
+            collector_config: issuer
+                .as_deref()
+                .zip(audience.as_deref())
+                .map(|(issuer, audience)| collector_config(issuer, audience)),
+            auth_type,
+            header_names,
             audience,
+            issuer,
             name: destination.name,
             endpoint: destination.endpoint,
-            issuer: destination.issuer,
             capture_content: destination.capture_content,
             enabled: destination.enabled,
             last_success_at: destination.last_success_at,

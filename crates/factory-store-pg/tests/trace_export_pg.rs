@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use secrecy::{ExposeSecret as _, SecretString};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,11 +15,13 @@ use factory_core::error::HarnessError;
 use factory_core::events::{BroadcastEventBus, ChangeEvent};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{IdempotencyKey, RunId, TraceDestinationId, WorkerId};
+use factory_core::llm_crypto::{SecretDecryptionRing, SecretEncryption, generate_keypair};
 use factory_core::model::{CostUsd, HarnessRequest, OutputSink, RetryPolicy, TaskOutcome};
 use factory_core::ports::{HarnessRunner, RunControlStore};
 use factory_core::trace::{
-    ExportBatch, ExportError, ExportTarget, NewTraceDestination, OtlpEndpoint,
-    TraceDestinationStore, TraceExportLoop, TraceExportStore, TraceExporter, TraceSink,
+    AuthHeaders, ExportBatch, ExportError, ExportTarget, NewTraceDestination, OtlpEndpoint,
+    StoredAuth, TraceDestinationPatch, TraceDestinationStore, TraceExportLoop, TraceExportStore,
+    TraceExporter, TraceSink,
 };
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
@@ -127,7 +131,9 @@ async fn destination(store: &PgStore, auth: &AuthContext, host: &str) -> TraceDe
                 id: TraceDestinationId::new(),
                 name: host.to_owned(),
                 endpoint: OtlpEndpoint::parse(&format!("https://{host}.example.com")).unwrap(),
-                issuer: "https://factory.example.com".to_owned(),
+                auth: StoredAuth::SignedToken {
+                    issuer: "https://factory.example.com".to_owned(),
+                },
                 capture_content: false,
                 enabled: true,
             },
@@ -257,6 +263,46 @@ async fn attempts_and_runs_are_sent_and_new_data_is_sent_again(pool: PgPool) {
     export_until(&store, &receiver, &[(id, "delivered")]).await;
     let units: Vec<String> = rows(&store, id).await.into_iter().map(|r| r.0).collect();
     assert_eq!(units, ["attempt", "run"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_claim_carries_the_sealed_headers_as_they_are_now(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    let (public, private) = generate_keypair();
+    let sealer = SecretEncryption::from_base64("v1", &public).unwrap();
+    let endpoint = store
+        .get_trace_destination(&auth, id)
+        .await
+        .unwrap()
+        .endpoint;
+    let headers = BTreeMap::from([("x-api-key".to_owned(), SecretString::from("k-1"))]);
+    let sealed = AuthHeaders::headers(&headers)
+        .unwrap()
+        .seal(&sealer, auth.tenant_id, id, &endpoint)
+        .unwrap();
+    let patch = TraceDestinationPatch {
+        auth: Some(StoredAuth::Static(sealed)),
+        ..TraceDestinationPatch::default()
+    };
+    store
+        .update_trace_destination(&auth, id, patch, now())
+        .await
+        .unwrap();
+    run_one_step(&store, &auth).await;
+
+    let claims = store.claim_exports(LEASE, &[], 10).await.unwrap();
+    let StoredAuth::Static(claimed) = &claims[0].target.auth else {
+        panic!("{:?}", claims[0].target.auth);
+    };
+    let mut ring = SecretDecryptionRing::new();
+    ring.insert_base64("v1", private.expose_secret()).unwrap();
+    let target = &claims[0].target;
+    let opened = claimed
+        .open(&ring, target.tenant_id, target.id, &target.endpoint)
+        .unwrap();
+    assert_eq!(opened.iter().collect::<Vec<_>>(), [("x-api-key", "k-1")]);
 }
 
 #[sqlx::test(migrations = "./migrations")]

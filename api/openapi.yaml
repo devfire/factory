@@ -6278,7 +6278,7 @@ paths:
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
         "422":
-          description: Invalid name or endpoint
+          description: Invalid name, endpoint or credential
           headers:
             X-Request-Id:
               schema:
@@ -6291,7 +6291,7 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
-          description: No token issuer is configured
+          description: No token issuer or encryption key is configured
           headers:
             Retry-After:
               schema:
@@ -6463,8 +6463,8 @@ paths:
       tags:
       - traces
       summary: |-
-        Change a destination's name, content capture or whether it is enabled.
-        Tenant admins only.
+        Change a destination's name, content capture, authentication or whether it
+        is enabled. Tenant admins only.
       operationId: update_trace_destination
       parameters:
       - name: destination_id
@@ -6547,7 +6547,20 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
-          $ref: "#/components/responses/ServiceUnavailable"
+          description: No token issuer or encryption key is configured
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds to wait when the server shed the request under load
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
       security:
@@ -9610,6 +9623,9 @@ components:
       - name
       - endpoint
       properties:
+        auth:
+          $ref: "#/components/schemas/TraceAuthRequest"
+          description: Defaults to a signed token.
         capture_content:
           type: boolean
           description: Also send messages and tool input and output, redacted.
@@ -12210,6 +12226,67 @@ components:
       description: Token type of every issued session.
       enum:
       - Bearer
+    TraceAuthRequest:
+      oneOf:
+      - type: object
+        description: A short-lived token Factory signs; the receiver verifies it.
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - signed_token
+      - type: object
+        description: HTTP Basic, such as a Langfuse public key and secret key.
+        required:
+        - username
+        - password
+        - type
+        properties:
+          headers:
+            type: object
+            description: Further headers sent with each request.
+            additionalProperties:
+              type: string
+            propertyNames:
+              type: string
+          password:
+            type: string
+            writeOnly: true
+          type:
+            type: string
+            enum:
+            - basic
+          username:
+            type: string
+      - type: object
+        description: Fixed headers, such as an API key.
+        required:
+        - headers
+        - type
+        properties:
+          headers:
+            type: object
+            additionalProperties:
+              type: string
+              writeOnly: true
+            propertyNames:
+              type: string
+              writeOnly: true
+          type:
+            type: string
+            enum:
+            - headers
+      description: |-
+        How export requests authenticate. Values are write-only: they are stored
+        encrypted and never returned.
+    TraceAuthTypeDto:
+      type: string
+      enum:
+      - signed_token
+      - basic
+      - headers
     TraceDestinationListResponse:
       type: object
       required:
@@ -12225,23 +12302,28 @@ components:
       - id
       - name
       - endpoint
-      - issuer
-      - audience
+      - auth_type
+      - header_names
       - capture_content
       - enabled
       - dead_letters
-      - collector_config
       - created_at
       - updated_at
       properties:
         audience:
-          type: string
-          description: The `aud` claim the receiver must require.
+          type:
+          - string
+          - "null"
+          description: The `aud` claim the receiver must require of signed tokens.
+        auth_type:
+          $ref: "#/components/schemas/TraceAuthTypeDto"
         capture_content:
           type: boolean
         collector_config:
-          type: string
-          description: OpenTelemetry Collector configuration that accepts these tokens.
+          type:
+          - string
+          - "null"
+          description: OpenTelemetry Collector configuration that accepts signed tokens.
         created_at:
           type: string
           format: date-time
@@ -12254,12 +12336,19 @@ components:
           type: boolean
         endpoint:
           type: string
+        header_names:
+          type: array
+          items:
+            type: string
+          description: Names of the headers sent with a stored credential.
         id:
           type: string
           format: uuid
         issuer:
-          type: string
-          description: The `iss` claim of tokens sent to this destination.
+          type:
+          - string
+          - "null"
+          description: The `iss` claim of signed tokens; null for a stored credential.
         last_error:
           type:
           - string
@@ -12700,6 +12789,9 @@ components:
       type: object
       description: Changes to a destination. To move one, create another and delete this one.
       properties:
+        auth:
+          $ref: "#/components/schemas/TraceAuthRequest"
+          description: Replaces how requests authenticate, and any stored credential.
         capture_content:
           type: boolean
         enabled:

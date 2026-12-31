@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
+use super::credential::{DestinationAuth, StoredAuth};
 use crate::egress::is_always_blocked_ip;
 use crate::error::SharedStoreError;
 use crate::identity::AuthContext;
@@ -88,8 +89,7 @@ pub struct TraceDestination {
     pub id: TraceDestinationId,
     pub name: String,
     pub endpoint: String,
-    /// The `iss` claim, copied at creation from the server's configuration.
-    pub issuer: String,
+    pub auth: DestinationAuth,
     pub capture_content: bool,
     pub enabled: bool,
     pub last_success_at: Option<DateTime<Utc>>,
@@ -107,7 +107,7 @@ pub struct NewTraceDestination {
     pub id: TraceDestinationId,
     pub name: String,
     pub endpoint: OtlpEndpoint,
-    pub issuer: String,
+    pub auth: StoredAuth,
     pub capture_content: bool,
     pub enabled: bool,
 }
@@ -118,6 +118,8 @@ pub struct TraceDestinationPatch {
     pub name: Option<String>,
     pub capture_content: Option<bool>,
     pub enabled: Option<bool>,
+    /// Replaces how requests authenticate.
+    pub auth: Option<StoredAuth>,
 }
 
 /// A public key that verifies export tokens.

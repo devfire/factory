@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::assemble::TraceSource;
 use super::batch::ExportBatch;
+use super::credential::StoredAuth;
 use super::destination::TraceSigningKey;
 use super::model::StoredSpan;
 use crate::error::RunStoreError;
@@ -22,13 +23,13 @@ pub enum ExportUnit {
     Run,
 }
 
-/// The destination facts one send needs. No credential: there is none.
+/// The destination facts one send needs. A supplied credential is still sealed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportTarget {
     pub id: TraceDestinationId,
     pub tenant_id: Uuid,
     pub endpoint: String,
-    pub issuer: String,
+    pub auth: StoredAuth,
     pub capture_content: bool,
 }
 
@@ -132,6 +133,8 @@ pub enum ExportError {
     Rejected,
     #[error("signing failed")]
     Signing,
+    #[error("credential could not be read")]
+    Credential,
     #[error("export failed")]
     Internal,
 }

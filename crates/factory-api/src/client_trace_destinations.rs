@@ -38,8 +38,8 @@ impl FactoryClient {
     ///
     /// # Errors
     ///
-    /// `403` for members, `409` for a taken name, `422` for a bad endpoint,
-    /// `503` without a configured issuer.
+    /// `403` for members, `409` for a taken name, `422` for a bad endpoint or
+    /// credential, `503` without a configured issuer or encryption key.
     pub async fn create_trace_destination(
         &self,
         request: &CreateTraceDestinationRequest,
@@ -52,7 +52,8 @@ impl FactoryClient {
     ///
     /// # Errors
     ///
-    /// `403` for members, `404` when missing, `409` for a taken name.
+    /// `403` for members, `404` when missing, `409` for a taken name, and as
+    /// [`FactoryClient::create_trace_destination`] for a new credential.
     pub async fn update_trace_destination(
         &self,
         id: Uuid,

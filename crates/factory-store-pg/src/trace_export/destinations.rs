@@ -11,6 +11,7 @@ use factory_core::trace::{
 use sqlx::FromRow;
 use uuid::Uuid;
 
+use super::auth_columns::{AuthColumns, shown};
 use crate::PgStore;
 use crate::db::map_sqlx_err;
 
@@ -19,7 +20,11 @@ struct DestinationRow {
     id: Uuid,
     name: String,
     endpoint: String,
-    issuer: String,
+    auth_type: String,
+    issuer: Option<String>,
+    header_names: Vec<String>,
+    credential: Option<Vec<u8>>,
+    credential_key_id: Option<String>,
     capture_content: bool,
     enabled: bool,
     last_success_at: Option<DateTime<Utc>>,
@@ -30,13 +35,24 @@ struct DestinationRow {
     updated_at: DateTime<Utc>,
 }
 
-impl From<DestinationRow> for TraceDestination {
-    fn from(row: DestinationRow) -> Self {
-        Self {
+impl TryFrom<DestinationRow> for TraceDestination {
+    type Error = TraceDestinationError;
+
+    fn try_from(row: DestinationRow) -> Result<Self, Self::Error> {
+        let auth = AuthColumns {
+            auth_type: row.auth_type,
+            issuer: row.issuer,
+            header_names: row.header_names,
+            credential: row.credential,
+            credential_key_id: row.credential_key_id,
+        }
+        .stored()
+        .map_err(TraceDestinationError::Store)?;
+        Ok(Self {
             id: TraceDestinationId::from_uuid(row.id),
             name: row.name,
             endpoint: row.endpoint,
-            issuer: row.issuer,
+            auth: shown(auth),
             capture_content: row.capture_content,
             enabled: row.enabled,
             last_success_at: row.last_success_at,
@@ -45,7 +61,7 @@ impl From<DestinationRow> for TraceDestination {
             dead_letters: u64::try_from(row.dead_letters).unwrap_or(0),
             created_at: row.created_at,
             updated_at: row.updated_at,
-        }
+        })
     }
 }
 
@@ -80,7 +96,7 @@ impl TraceDestinationStore for PgStore {
             .fetch_all(&self.pool)
             .await
             .map_err(store_error)?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn get_trace_destination(
@@ -94,8 +110,8 @@ impl TraceDestinationStore for PgStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(store_error)?
-            .map(Into::into)
-            .ok_or(TraceDestinationError::NotFound)
+            .ok_or(TraceDestinationError::NotFound)?
+            .try_into()
     }
 
     async fn create_trace_destination(
@@ -121,20 +137,26 @@ impl TraceDestinationStore for PgStore {
         if usize::try_from(held).unwrap_or(usize::MAX) >= MAX_DESTINATIONS_PER_TENANT {
             return Err(TraceDestinationError::TooMany);
         }
+        let columns = AuthColumns::from(destination.auth);
         sqlx::query(
             "INSERT INTO trace_destinations \
                  (id, tenant_id, name, endpoint, issuer, capture_content, enabled, \
-                  created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+                  created_at, updated_at, auth_type, header_names, credential, \
+                  credential_key_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $10, $11, $12)",
         )
         .bind(destination.id.as_uuid())
         .bind(auth.tenant_id)
         .bind(&destination.name)
         .bind(destination.endpoint.as_str())
-        .bind(&destination.issuer)
+        .bind(columns.issuer)
         .bind(destination.capture_content)
         .bind(destination.enabled)
         .bind(now)
+        .bind(columns.auth_type)
+        .bind(columns.header_names)
+        .bind(columns.credential)
+        .bind(columns.credential_key_id)
         .execute(&mut *tx)
         .await
         .map_err(store_error)?;
@@ -150,10 +172,19 @@ impl TraceDestinationStore for PgStore {
         now: DateTime<Utc>,
     ) -> Result<TraceDestination, TraceDestinationError> {
         require_admin(auth)?;
+        let replaces_auth = patch.auth.is_some();
+        let columns = patch
+            .auth
+            .map_or_else(AuthColumns::default, AuthColumns::from);
         let updated = sqlx::query(
             "UPDATE trace_destinations SET name = COALESCE($3, name), \
                  capture_content = COALESCE($4, capture_content), \
-                 enabled = COALESCE($5, enabled), updated_at = $6 \
+                 enabled = COALESCE($5, enabled), updated_at = $6, \
+                 auth_type = CASE WHEN $7 THEN $8 ELSE auth_type END, \
+                 issuer = CASE WHEN $7 THEN $9 ELSE issuer END, \
+                 header_names = CASE WHEN $7 THEN $10 ELSE header_names END, \
+                 credential = CASE WHEN $7 THEN $11 ELSE credential END, \
+                 credential_key_id = CASE WHEN $7 THEN $12 ELSE credential_key_id END \
              WHERE id = $1 AND tenant_id = $2",
         )
         .bind(id.as_uuid())
@@ -162,6 +193,12 @@ impl TraceDestinationStore for PgStore {
         .bind(patch.capture_content)
         .bind(patch.enabled)
         .bind(now)
+        .bind(replaces_auth)
+        .bind(columns.auth_type)
+        .bind(columns.issuer)
+        .bind(columns.header_names)
+        .bind(columns.credential)
+        .bind(columns.credential_key_id)
         .execute(&self.pool)
         .await
         .map_err(store_error)?;

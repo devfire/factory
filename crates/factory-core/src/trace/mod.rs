@@ -7,6 +7,7 @@
 mod assemble;
 mod batch;
 mod content;
+mod credential;
 mod destination;
 mod export;
 mod export_loop;
@@ -22,6 +23,10 @@ pub use assemble::{
 };
 pub use batch::{ExportBatch, ExportDetail, ExportSpan, build_export_batch};
 pub use content::SpanContent;
+pub use credential::{
+    AuthHeaders, CredentialError, DestinationAuth, MAX_AUTH_HEADER_NAME_BYTES,
+    MAX_AUTH_HEADER_VALUE_BYTES, MAX_AUTH_HEADERS, SealedHeaders, StaticAuthKind, StoredAuth,
+};
 pub use destination::{
     EndpointError, MAX_DESTINATION_NAME_CHARS, MAX_DESTINATIONS_PER_TENANT, MAX_ENDPOINT_BYTES,
     NewTraceDestination, OtlpEndpoint, TraceDestination, TraceDestinationError,

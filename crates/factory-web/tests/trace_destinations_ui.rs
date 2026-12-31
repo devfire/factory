@@ -15,6 +15,7 @@ use factory_api::{ApiConfig, ApiState, ApiStateDeps, ReadinessCheck, build_route
 use factory_core::error::StoreError;
 use factory_core::events::BroadcastEventBus;
 use factory_core::identity::{ExternalIdentity, IdentityStore, NewSession, SessionKind};
+use factory_core::llm_crypto::{SecretEncryption, generate_keypair};
 use factory_core::ports::Clock;
 use factory_store_pg::PgStore;
 use secrecy::SecretString;
@@ -76,7 +77,7 @@ fn build_app(store: &Arc<PgStore>, clock: Arc<dyn Clock>) -> axum::Router {
         mcp_store: store.clone(),
         mcp_oauth: None,
         llm_enrollments: Arc::new(factory_core::llm_provider::LlmEnrollmentRegistry::new()),
-        secret_sealer: None,
+        secret_sealer: Some(SecretEncryption::from_base64("v1", &generate_keypair().0).unwrap()),
         clock,
         readiness: Arc::new(ReadyNow),
         config: ApiConfig {
@@ -192,6 +193,30 @@ async fn an_admin_adds_pauses_and_removes_a_destination(pool: PgPool) {
     let (_, body) = send(&app, page, None).await;
     assert!(body.contains("disabled"));
 
+    // Replacing the authentication shows header names, never a value.
+    let (status, body) = send(
+        &app,
+        &format!("{page}/{id}/update"),
+        Some(format!(
+            "csrf_token={csrf}&auth_type=basic&username=pk-public&password=sk-secret\
+             &headers=x-langfuse-ingestion-version%3A+4"
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let (_, body) = send(&app, page, None).await;
+    assert!(body.contains("stored: x-langfuse-ingestion-version, authorization"));
+    assert!(!body.contains("sk-secret") && !body.contains("pk-public"));
+    assert!(!body.contains("urn:factory:trace-destination:"));
+
+    let keyed = "name=keyed&endpoint=https%3A%2F%2Fapi.example.com\
+                 &auth_type=headers&username=&password=&headers=x-api-key%3A+hidden-key";
+    let (status, body) = send(&app, page, Some(format!("csrf_token={csrf}&{keyed}"))).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let (_, body) = send(&app, page, None).await;
+    assert!(body.contains("stored: x-api-key"));
+    assert!(!body.contains("hidden-key"));
+
     let (status, _) = send(
         &app,
         &format!("{page}/{id}/delete"),
@@ -200,5 +225,5 @@ async fn an_admin_adds_pauses_and_removes_a_destination(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let (_, body) = send(&app, page, None).await;
-    assert!(body.contains("No destinations yet."));
+    assert!(!body.contains(&id));
 }

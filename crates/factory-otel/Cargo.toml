@@ -32,4 +32,5 @@ uuid.workspace = true
 test-support = ["factory-egress/test-support"]
 
 [dev-dependencies]
+secrecy.workspace = true
 factory-core = { workspace = true, features = ["test-support"] }
