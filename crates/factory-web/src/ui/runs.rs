@@ -98,3 +98,59 @@ pub(crate) async fn pipeline(
     let line = load_pipeline(&state, &auth, &run).await?;
     render_html(&PipelineTemplate { line: &line })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use askama::Template;
+    use factory_core::ids::{CommitSha, RunId, Sha256Hex};
+    use factory_core::model::{CostUsd, RunLimits, RunStatus};
+
+    /// #421: the action kind (`sublabel`) shows for start, terminal
+    /// and revisited steps too, not only for plain middle steps.
+    #[test]
+    fn pipeline_renders_action_kind_for_start_step() {
+        let now = chrono::Utc::now();
+        let run = WorkflowRun {
+            id: RunId::new(),
+            tenant_id: uuid::Uuid::new_v4(),
+            workflow_id: None,
+            workflow_revision: None,
+            workflow_name: "start-omp".to_owned(),
+            workflow_yaml: include_str!("../../../../examples/plan-review-loop.yaml").to_owned(),
+            workflow_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+            repo_url: "https://example.com/repo.git".to_owned(),
+            repository_id: None,
+            environment: std::collections::BTreeMap::new(),
+            requested_by: "alice".to_owned(),
+            work_item_id: None,
+            origin: None,
+            change_request_url: None,
+            base_commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            prompt: "test".to_owned(),
+            verify_command: vec![],
+            status: RunStatus::Running,
+            limits: RunLimits::default(),
+            transitions_count: 0,
+            active_seconds: 0,
+            cost_usd: CostUsd::ZERO,
+            created_at: now,
+            updated_at: now,
+            wall_clock_deadline_at: now + chrono::Duration::hours(1),
+        };
+        let line = Pipeline::new(&run, &[], &[]);
+        // The start state (Plan) is an omp_yolo task, so its action
+        // kind must appear even though it also carries the START chip.
+        assert!(
+            line.stages
+                .iter()
+                .any(|s| s.is_start && s.sublabel == "omp_yolo"),
+            "start stage should be omp_yolo"
+        );
+        let html = PipelineTemplate { line: &line }
+            .render()
+            .expect("pipeline template renders");
+        assert!(html.contains("omp_yolo"), "action kind missing from HTML");
+        assert!(html.contains("START"), "START chip missing from HTML");
+    }
+}

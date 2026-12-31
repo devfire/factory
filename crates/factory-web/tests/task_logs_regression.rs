@@ -141,13 +141,13 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         run_store: fixture.clone(),
         artifact_store: fixture,
         identity_store,
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new(
                 "test-client-id".to_owned(),
                 SecretString::from("test-client-secret"),
             )
             .expect("build GitHub provider"),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: lazy_pg.clone(),
         repository_store: lazy_pg.clone(),
@@ -175,7 +175,10 @@ async fn large_transcript_is_bounded_in_html_and_api_with_authorized_downloads()
         ),
         draining: Arc::new(AtomicBool::new(false)),
     });
-    let app = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+    let app = factory_web::mount_web_and_metrics(
+        build_router(state.clone()).expect("OpenAPI serializes in tests"),
+        state,
+    );
 
     // 1. API GET /v1/runs/{run_id} stays bounded and exposes compact diagnostics + log metadata.
     let detail_resp = app

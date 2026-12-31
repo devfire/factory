@@ -1,18 +1,18 @@
 use askama::Template;
 use axum::extract::{Extension, Form, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json, Redirect, Response};
+use axum::http::HeaderMap;
+use axum::response::{Redirect, Response};
 use factory_api::dto::{
     CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest, MAX_WORKFLOWS_LIST_LIMIT,
     WorkflowDetailResponse, WorkflowLayoutDto, WorkflowRevisionResponse,
 };
 use factory_api::error::ApiError;
-use factory_api::handlers::{ApiJson, idempotency_key};
+use factory_api::handlers::{ApiJson, idempotency_key, idempotent_json};
 use factory_api::services::runs::WorkflowSnapshot;
 use factory_core::identity::AuthContext;
 use factory_core::ids::{McpServerId, WorkflowId};
 use factory_core::mcp::{McpServerRecord, WorkflowMcpBinding};
-use factory_core::model::{IdempotentOutcome, Workflow, WorkflowDetail, WorkflowRevision};
+use factory_core::model::{Workflow, WorkflowDetail, WorkflowRevision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -58,20 +58,11 @@ impl SafeScriptJson {
     }
 }
 
-struct SavedRow {
-    id: String,
-    name: String,
-    description: String,
-    latest_revision: u32,
-    created_by: String,
-    updated: String,
-}
-
-/// One saved workflow as sent in the `/ui/workflows/events` SSE snapshot.
-/// Field values mirror [`SavedRow`] exactly (same date format) so the
-/// client renders rows identically to the SSR table.
+/// One saved workflow: rendered in the SSR table and serialized in the
+/// `/ui/workflows/events` SSE snapshot, so the client renders rows
+/// identically to the SSR table.
 #[derive(Serialize)]
-pub(crate) struct WorkflowSnapshotRow {
+pub(crate) struct SavedRow {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) description: String,
@@ -82,7 +73,7 @@ pub(crate) struct WorkflowSnapshotRow {
 
 #[derive(Serialize)]
 struct WorkflowsSnapshotJson {
-    saved: Vec<WorkflowSnapshotRow>,
+    saved: Vec<SavedRow>,
     total: usize,
     snapshots_total: usize,
 }
@@ -119,7 +110,7 @@ pub(crate) fn workflows_snapshot(
             signature.push('|');
             signature.push_str(&w.updated_at.to_rfc3339());
             signature.push(';');
-            WorkflowSnapshotRow {
+            SavedRow {
                 id: w.id.to_string(),
                 name: w.name.clone(),
                 description: w.description.clone(),
@@ -177,27 +168,97 @@ pub struct McpServerOption {
     pub allowed_tools: String,
 }
 
+/// The saved-workflow view carries identity, revisions and bindings;
+/// an inline snapshot has none of those, so they do not apply rather
+/// than being empty. The template asks the view instead of reading
+/// `Option` fields that cannot tell "none" from "does not apply".
+enum WorkflowView {
+    Saved {
+        workflow_id: String,
+        revision: u32,
+        latest_revision: u32,
+        archived_at: Option<String>,
+        revisions: Vec<RevisionRow>,
+        mcp_bindings: Vec<McpBindingRow>,
+        mcp_servers: Vec<McpServerOption>,
+        llm_bindings: Vec<LlmBindingRow>,
+        llm_providers: Vec<LlmProviderOption>,
+    },
+    Snapshot,
+}
+
+impl WorkflowView {
+    fn workflow_id(&self) -> Option<&str> {
+        match self {
+            Self::Saved { workflow_id, .. } => Some(workflow_id),
+            Self::Snapshot => None,
+        }
+    }
+    fn revision(&self) -> Option<u32> {
+        match self {
+            Self::Saved { revision, .. } => Some(*revision),
+            Self::Snapshot => None,
+        }
+    }
+    fn latest_revision(&self) -> Option<u32> {
+        match self {
+            Self::Saved {
+                latest_revision, ..
+            } => Some(*latest_revision),
+            Self::Snapshot => None,
+        }
+    }
+    fn archived_at(&self) -> Option<&str> {
+        match self {
+            Self::Saved { archived_at, .. } => archived_at.as_deref(),
+            Self::Snapshot => None,
+        }
+    }
+    fn revisions(&self) -> &[RevisionRow] {
+        match self {
+            Self::Saved { revisions, .. } => revisions,
+            Self::Snapshot => &[],
+        }
+    }
+    fn mcp_bindings(&self) -> &[McpBindingRow] {
+        match self {
+            Self::Saved { mcp_bindings, .. } => mcp_bindings,
+            Self::Snapshot => &[],
+        }
+    }
+    fn mcp_servers(&self) -> &[McpServerOption] {
+        match self {
+            Self::Saved { mcp_servers, .. } => mcp_servers,
+            Self::Snapshot => &[],
+        }
+    }
+    fn llm_bindings(&self) -> &[LlmBindingRow] {
+        match self {
+            Self::Saved { llm_bindings, .. } => llm_bindings,
+            Self::Snapshot => &[],
+        }
+    }
+    fn llm_providers(&self) -> &[LlmProviderOption] {
+        match self {
+            Self::Saved { llm_providers, .. } => llm_providers,
+            Self::Snapshot => &[],
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "workflow.html")]
 struct WorkflowDetailTemplate {
     csrf_token: String,
     tenant_switcher: TenantSwitcher,
     is_admin: bool,
-    mcp_bindings: Vec<McpBindingRow>,
-    mcp_servers: Vec<McpServerOption>,
-    llm_bindings: Vec<LlmBindingRow>,
-    llm_providers: Vec<LlmProviderOption>,
-    workflow_id: Option<String>,
+    view: WorkflowView,
     name: String,
     description: String,
     schema: String,
     start_at: String,
     sha256: String,
     source: String,
-    revision: Option<u32>,
-    latest_revision: Option<u32>,
-    archived_at: Option<String>,
-    revisions: Vec<RevisionRow>,
     preview: Option<Pipeline>,
     states: Vec<WorkflowStateRow>,
     runs: Vec<RunRow>,
@@ -545,21 +606,23 @@ pub async fn workflow_detail(
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
-        mcp_bindings,
-        mcp_servers,
-        llm_bindings,
-        llm_providers,
-        workflow_id: Some(id.to_string()),
+        view: WorkflowView::Saved {
+            workflow_id: id.to_string(),
+            revision: rev.revision,
+            latest_revision: detail.workflow.latest_revision,
+            archived_at: detail.workflow.archived_at.map(fmt_ts),
+            revisions,
+            mcp_bindings,
+            mcp_servers,
+            llm_bindings,
+            llm_providers,
+        },
         name: detail.workflow.name,
         description: detail.workflow.description,
         schema,
         start_at,
         sha256: rev.workflow_sha256.as_str().to_owned(),
         source: format!("Saved · r{}", rev.revision),
-        revision: Some(rev.revision),
-        latest_revision: Some(detail.workflow.latest_revision),
-        archived_at: detail.workflow.archived_at.map(fmt_ts),
-        revisions,
         preview,
         states: state_table,
         runs,
@@ -593,21 +656,13 @@ pub async fn workflow_snapshot(
         csrf_token: csrf.0,
         tenant_switcher: tenant_switcher(&state, &auth).await,
         is_admin: auth.role.is_admin(),
-        mcp_bindings: Vec::new(),
-        mcp_servers: Vec::new(),
-        llm_bindings: Vec::new(),
-        llm_providers: Vec::new(),
-        workflow_id: None,
+        view: WorkflowView::Snapshot,
         name,
         description: String::new(),
         schema,
         start_at,
         sha256,
         source: "Inline snapshot".to_owned(),
-        revision: None,
-        latest_revision: None,
-        archived_at: None,
-        revisions: Vec::new(),
         preview,
         states: state_table,
         runs: runs.iter().map(RunRow::from).collect(),
@@ -698,14 +753,6 @@ fn csrf_header(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-csrf-token").and_then(|v| v.to_str().ok())
 }
 
-fn created_or_replayed<T, R: From<T> + Serialize>(outcome: IdempotentOutcome<T>) -> Response {
-    let (status, value) = match outcome {
-        IdempotentOutcome::Created(v) => (StatusCode::CREATED, v),
-        IdempotentOutcome::Replayed(v) => (StatusCode::OK, v),
-    };
-    (status, Json(R::from(value))).into_response()
-}
-
 /// `POST /ui/workflows` — create a new saved workflow (`r1`).
 ///
 /// # Errors
@@ -726,7 +773,7 @@ pub async fn create_workflow(
         .workflows()
         .create(&auth, &key, body.into())
         .await?;
-    Ok(created_or_replayed::<_, WorkflowDetailResponse>(outcome))
+    Ok(idempotent_json::<_, WorkflowDetailResponse>(outcome))
 }
 
 /// `POST /ui/workflows/{workflow_id}/revisions` — publish `rN+1`.
@@ -750,7 +797,7 @@ pub async fn create_workflow_revision(
         .workflows()
         .create_revision(&auth, WorkflowId::from_uuid(id), &key, body.into())
         .await?;
-    Ok(created_or_replayed::<_, WorkflowRevisionResponse>(outcome))
+    Ok(idempotent_json::<_, WorkflowRevisionResponse>(outcome))
 }
 
 /// `POST /ui/workflows/{workflow_id}/delete` — archive (soft-delete) workflow → `303` to `/ui/workflows`.

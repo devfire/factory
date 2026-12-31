@@ -29,6 +29,56 @@ async fn injects_real_key_and_forwards_allowed_model() {
 }
 
 #[tokio::test]
+async fn request_json_keys_keep_their_sent_order() {
+    // #425: the proxy re-serializes the validated body, so object keys
+    // must reach the provider in the order they were sent (tool and
+    // output schemas list e.g. `reasoning` before `answer`).
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": "resp_1", "usage": { "total_tokens": 3 } }),
+            ),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let (_proxy, guard, socket) = start_proxy(&upstream);
+    let auth = format!("Bearer {}", guard.token());
+    let (status, _) = socket_request(
+        socket.path(),
+        "POST",
+        "/openai/v1/responses",
+        r#"{"model":"gpt-5.2","reasoning":{"effort":"high"},"answer":"x","schema":{"zebra":1,"reasoning":2,"answer":3}}"#,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let received = upstream
+        .received_requests()
+        .await
+        .expect("wiremock records requests");
+    assert_eq!(received.len(), 1);
+    let raw = String::from_utf8(received[0].body.clone()).expect("utf8 body");
+    let reasoning = raw.find("\"reasoning\"").expect("reasoning key");
+    let answer = raw.find("\"answer\"").expect("answer key");
+    let zebra = raw.find("\"zebra\"").expect("zebra key");
+    assert!(reasoning < answer, "top-level keys reordered: {raw}");
+    let _ = zebra;
+    // The nested schema object must keep zebra, reasoning, answer order.
+    let schema_at = raw.find("\"schema\"").expect("schema key");
+    let nested = &raw[schema_at..];
+    let n_zebra = nested.find("\"zebra\"").expect("zebra key");
+    let n_reasoning = nested.find("\"reasoning\"").expect("reasoning key");
+    let n_answer = nested.find("\"answer\"").expect("answer key");
+    assert!(
+        n_zebra < n_reasoning && n_reasoning < n_answer,
+        "nested keys reordered: {raw}"
+    );
+}
+
+#[tokio::test]
 async fn duplicate_model_keys_forward_validated_body() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

@@ -214,6 +214,11 @@ fn is_blocked_v6(ip: Ipv6Addr) -> bool {
         || (seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0)
         // AWS IMDS over IPv6 (ULA, otherwise PrivateAllowed-eligible).
         || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        // Google Cloud metadata over IPv6 (ULA, otherwise
+        // PrivateAllowed-eligible); the Metadata-Flavor header Google
+        // requires limits what can be read, but the address is still
+        // never dialed.
+        || ip == Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)
         || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
         || seg[0] == 0x2002
         || (seg[0] == 0x2001 && seg[1] == 0)
@@ -340,6 +345,7 @@ pub mod test_support {
         "100.100.100.200",
         "168.63.129.16",
         "fd00:ec2::254",
+        "fd20:ce::254",
         "::ffff:0:8.8.8.8",
         "::ffff:100.100.100.200",
         "198.51.100.1",

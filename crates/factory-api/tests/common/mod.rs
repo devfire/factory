@@ -25,12 +25,15 @@ use sqlx::postgres::PgPoolOptions;
 /// `factory_api::build_router`, with every response checked against the spec.
 /// Tests must build routers through here, or their responses go unchecked.
 pub fn build_router(state: ApiState) -> Router {
-    conformance::conforming(factory_api::build_router(state))
+    conformance::conforming(
+        factory_api::build_router(state).expect("test OpenAPI document serializes"),
+    )
 }
 
 /// [`build_router`] that also returns the generated document.
 pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
-    let (router, openapi) = factory_api::build_router_and_openapi(state);
+    let (router, openapi) =
+        factory_api::build_router_and_openapi(state).expect("test OpenAPI document serializes");
     (conformance::conforming(router), openapi)
 }
 
@@ -205,7 +208,7 @@ pub fn api_state_deps(
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: seeded_memory_identity(),
-        identity_provider: test_provider(),
+        identity_provider: Some(test_provider()),
         allowlist: test_allowlist(),
         workflow_store: store.clone(),
         repository_store: store.clone(),

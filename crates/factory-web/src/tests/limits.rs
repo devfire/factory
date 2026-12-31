@@ -181,7 +181,7 @@ fn mounted_test_app(
         run_store: pg.clone(),
         artifact_store: pg.clone(),
         identity_store,
-        identity_provider: Arc::new(FakeProvider),
+        identity_provider: Some(Arc::new(FakeProvider)),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: pg.clone(),
         repository_store: pg.clone(),
@@ -204,7 +204,6 @@ fn mounted_test_app(
         readiness: Arc::new(ReadyNow),
         config: factory_api::ApiConfig {
             local_login_enabled: true,
-            github_login_enabled: true,
             ..factory_api::ApiConfig::default()
         },
         streams: factory_api::services::stream::StreamHub::new(

@@ -103,11 +103,10 @@ fn markdown_sanitizer_strips_xss_and_javascript_urls() {
 fn test_auth_state(store: Arc<InMemoryIdentityStore>, clock: Arc<dyn Clock>) -> auth::AuthState {
     auth::AuthState {
         identity_store: store,
-        identity_provider: Arc::new(FakeProvider),
+        identity_provider: Some(Arc::new(FakeProvider)),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         clock,
         local_login_enabled: true,
-        github_login_enabled: true,
         trusted_proxy_cidrs: Arc::new(Vec::new()),
         public_base_url: None,
     }

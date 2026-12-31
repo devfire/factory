@@ -699,11 +699,10 @@ async fn setup() -> Setup {
     });
     let auth_state = AuthState {
         identity_store: identity,
-        identity_provider: Arc::new(FakeProvider),
+        identity_provider: Some(Arc::new(FakeProvider)),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         clock: Arc::new(FixedClock),
         local_login_enabled: false,
-        github_login_enabled: true,
         trusted_proxy_cidrs: Arc::new(Vec::new()),
         public_base_url: None,
     };
@@ -1018,9 +1017,9 @@ fn web_state(s: &Setup) -> WebState {
         run_store: pg.clone(),
         artifact_store: pg.clone(),
         identity_store: s.auth_state.identity_store.clone(),
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new("id".to_owned(), SecretString::from("secret")).unwrap(),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: Arc::new(FakeWorkflowStore { detail }),
         repository_store: pg.clone(),

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ name }}{% endblock %}
 {% block main %}
-      {% if let Some(id) = workflow_id %}<div class="live-region" data-live="/ui/workflows/{{ id }}/events">{% endif %}
+      {% if let Some(id) = view.workflow_id() %}<div class="live-region" data-live="/ui/workflows/{{ id }}/events">{% endif %}
       <header class="topbar">
         <div class="page-title-group">
           <h1 class="page-title">{{ name }}</h1>
@@ -11,12 +11,12 @@
           </span>
         </div>
         <div class="topbar-actions">
-          {% if workflow_id.is_some() %}<span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>{% endif %}
-          {% if let Some(id) = workflow_id %}
-            {% if archived_at.is_none() && is_admin %}
-              {% if revision == latest_revision %}
+          {% if view.workflow_id().is_some() %}<span class="live-indicator is-down" id="liveStatus" role="status"><span class="status-dot"></span><span id="liveLabel">Live updates off</span></span>{% endif %}
+          {% if let Some(id) = view.workflow_id() %}
+            {% if view.archived_at().is_none() && is_admin %}
+              {% if view.revision() == view.latest_revision() %}
               <a class="btn btn-primary" href="/ui/workflows/{{ id }}/edit">Edit in Designer</a>
-              {% else if let Some(rev) = revision %}
+              {% else if let Some(rev) = view.revision() %}
               <a class="btn btn-primary" href="/ui/workflows/{{ id }}/edit?revision={{ rev }}">New revision from r{{ rev }}</a>
               {% endif %}
               <form method="post" action="/ui/workflows/{{ id }}/delete" style="display:inline">
@@ -31,7 +31,7 @@
         </div>
       </header>
 
-      {% if let Some(ts) = archived_at %}
+      {% if let Some(ts) = view.archived_at() %}
       <section class="table-card" role="status" style="background:var(--amber-bg);border-color:var(--amber-border);padding:10px 14px;color:var(--amber-ink);">
         Archived on {{ ts }}. Historical revisions and runs remain readable, but new revisions cannot be published.
       </section>
@@ -42,7 +42,7 @@
       {% endif %}
 
       <section class="kpi-grid" aria-label="Workflow summary">
-        {% if let Some(rev) = revision %}
+        {% if let Some(rev) = view.revision() %}
         <div class="kpi-card"><span class="kpi-label">Revision</span><span class="kpi-value font-mono">r{{ rev }}</span></div>
         {% endif %}
         <div class="kpi-card"><span class="kpi-label">Schema</span><span class="kpi-value">{{ schema }}</span></div>
@@ -62,11 +62,11 @@
 
       <section class="table-card" aria-label="Workflow definition">
         <div class="table-toolbar"><div class="detail-sub">SHA-256: <code class="font-mono">{{ sha256 }}</code></div></div>
-        {% if !revisions.is_empty() %}
+        {% if !view.revisions().is_empty() %}
         <div class="table-toolbar"><div class="detail-sub" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <span>Revisions:</span>
-          {% if let Some(id) = workflow_id %}
-            {% for r in revisions %}
+          {% if let Some(id) = view.workflow_id() %}
+            {% for r in view.revisions() %}
             <a class="btn {% if r.active %}btn-primary{% else %}btn-ghost{% endif %}" href="/ui/workflows/{{ id }}?revision={{ r.revision }}" title="{{ r.created_by }} · {{ r.created }} · {{ r.sha_short }}">r{{ r.revision }}</a>
             {% endfor %}
           {% endif %}
@@ -153,13 +153,13 @@
           <table>
             <thead><tr><th>Server</th><th>Tool Ceiling</th><th></th></tr></thead>
             <tbody>
-              {% for b in mcp_bindings %}
+              {% for b in view.mcp_bindings() %}
               <tr>
                 <td class="workflow-cell">{{ b.name }}</td>
                 <td>{{ b.ceiling }}</td>
                 <td>
                   {% if is_admin %}
-                  {% if let Some(id) = workflow_id %}
+                  {% if let Some(id) = view.workflow_id() %}
                   <form method="post" action="/ui/workflows/{{ id }}/mcp-servers/{{ b.server_id }}/unbind">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <button class="btn btn-ghost" type="submit">Unbind</button>
@@ -175,8 +175,8 @@
           </table>
         </div>
         {% if is_admin %}
-        {% if let Some(id) = workflow_id %}
-        {% for s in mcp_servers %}
+        {% if let Some(id) = view.workflow_id() %}
+        {% for s in view.mcp_servers() %}
         <form method="post" action="/ui/workflows/{{ id }}/mcp-servers/{{ s.id }}/bind" class="form-foot form-inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <span>{{ s.name }}</span>
@@ -193,12 +193,12 @@
           <table>
             <thead><tr><th>Provider</th><th></th></tr></thead>
             <tbody>
-              {% for b in llm_bindings %}
+              {% for b in view.llm_bindings() %}
               <tr>
                 <td class="workflow-cell">{{ b.name }}</td>
                 <td>
                   {% if is_admin %}
-                  {% if let Some(id) = workflow_id %}
+                  {% if let Some(id) = view.workflow_id() %}
                   <form method="post" action="/ui/workflows/{{ id }}/llm-providers/{{ b.provider_id }}/unbind">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                     <button class="btn btn-ghost" type="submit">Unbind</button>
@@ -214,8 +214,8 @@
           </table>
         </div>
         {% if is_admin %}
-        {% if let Some(id) = workflow_id %}
-        {% for p in llm_providers %}
+        {% if let Some(id) = view.workflow_id() %}
+        {% for p in view.llm_providers() %}
         <form method="post" action="/ui/workflows/{{ id }}/llm-providers/{{ p.id }}/bind" class="form-foot form-inline">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           <span>{{ p.name }}</span>
@@ -288,5 +288,5 @@
         <h2 class="detail-title">Definition</h2>
         <pre>{{ yaml }}</pre>
       </section>
-      {% if workflow_id.is_some() %}</div>{% endif %}
+      {% if view.workflow_id().is_some() %}</div>{% endif %}
 {% endblock %}

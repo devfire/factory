@@ -551,6 +551,32 @@ async fn rejected_change_requests_name_githubs_reason() {
     );
 }
 
+#[test]
+fn error_detail_builds_text_from_resource_field_and_code() {
+    // #423: GitHub sends no `message` for field errors such as a
+    // missing base branch, so the detail must name the field.
+    let detail = error_detail(
+        br#"{"message":"Validation Failed","errors":[{"resource":"PullRequest","field":"base","code":"invalid"}]}"#,
+    )
+    .expect("detail");
+    assert!(detail.contains("base"), "{detail}");
+    assert!(detail.contains("PullRequest"), "{detail}");
+    assert!(detail.contains("invalid"), "{detail}");
+    // A present errors[].message still wins over the field text.
+    let detail = error_detail(
+        br#"{"message":"Validation Failed","errors":[{"message":"No commits between main and factory/run-1"}]}"#,
+    )
+    .expect("detail");
+    assert_eq!(detail, "No commits between main and factory/run-1");
+}
+
+#[test]
+fn error_detail_falls_back_to_the_top_level_message() {
+    let detail = error_detail(br#"{"message":"Validation Failed"}"#).expect("detail");
+    assert_eq!(detail, "Validation Failed");
+    assert_eq!(error_detail(b"not json"), None);
+}
+
 /// #314: the bot-user lookup uses the minted token when one is given.
 #[tokio::test]
 async fn commit_author_lookup_is_authenticated() {

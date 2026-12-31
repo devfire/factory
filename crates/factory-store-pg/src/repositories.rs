@@ -8,7 +8,9 @@ use chrono::{DateTime, Utc};
 use factory_core::error::{
     IntakeStoreError, RepositoryStoreError, RunStoreError, SharedStoreError,
 };
-use factory_core::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
+use factory_core::forge::{
+    ForgeAccountType, ForgeRepository, RepositoryGrant, VerifiedInstallation,
+};
 use factory_core::identity::AuthContext;
 use factory_core::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
 use factory_core::model::LimitCeiling;
@@ -550,19 +552,37 @@ impl RepositoryStore for PgStore {
         .collect()
     }
 
-    async fn repositories_by_forge_ids(
+    async fn repositories_by_forge_repositories(
         &self,
         auth: &AuthContext,
-        forge_repository_ids: &[i64],
+        forge_repositories: &[ForgeRepository],
     ) -> Result<Vec<Repository>, RepositoryStoreError> {
-        if forge_repository_ids.is_empty() {
+        if forge_repositories.is_empty() {
             return Ok(Vec::new());
         }
+        let forge_repository_ids: Vec<i64> = forge_repositories
+            .iter()
+            .map(|repo| repo.forge_repository_id)
+            .collect();
+        let owners: Vec<&str> = forge_repositories
+            .iter()
+            .map(|repo| repo.owner.as_str())
+            .collect();
+        let names: Vec<&str> = forge_repositories
+            .iter()
+            .map(|repo| repo.name.as_str())
+            .collect();
         sqlx::query_as::<_, RepositoryRow>(select_repository!(
-            "AND r.forge_repository_id = ANY($2) ORDER BY r.owner, r.name, r.id"
+            "AND EXISTS (SELECT 1 FROM unnest($2::bigint[], $3::text[], $4::text[]) \
+             AS f(forge_repository_id, owner, name) \
+             WHERE r.forge_repository_id = f.forge_repository_id \
+             OR (lower(r.owner) = lower(f.owner) AND lower(r.name) = lower(f.name))) \
+             ORDER BY r.owner, r.name, r.id"
         ))
         .bind(auth.tenant_id)
         .bind(forge_repository_ids)
+        .bind(owners)
+        .bind(names)
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_err)?

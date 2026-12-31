@@ -11,8 +11,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::fakes::FakeForge;
 use factory_api::{ApiState, forge_connect};
-use factory_core::forge::{ForgeAccountType, VerifiedInstallation};
+use factory_core::forge::{
+    ForgeAccountType, ForgeConnectApi, ForgeError, ForgeRepository, RepositoryGrant,
+    VerifiedInstallation,
+};
 use factory_core::identity::{NewSession, SessionKind};
+use factory_core::ids::CommitSha;
 use factory_core::repository::RepositoryStore;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -460,4 +464,121 @@ async fn available_repositories_revoked_access_is_conflict(pool: PgPool) {
     );
     let (status, _, body) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+/// A forge where `acme/app` was deleted and recreated: looking it up by
+/// name yields forge id 1, but the installation listing reports the
+/// recreated repository with forge id 2 (#422).
+#[derive(Debug)]
+struct RecreatedForge;
+
+#[async_trait::async_trait]
+impl ForgeConnectApi for RecreatedForge {
+    fn host(&self) -> &'static str {
+        "github.com"
+    }
+
+    fn app_slug(&self) -> &'static str {
+        "factory"
+    }
+
+    fn authorize_url(&self, state: &str, pkce_challenge: &str) -> Url {
+        Url::parse_with_params(
+            "https://github.com/login/oauth/authorize",
+            [("state", state), ("code_challenge", pkce_challenge)],
+        )
+        .unwrap()
+    }
+
+    fn install_url(&self) -> Url {
+        Url::parse("https://github.com/apps/factory/installations/new").unwrap()
+    }
+
+    async fn verify_installations(
+        &self,
+        code: &str,
+        _pkce_verifier: &str,
+    ) -> Result<Vec<VerifiedInstallation>, ForgeError> {
+        if code != "admin" {
+            return Err(ForgeError::NotAdministrator);
+        }
+        Ok(vec![VerifiedInstallation {
+            installation_id: 42,
+            account_id: 7,
+            account_login: "acme".to_owned(),
+            account_type: ForgeAccountType::Organization,
+        }])
+    }
+
+    async fn find_repository(
+        &self,
+        _installation_id: i64,
+        owner: &str,
+        name: &str,
+    ) -> Result<ForgeRepository, ForgeError> {
+        Ok(ForgeRepository {
+            forge_repository_id: 1,
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            clone_url: format!("https://github.com/{owner}/{name}.git"),
+        })
+    }
+
+    async fn list_installation_repositories(
+        &self,
+        _installation_id: i64,
+    ) -> Result<Vec<ForgeRepository>, ForgeError> {
+        Ok(vec![ForgeRepository {
+            forge_repository_id: 2,
+            owner: "acme".to_owned(),
+            name: "app".to_owned(),
+            clone_url: "https://github.com/acme/app.git".to_owned(),
+        }])
+    }
+
+    async fn resolve_commit(
+        &self,
+        _grant: &RepositoryGrant,
+        _reference: &str,
+    ) -> Result<CommitSha, ForgeError> {
+        Err(ForgeError::RepositoryNotAccessible)
+    }
+}
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn recreated_repository_is_reported_as_registered(pool: PgPool) {
+    let store = common::pg_store(pool);
+    let mut state = common::api_state_pg(store, false).await;
+    state.set_forge(Some(Arc::new(RecreatedForge)));
+    let app = common::build_router(state.clone());
+    let alice = common::seeded_auth_for(&state, "111", "alice").await;
+    let oauth_state = authorize(&app, common::ALICE_TOKEN).await;
+    let connection = forge_connect::complete(&state, &alice, "admin", &oauth_state)
+        .await
+        .unwrap()
+        .remove(0);
+
+    // Register `acme/app` under its original forge id.
+    let (status, _, created) = request(
+        &app,
+        "POST",
+        "/v1/repositories",
+        common::ALICE_TOKEN,
+        Some(serde_json::json!({
+            "connection_id": connection.id.as_uuid(),
+            "name": "app",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    // The recreated repository (new forge id, same owner+name) must
+    // not be offered as available.
+    let uri = format!(
+        "/v1/forge/connections/{}/available-repositories",
+        connection.id.as_uuid()
+    );
+    let (status, _, available) = request(&app, "GET", &uri, common::ALICE_TOKEN, None).await;
+    assert_eq!(status, StatusCode::OK, "{available}");
+    assert_eq!(available["repositories"].as_array().unwrap().len(), 0);
 }

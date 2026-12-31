@@ -20,7 +20,7 @@ use sqlx::postgres::PgPoolOptions;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::{ServeArgs, WorkerArgs};
+use crate::{McpOperatorArgs, ServeArgs, WorkerArgs};
 use metrics::MetricsListener;
 use serve::prepare_http_server;
 use worker::build_worker;
@@ -136,9 +136,10 @@ pub(crate) async fn run_dev(
     auto_migrate: bool,
     serve_opts: ServeArgs,
     worker_opts: WorkerArgs,
+    mcp: McpOperatorArgs,
 ) -> Result<()> {
     let sandbox = worker_opts.sandbox.resolve(&worker_opts.bwrap_bin).await?;
-    let srv = prepare_http_server(database_url, auto_migrate, &serve_opts).await?;
+    let srv = prepare_http_server(database_url, auto_migrate, &serve_opts, &mcp).await?;
     let worker_drain_timeout = Duration::from_secs(worker_opts.worker_drain_timeout_secs.get());
     let dev_loopback = serve_opts.bind.ip().is_loopback();
     let mut bg_loops = srv.spawn_background_loops();
@@ -154,6 +155,7 @@ pub(crate) async fn run_dev(
     let listener_done = srv.event_bus.listener_done();
     let (worker, wid) = build_worker(
         worker_opts,
+        &mcp,
         srv.store,
         srv.clock,
         dev_loopback,

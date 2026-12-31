@@ -12,7 +12,7 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 
 use crate::auth::{
-    AUTH_REQUEST_TTL_SECS, AuthState, append_cookie, authenticate_request,
+    AUTH_REQUEST_TTL_SECS, AuthState, LoginError, append_cookie, authenticate_request,
     authenticate_request_full, clear_state_cookie_value, csrf_token_for, render_login, safe_next,
     session_store_unavailable, start_session, state_cookie_value, tokens_match,
     verify_state_cookie,
@@ -36,13 +36,13 @@ pub async fn github_authorize(
     headers: HeaderMap,
     Query(query): Query<NextQuery>,
 ) -> Response {
-    if !auth.github_login_enabled {
+    let Some(identity_provider) = auth.identity_provider.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "GitHub sign-in is not configured.",
         )
             .into_response();
-    }
+    };
     let next = safe_next(query.next.as_deref());
     let now = auth.clock.now();
     let Some(expires_at) = now.checked_add_signed(chrono::Duration::seconds(AUTH_REQUEST_TTL_SECS))
@@ -69,9 +69,7 @@ pub async fn github_authorize(
         )
             .into_response();
     }
-    let url = auth
-        .identity_provider
-        .authorize_url(&pkce.state, &pkce.challenge);
+    let url = identity_provider.authorize_url(&pkce.state, &pkce.challenge);
     let mut res = Redirect::to(url.as_str()).into_response();
     append_cookie(
         &mut res,
@@ -103,10 +101,17 @@ pub async fn github_callback(
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
+    let Some(identity_provider) = auth.identity_provider.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub sign-in is not configured.",
+        )
+            .into_response();
+    };
     let peer = connect_peer(peer);
     let secure = auth.origin_policy().request_is_https(&headers, peer);
     let login_error = |status: StatusCode| {
-        let mut res = render_login(&auth, &headers, peer, true, "/ui", status);
+        let mut res = render_login(&auth, &headers, peer, LoginError::Github, "/ui", status);
         append_cookie(&mut res, &clear_state_cookie_value(secure));
         res
     };
@@ -135,8 +140,7 @@ pub async fn github_callback(
             return login_error(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let authenticated = match auth
-        .identity_provider
+    let authenticated = match identity_provider
         .authenticate(&code, consumed.code_verifier.expose_secret())
         .await
     {
@@ -160,7 +164,7 @@ pub async fn github_callback(
     let outcome = match auth
         .identity_store
         .sync_login(
-            auth.identity_provider.kind().as_str(),
+            identity_provider.kind().as_str(),
             &authenticated.identity,
             &groups,
             now,

@@ -194,8 +194,6 @@ pub struct ApiConfig {
     pub public_base_url: Option<url::Url>,
     /// Local username/password login is enabled (no GitHub required).
     pub local_login_enabled: bool,
-    /// GitHub OAuth login is enabled (a real provider is configured).
-    pub github_login_enabled: bool,
     /// Normalized username of the local account that manages local accounts
     /// (`--local-username`); `None`: nobody can over HTTP.
     pub local_operator: Option<String>,
@@ -231,13 +229,21 @@ impl Default for ApiConfig {
             trusted_proxy_cidrs: Vec::new(),
             public_base_url: None,
             local_login_enabled: false,
-            github_login_enabled: true,
             local_operator: None,
             login_limiter: LoginRateLimiter::new(LOGIN_ATTEMPTS_PER_MINUTE, Vec::new()),
             github_webhook_secret: None,
             oidc_issuer: None,
         }
     }
+}
+
+/// Errors returned by [`build_router`] and [`build_router_and_openapi`].
+#[derive(Debug, Error)]
+pub enum RouterBuildError {
+    #[error("OpenAPI YAML serialization failed: {0}")]
+    Yaml(#[from] serde_saphyr::SerializeError),
+    #[error("OpenAPI JSON serialization failed: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 /// Errors returned by [`serve_with_graceful_shutdown`].
@@ -250,8 +256,15 @@ pub enum ServeError {
 }
 
 /// Builds the Axum router and the generated `OpenAPI` 3.1.0 specification atomically via `utoipa-axum`.
+///
+/// # Errors
+///
+/// Returns [`RouterBuildError`] when the `OpenAPI` document fails to
+/// serialize, so the server does not start with a broken specification.
 #[allow(clippy::too_many_lines)] // One flat route table.
-pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::OpenApi) {
+pub fn build_router_and_openapi(
+    state: ApiState,
+) -> Result<(Router, utoipa::openapi::OpenApi), RouterBuildError> {
     let auth_state = state.clone();
 
     let (v1_router, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
@@ -443,8 +456,8 @@ pub fn build_router_and_openapi(state: ApiState) -> (Router, utoipa::openapi::Op
         device_router,
         webhook_router,
         &openapi,
-    );
-    (router, openapi)
+    )?;
+    Ok((router, openapi))
 }
 
 /// Applies auth, load-shedding, and shared outer layers to the split routers.
@@ -456,7 +469,7 @@ fn assemble_router(
     device_router: Router,
     webhook_router: Router,
     openapi: &utoipa::openapi::OpenApi,
-) -> Router {
+) -> Result<Router, RouterBuildError> {
     let max_concurrency = state.config.max_concurrency.max(1);
     let request_timeout = state.config.request_timeout;
 
@@ -465,14 +478,8 @@ fn assemble_router(
         .method_not_allowed_fallback(method_not_allowed)
         .route_layer(axum_mw::from_fn_with_state(auth_state, require_bearer_auth));
 
-    let spec_yaml = Arc::new(
-        serde_saphyr::to_string(openapi)
-            .unwrap_or_else(|e| format!("# OpenAPI YAML serialization failed: {e}\n")),
-    );
-    let spec_json =
-        Arc::new(serde_json::to_string_pretty(openapi).unwrap_or_else(|e| {
-            format!("{{\"error\":\"OpenAPI JSON serialization failed: {e}\"}}")
-        }));
+    let spec_yaml = Arc::new(serde_saphyr::to_string(openapi)?);
+    let spec_json = Arc::new(serde_json::to_string_pretty(openapi)?);
 
     // Health probes stay outside the shared load-shed/concurrency/timeout pool:
     // an unauthenticated flood (or a slow /readyz DB ping) must not shed
@@ -501,7 +508,7 @@ fn assemble_router(
             .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES)),
     );
 
-    api_router
+    Ok(api_router
         .merge(health_router)
         .merge(device_router)
         .merge(webhook_router)
@@ -510,7 +517,7 @@ fn assemble_router(
             header::AUTHORIZATION,
             header::COOKIE,
         ]))
-        .layer(axum_mw::from_fn(request_id_middleware))
+        .layer(axum_mw::from_fn(request_id_middleware)))
 }
 
 /// Fallback for unmatched routes: a bare Axum 404 names neither the route
@@ -535,8 +542,13 @@ async fn route_not_found(req: Request) -> Response {
 }
 
 /// Builds the Axum router without returning the `OpenAPI` struct.
-pub fn build_router(state: ApiState) -> Router {
-    build_router_and_openapi(state).0
+///
+/// # Errors
+///
+/// Returns [`RouterBuildError`] when the `OpenAPI` document fails to
+/// serialize, so the server does not start with a broken specification.
+pub fn build_router(state: ApiState) -> Result<Router, RouterBuildError> {
+    build_router_and_openapi(state).map(|(router, _)| router)
 }
 
 /// Runs the Axum HTTP server until `cancel` triggers, then flips `/readyz` to `503` and waits up to

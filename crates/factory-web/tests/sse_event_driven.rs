@@ -147,13 +147,13 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new(
                 "test-client-id".to_owned(),
                 SecretString::from("test-client-secret"),
             )
             .expect("build GitHub provider"),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         repository_store: store.clone(),
@@ -178,7 +178,10 @@ async fn sse_streams_push_live_updates_via_pg_notify(pool: PgPool) {
         streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
         draining: Arc::new(AtomicBool::new(false)),
     });
-    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+    let router = factory_web::mount_web_and_metrics(
+        build_router(state.clone()).expect("OpenAPI serializes in tests"),
+        state,
+    );
 
     // Open live streams before any mutations exist.
     let mut alice_runs = open_sse(&router, "/ui/events", ALICE_BROWSER).await;
@@ -399,13 +402,13 @@ async fn workflow_page_stream_pushes_on_revision_and_binding(pool: PgPool) {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new(
                 "test-client-id".to_owned(),
                 SecretString::from("test-client-secret"),
             )
             .expect("build GitHub provider"),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         repository_store: store.clone(),
@@ -430,7 +433,10 @@ async fn workflow_page_stream_pushes_on_revision_and_binding(pool: PgPool) {
         streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
         draining: Arc::new(AtomicBool::new(false)),
     });
-    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+    let router = factory_web::mount_web_and_metrics(
+        build_router(state.clone()).expect("OpenAPI serializes in tests"),
+        state,
+    );
 
     let yaml_v1 =
         "version: \"1\"\nname: live-page-wf\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n";
@@ -570,13 +576,13 @@ async fn repositories_stream_signals_for_an_entry_beyond_the_first_page(pool: Pg
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new(
                 "test-client-id".to_owned(),
                 SecretString::from("test-client-secret"),
             )
             .expect("build GitHub provider"),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         repository_store: store.clone(),
@@ -601,7 +607,10 @@ async fn repositories_stream_signals_for_an_entry_beyond_the_first_page(pool: Pg
         streams: factory_api::services::stream::StreamHub::new(event_bus, cancel.clone()),
         draining: Arc::new(AtomicBool::new(false)),
     });
-    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+    let router = factory_web::mount_web_and_metrics(
+        build_router(state.clone()).expect("OpenAPI serializes in tests"),
+        state,
+    );
 
     let mut page = open_sse(&router, "/ui/repositories/events", ALICE_BROWSER).await;
     let mut buf = String::new();

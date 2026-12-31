@@ -126,13 +126,9 @@ impl RepositoryService {
         let accessible = forge
             .list_installation_repositories(connection.installation_id)
             .await?;
-        let forge_repository_ids: Vec<i64> = accessible
-            .iter()
-            .map(|repo| repo.forge_repository_id)
-            .collect();
         let registered = self
             .store
-            .repositories_by_forge_ids(auth, &forge_repository_ids)
+            .repositories_by_forge_repositories(auth, &accessible)
             .await?;
         // Only registrations under this connection hide a repository: the
         // same forge repository may be registered under another connection
@@ -189,13 +185,9 @@ impl RepositoryService {
         // Batched store check, scoped to this connection: a repository
         // registered under another connection does not block registering it
         // here, matching `POST /v1/repositories`.
-        let forge_repository_ids: Vec<i64> = accessible
-            .iter()
-            .map(|repo| repo.forge_repository_id)
-            .collect();
         let mut registered: Vec<Repository> = self
             .store
-            .repositories_by_forge_ids(auth, &forge_repository_ids)
+            .repositories_by_forge_repositories(auth, &accessible)
             .await?
             .into_iter()
             .filter(|existing| existing.connection_id == connection.id)
@@ -319,7 +311,7 @@ impl RepositoryService {
     ) -> Option<Repository> {
         let registered = self
             .store
-            .repositories_by_forge_ids(auth, &[found.forge_repository_id])
+            .repositories_by_forge_repositories(auth, std::slice::from_ref(found))
             .await
             .ok()?;
         let registered: Vec<Repository> = registered

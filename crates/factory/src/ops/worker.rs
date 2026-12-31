@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 use super::trace_export::{TraceExport, TraceExportOptions};
 use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener, supervise};
-use crate::WorkerArgs;
 use crate::sandbox_args::SandboxPolicy;
+use crate::{McpOperatorArgs, WorkerArgs};
 
 struct LlmProviderSetup {
     ring: Option<Arc<SecretDecryptionRing>>,
@@ -136,6 +136,7 @@ pub(crate) fn parse_provider(kind: &str) -> Result<factory_harness::Provider, St
 
 pub(super) fn build_worker(
     opts: WorkerArgs,
+    mcp: &McpOperatorArgs,
     store: Arc<PgStore>,
     clock: Arc<SystemClock>,
     dev_loopback: bool,
@@ -194,8 +195,8 @@ pub(super) fn build_worker(
         egress_policy,
         oauth_clients: mcp_operator_clients,
     } = McpOperatorConfig::parse(
-        opts.mcp_private_allowlist.as_deref(),
-        opts.mcp_oauth_clients.as_ref(),
+        mcp.mcp_private_allowlist.as_deref(),
+        mcp.mcp_oauth_clients.as_ref(),
     )?;
     bwrap_cfg
         .mcp_private_allowlist
@@ -302,6 +303,7 @@ pub(crate) async fn run_worker(
     database_url: &SecretString,
     auto_migrate: bool,
     opts: WorkerArgs,
+    mcp: McpOperatorArgs,
 ) -> Result<()> {
     let sandbox = opts.sandbox.resolve(&opts.bwrap_bin).await?;
     // Before the store, so that nothing it records is lost.
@@ -326,7 +328,15 @@ pub(crate) async fn run_worker(
         events.clone(),
     )?;
     let listener_done = events.listener_done();
-    let (worker, wid) = build_worker(opts, store, Arc::new(SystemClock), false, sandbox, events)?;
+    let (worker, wid) = build_worker(
+        opts,
+        &mcp,
+        store,
+        Arc::new(SystemClock),
+        false,
+        sandbox,
+        events,
+    )?;
     spawn_shutdown_signal_listener(cancel.clone());
 
     info!(worker_id = %wid, "starting factory worker");

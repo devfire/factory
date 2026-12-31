@@ -37,13 +37,11 @@ pub(crate) const AUTH_REQUEST_TTL_SECS: i64 = 600;
 #[derive(Clone)]
 pub struct AuthState {
     pub identity_store: Arc<dyn IdentityStore>,
-    pub identity_provider: Arc<dyn IdentityProvider>,
+    pub identity_provider: Option<Arc<dyn IdentityProvider>>,
     pub allowlist: Arc<LoginAllowlist>,
     pub clock: Arc<dyn Clock>,
     /// Local username/password login is enabled (`POST /ui/login/local`).
     pub local_login_enabled: bool,
-    /// GitHub OAuth login is enabled (a real provider is configured).
-    pub github_login_enabled: bool,
     /// Trusted reverse-proxy CIDRs gating every forwarding header (see
     /// `crate::origin::OriginPolicy`).
     pub trusted_proxy_cidrs: Arc<Vec<factory_api::IpCidr>>,
@@ -73,7 +71,7 @@ struct LoginTemplate {
     next: String,
     next_encoded: String,
     local_login_enabled: bool,
-    github_login_enabled: bool,
+    github_login_configured: bool,
     csrf_token: String,
 }
 
@@ -84,15 +82,33 @@ struct LoginTemplate {
 #[derive(Debug, Clone)]
 pub struct CsrfToken(pub String);
 
+/// Which sign-in failure, if any, the login page explains. An enum so
+/// the GitHub and local failures cannot be swapped by position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginError {
+    None,
+    Github,
+    Local,
+}
+
+impl LoginError {
+    fn is_github(self) -> bool {
+        matches!(self, Self::Github)
+    }
+    fn is_local(self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
 pub(crate) fn render_login(
     auth: &AuthState,
     headers: &HeaderMap,
     peer: Option<IpAddr>,
-    error: bool,
+    error: LoginError,
     next: &str,
     status: StatusCode,
 ) -> Response {
-    render_login_opts(auth, headers, peer, error, false, next, status)
+    render_login_opts(auth, headers, peer, error, next, status)
 }
 
 /// Renders the sign-in page. The local form's CSRF token is derived from the
@@ -102,8 +118,7 @@ pub(crate) fn render_login_opts(
     auth: &AuthState,
     headers: &HeaderMap,
     peer: Option<IpAddr>,
-    error: bool,
-    local_error: bool,
+    error: LoginError,
     next: &str,
     status: StatusCode,
 ) -> Response {
@@ -122,12 +137,12 @@ pub(crate) fn render_login_opts(
         (seed, Some(cookie))
     };
     let template = LoginTemplate {
-        error,
-        local_error,
+        error: error.is_github(),
+        local_error: error.is_local(),
         next,
         next_encoded,
         local_login_enabled: auth.local_login_enabled,
-        github_login_enabled: auth.github_login_enabled,
+        github_login_configured: auth.identity_provider.is_some(),
         csrf_token: csrf_token_for(&csrf_seed),
     };
     let mut res = match template.render() {
@@ -424,7 +439,11 @@ pub async fn login_page(
         &auth,
         &headers,
         crate::origin::connect_peer(peer),
-        query.error,
+        if query.error {
+            LoginError::Github
+        } else {
+            LoginError::None
+        },
         &next,
         StatusCode::OK,
     )
@@ -482,8 +501,7 @@ pub async fn local_login(
             auth,
             &headers,
             peer,
-            false,
-            true,
+            LoginError::Local,
             &next,
             StatusCode::UNAUTHORIZED,
         )
@@ -721,7 +739,7 @@ pub async fn require_ui_auth(
                 &auth,
                 req.headers(),
                 crate::origin::peer_ip(&req),
-                false,
+                LoginError::None,
                 &destination,
                 StatusCode::UNAUTHORIZED,
             );

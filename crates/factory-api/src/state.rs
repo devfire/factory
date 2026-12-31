@@ -35,7 +35,7 @@ pub struct ApiStateDeps {
     /// Trace export destinations and token keys.
     pub trace_destination_store: Arc<dyn TraceDestinationStore>,
     pub identity_store: Arc<dyn IdentityStore>,
-    pub identity_provider: Arc<dyn IdentityProvider>,
+    pub identity_provider: Option<Arc<dyn IdentityProvider>>,
     pub allowlist: Arc<LoginAllowlist>,
     pub workflow_store: Arc<dyn WorkflowStore>,
     pub repository_store: Arc<dyn RepositoryStore>,
@@ -95,7 +95,7 @@ impl std::ops::DerefMut for ApiState {
 /// The parts of [`ApiState`] that browser login works with directly.
 pub struct BrowserLogin {
     pub identity_store: Arc<dyn IdentityStore>,
-    pub identity_provider: Arc<dyn IdentityProvider>,
+    pub identity_provider: Option<Arc<dyn IdentityProvider>>,
     pub allowlist: Arc<LoginAllowlist>,
     pub clock: Arc<dyn Clock>,
 }
@@ -142,7 +142,7 @@ impl ApiState {
     pub fn browser_login(&self) -> BrowserLogin {
         BrowserLogin {
             identity_store: Arc::clone(&self.identity_store),
-            identity_provider: Arc::clone(&self.identity_provider),
+            identity_provider: self.identity_provider.clone(),
             allowlist: Arc::clone(&self.allowlist),
             clock: Arc::clone(&self.clock),
         }

@@ -73,7 +73,7 @@
       </form>
       {% endif %}
 
-      {% if github_login_enabled %}
+      {% if github_login_configured %}
       <a class="login-submit" href="/auth/github?next={{ next_encoded }}"{% if local_login_enabled %} style="margin-top:14px"{% endif %}>
         <span class="login-submit-label">Sign in with GitHub</span>
         <svg class="login-submit-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>

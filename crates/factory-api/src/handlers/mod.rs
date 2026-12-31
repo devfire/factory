@@ -178,7 +178,7 @@ pub(crate) fn validate_limit(limit: Option<u32>, default: u32, max: u32) -> Resu
 }
 
 /// Renders an [`IdempotentOutcome`] as `201 Created` (new) or `200 OK` (replayed) JSON.
-pub(crate) fn idempotent_json<T, R>(outcome: IdempotentOutcome<T>) -> Response
+pub fn idempotent_json<T, R>(outcome: IdempotentOutcome<T>) -> Response
 where
     R: From<T> + Serialize,
 {

@@ -54,6 +54,38 @@ pub(crate) struct DbArgs {
     pub skip_migrations: bool,
 }
 
+/// MCP operator configuration shared by `serve`, `worker` and `dev`.
+/// Declared once here and flattened into each command variant: both
+/// sides read the same env vars, so in `dev` (all-in-one) a single set
+/// of flags feeds both the HTTP server and the embedded worker.
+#[derive(Debug, Args)]
+pub(crate) struct McpOperatorArgs {
+    /// Comma-separated private-network MCP hosts (host[:port], default port
+    /// 443, `*.suffix` wildcards) allowed to resolve to RFC1918/CGNAT/ULA addresses (or
+    /// `FACTORY_MCP_PRIVATE_ALLOWLIST`). Loopback, link-local/cloud
+    /// metadata, unspecified, and multicast remain always blocked.
+    /// Never retire an HPKE private key from
+    /// `FACTORY_SECRET_DECRYPTION_KEYS` while any `mcp_servers` (or
+    /// `llm_providers`) row still references its `key_id`; relogin the
+    /// affected connections under the new serve public key first.
+    #[arg(long, env = "FACTORY_MCP_PRIVATE_ALLOWLIST", hide_env_values = true)]
+    pub mcp_private_allowlist: Option<String>,
+    /// Operator OAuth client profiles for MCP servers as a JSON array
+    /// (or `FACTORY_MCP_OAUTH_CLIENTS`), required for non-DCR providers
+    /// such as GitHub. Register the dedicated MCP OAuth App / GitHub App
+    /// with callback `https://<factory>/auth/mcp/callback` exactly —
+    /// separate from `FACTORY_GITHUB_CLIENT_ID`/`SECRET` identity login
+    /// (`/auth/github/callback`). Client secrets stay in process memory
+    /// only and are never persisted.
+    #[arg(
+        long,
+        env = "FACTORY_MCP_OAUTH_CLIENTS",
+        hide = true,
+        hide_env_values = true
+    )]
+    pub mcp_oauth_clients: Option<SecretString>,
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct ServeArgs {
     /// Socket address to bind (defaults to loopback; remote exposure requires a TLS terminator).
@@ -126,30 +158,6 @@ pub(crate) struct ServeArgs {
     /// Key id paired with `--secret-encryption-pubkey` (e.g. `v1`).
     #[arg(long, env = "FACTORY_SECRET_ENCRYPTION_KEY_ID")]
     pub secret_encryption_key_id: Option<String>,
-    /// Comma-separated private-network MCP hosts (host[:port], default port
-    /// 443, `*.suffix` wildcards) allowed to resolve to RFC1918/CGNAT/ULA addresses (or
-    /// `FACTORY_MCP_PRIVATE_ALLOWLIST`). Loopback, link-local/cloud
-    /// metadata, unspecified, and multicast remain always blocked.
-    /// Never retire an HPKE private key from
-    /// `FACTORY_SECRET_DECRYPTION_KEYS` while any `mcp_servers` (or
-    /// `llm_providers`) row still references its `key_id`; relogin the
-    /// affected connections under the new serve public key first.
-    #[arg(long, env = "FACTORY_MCP_PRIVATE_ALLOWLIST", hide_env_values = true)]
-    pub mcp_private_allowlist: Option<String>,
-    /// Operator OAuth client profiles for MCP servers as a JSON array
-    /// (or `FACTORY_MCP_OAUTH_CLIENTS`), required for non-DCR providers
-    /// such as GitHub. Register the dedicated MCP OAuth App / GitHub App
-    /// with callback `https://<factory>/auth/mcp/callback` exactly —
-    /// separate from `FACTORY_GITHUB_CLIENT_ID`/`SECRET` identity login
-    /// (`/auth/github/callback`). Client secrets stay in process memory
-    /// only and are never persisted. Set on both `serve` and `worker`.
-    #[arg(
-        long,
-        env = "FACTORY_MCP_OAUTH_CLIENTS",
-        hide = true,
-        hide_env_values = true
-    )]
-    pub mcp_oauth_clients: Option<SecretString>,
     /// Shared HMAC-SHA256 secret for verifying inbound GitHub App webhooks
     /// (`FACTORY_GITHUB_APP_WEBHOOK_SECRET`). Serve-only — never passed to
     /// workers. Unset: `/webhooks/github` fails closed with `401`.
@@ -264,30 +272,6 @@ pub(crate) struct WorkerArgs {
         hide_env_values = true
     )]
     pub secret_decryption_keys: Option<SecretString>,
-    /// Worker-side copy of `FACTORY_MCP_PRIVATE_ALLOWLIST` (see
-    /// `serve --mcp-private-allowlist`); named with the `worker-` prefix
-    /// so `factory dev` can flatten both arg sets. Never retire an HPKE
-    /// private key from `FACTORY_SECRET_DECRYPTION_KEYS` while any
-    /// `mcp_servers` row still references its `key_id`.
-    #[arg(
-        id = "worker_mcp_private_allowlist",
-        long = "worker-mcp-private-allowlist",
-        env = "FACTORY_MCP_PRIVATE_ALLOWLIST",
-        hide_env_values = true
-    )]
-    pub mcp_private_allowlist: Option<String>,
-    /// Worker-side copy of `FACTORY_MCP_OAUTH_CLIENTS` (see
-    /// `serve --mcp-oauth-clients`, hidden there); supplies confidential
-    /// client secrets for worker token refresh. Secrets stay in process
-    /// memory only. Named with the `worker-` prefix for `factory dev`.
-    #[arg(
-        id = "worker_mcp_oauth_clients",
-        long = "worker-mcp-oauth-clients",
-        env = "FACTORY_MCP_OAUTH_CLIENTS",
-        hide = true,
-        hide_env_values = true
-    )]
-    pub mcp_oauth_clients: Option<SecretString>,
     #[command(flatten)]
     pub sandbox: sandbox_args::SandboxArgs,
     #[command(flatten)]
@@ -314,6 +298,8 @@ enum Commands {
         serve: ServeArgs,
         #[command(flatten)]
         worker: WorkerArgs,
+        #[command(flatten)]
+        mcp: McpOperatorArgs,
     },
     /// Generate an HPKE keypair for LLM provider secret sealing (issue #52).
     /// Intentionally offline: the private key never reaches a server.
@@ -376,6 +362,8 @@ enum Commands {
         db: DbArgs,
         #[command(flatten)]
         serve: ServeArgs,
+        #[command(flatten)]
+        mcp: McpOperatorArgs,
     },
     /// Start an active-active task worker replica (requires `DATABASE_URL`).
     Worker {
@@ -383,6 +371,8 @@ enum Commands {
         db: DbArgs,
         #[command(flatten)]
         worker: WorkerArgs,
+        #[command(flatten)]
+        mcp: McpOperatorArgs,
     },
     /// Submit a new workflow run via the control-plane API.
     Run {
@@ -653,14 +643,17 @@ async fn run() -> Result<()> {
     match cli.command {
         Commands::Migrate { db } => ops::run_migrate(&db.database_url).await,
         Commands::SecretKeygen { key_id } => client_cmds::cmd_secret_keygen(&key_id),
-        Commands::Dev { db, serve, worker } => {
-            ops::run_dev(&db.database_url, !db.skip_migrations, serve, worker).await
+        Commands::Dev {
+            db,
+            serve,
+            worker,
+            mcp,
+        } => ops::run_dev(&db.database_url, !db.skip_migrations, serve, worker, mcp).await,
+        Commands::Serve { db, serve, mcp } => {
+            ops::run_serve(&db.database_url, !db.skip_migrations, serve, mcp).await
         }
-        Commands::Serve { db, serve } => {
-            ops::run_serve(&db.database_url, !db.skip_migrations, serve).await
-        }
-        Commands::Worker { db, worker } => {
-            ops::run_worker(&db.database_url, !db.skip_migrations, worker).await
+        Commands::Worker { db, worker, mcp } => {
+            ops::run_worker(&db.database_url, !db.skip_migrations, worker, mcp).await
         }
         Commands::Run { api, args } => client_cmds::cmd_run(&api, args).await,
         Commands::Status { api, run_id } => client_cmds::cmd_status(&api, run_id).await,

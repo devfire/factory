@@ -114,7 +114,6 @@ pub fn mount_web_and_metrics(api_router: Router, api_state: ApiState) -> Router 
         allowlist: login.allowlist,
         clock: login.clock,
         local_login_enabled: api_state.config.local_login_enabled,
-        github_login_enabled: api_state.config.github_login_enabled,
         trusted_proxy_cidrs: Arc::new(api_state.config.trusted_proxy_cidrs.clone()),
         public_base_url: api_state.config.public_base_url.clone(),
     };

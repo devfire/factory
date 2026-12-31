@@ -2,71 +2,69 @@
 source: crates/factory-dsl/tests/yaml_serialize.rs
 expression: rendered
 ---
-default_max_output_bytes: 4194304
+version: "1"
 name: python-plan-review-loop
 start_at: Plan
+default_max_output_bytes: 4194304
 states:
   ApprovePlan:
-    on_approve: Implement
-    on_reject: PlanRevise
+    type: wait_for_approval
     prompt: >-
       Review /out/plan.md and the bound workflow revision (workflow SHA and effective
       commands shown with the plan) and approve to implement.
-    type: wait_for_approval
+    on_reject: PlanRevise
+    on_approve: Implement
   Decide:
+    type: choice
     choices:
     - condition:
         string_equals:
-          value: approved
           variable: $.structured_output.verdict
+          value: approved
       next: ApprovePlan
     - condition:
         and:
         - string_equals:
-            value: changes_requested
             variable: $.structured_output.verdict
+            value: changes_requested
         - numeric_less_than:
-            value: 3.0
             variable: $.visit_index
+            value: 3.0
       next: PlanRevise
     - condition:
         string_equals:
-          value: changes_requested
           variable: $.structured_output.verdict
+          value: changes_requested
       next: Escalate
     default: Escalate
-    type: choice
   Escalate:
-    cause: reviewer requested changes again after the maximum review rounds
-    error_code: ReviewLoopsExhausted
     type: fail
+    error_code: ReviewLoopsExhausted
+    cause: reviewer requested changes again after the maximum review rounds
   Implement:
+    type: task
     action:
-      inputs:
-      - plan.md
       kind: omp_yolo
-      model: openrouter/meta/muse-ember-1.1
       prompt: |
         Implement the approved plan located at /in/plan.md inside /workspace.
         Original request:
         {{run.prompt}}
         Commit your changes cleanly when finished.
+      model: openrouter/meta/muse-ember-1.1
       publish_revision: true
-      require_approval_binding: true
       workspace: writable_worktree
+      require_approval_binding: true
+      inputs:
+      - plan.md
     idempotency: safe_to_repeat
-    next: Verify
     retry:
     - error_equals:
       - HarnessError
-    type: task
+    next: Verify
   ImplementFix:
+    type: task
     action:
-      inputs:
-      - plan.md
-      - verify-failure.json
       kind: omp_yolo
-      model: openrouter/meta/muse-ember-1.1
       prompt: |
         Verification failed on the current implementation in /workspace.
         Inspect the structured failure report at /in/verify-failure.json
@@ -76,20 +74,21 @@ states:
 
         Original request:
         {{run.prompt}}
+      model: openrouter/meta/muse-ember-1.1
       publish_revision: true
       workspace: writable_worktree
+      inputs:
+      - plan.md
+      - verify-failure.json
     idempotency: safe_to_repeat
-    next: Verify
     retry:
     - error_equals:
       - HarnessError
-    type: task
+    next: Verify
   Plan:
+    type: task
     action:
       kind: omp_yolo
-      model: openrouter/meta/muse-ember-1.1
-      outputs:
-      - plan.md
       prompt: |
         Analyze the repository at /workspace (read-only) and create the file
         /out/plan.md containing a clear, actionable implementation plan.
@@ -98,21 +97,18 @@ states:
 
         Request:
         {{run.prompt}}
-    idempotency: safe_to_repeat
-    next: Review
-    retry:
-    - error_equals:
-      - HarnessError
-    type: task
-  PlanRevise:
-    action:
-      inputs:
-      - plan.md
-      - review.md
-      kind: omp_yolo
       model: openrouter/meta/muse-ember-1.1
       outputs:
       - plan.md
+    idempotency: safe_to_repeat
+    retry:
+    - error_equals:
+      - HarnessError
+    next: Review
+  PlanRevise:
+    type: task
+    action:
+      kind: omp_yolo
       prompt: |
         Revise the implementation plan at /in/plan.md addressing every
         point in the reviewer feedback at /in/review.md. Write the
@@ -122,28 +118,27 @@ states:
         Request:
         {{run.prompt}}
         {{input.approval_feedback_section}}
+      model: openrouter/meta/muse-ember-1.1
+      inputs:
+      - plan.md
+      - review.md
+      outputs:
+      - plan.md
     idempotency: safe_to_repeat
-    next: Review
     retry:
     - error_equals:
       - HarnessError
-    type: task
+    next: Review
   Publish:
+    type: task
     action:
       kind: git_publish
-    end: true
     idempotency: requires_reconciliation
-    type: task
+    end: true
   Review:
+    type: task
     action:
-      include_workflow_snapshot: true
-      inputs:
-      - plan.md
       kind: omp_yolo
-      model: openrouter/deepseek/deepseek-v4.1-flash-1214
-      output_schema: "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"approved\",\"changes_requested\"]},\"summary\":{\"type\":\"string\"}},\"required\":[\"verdict\"],\"additionalProperties\":false}"
-      outputs:
-      - review.md
       prompt: |
         Review the implementation plan at /in/plan.md against the repo
         at /workspace (read-only). Also review the exact workflow revision
@@ -159,18 +154,26 @@ states:
         structured JSON verdict: {"verdict": "approved"} if the plan is
         ready to implement, or {"verdict": "changes_requested"} with a
         "summary" string if it is not.
+      model: openrouter/deepseek/deepseek-v4.1-flash-1214
+      output_schema: "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\",\"enum\":[\"approved\",\"changes_requested\"]},\"summary\":{\"type\":\"string\"}},\"required\":[\"verdict\"],\"additionalProperties\":false}"
+      include_workflow_snapshot: true
+      outputs:
+      - review.md
+      inputs:
+      - plan.md
     idempotency: safe_to_repeat
-    next: Decide
     retry:
     - error_equals:
       - HarnessError
-    type: task
+    next: Decide
   VerificationExhausted:
-    cause: verification still failed after the maximum fix rounds
-    error_code: VerificationLoopsExhausted
     type: fail
+    error_code: VerificationLoopsExhausted
+    cause: verification still failed after the maximum fix rounds
   Verify:
+    type: task
     action:
+      kind: command
       argv:
       - python3
       - -m
@@ -181,23 +184,20 @@ states:
       - -v
       env:
         PYTHONPATH: src
-      kind: command
       workspace: writable_worktree
+    idempotency: safe_to_repeat
+    next: Publish
     catch:
     - error_equals:
       - VerificationFailed
-      failure_artifact: verify-failure.json
       next: VerifyDecide
-    idempotency: safe_to_repeat
-    next: Publish
-    type: task
+      failure_artifact: verify-failure.json
   VerifyDecide:
+    type: choice
     choices:
     - condition:
         numeric_less_than:
-          value: 3.0
           variable: $.visit_index
+          value: 3.0
       next: ImplementFix
     default: VerificationExhausted
-    type: choice
-version: "1"

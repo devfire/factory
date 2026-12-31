@@ -21,9 +21,7 @@ use factory_api::{
 use factory_core::error::StoreError;
 use factory_core::events::EventBus;
 use factory_core::forge::{ForgeConnectApi, ForgeIssueApi};
-use factory_core::identity::{
-    AuthenticatedIdentity, IdentityError, IdentityProvider, IdentityStore, ProviderKind,
-};
+use factory_core::identity::{IdentityProvider, IdentityStore};
 use factory_core::local_auth;
 use factory_core::mcp_oauth::McpOperatorConfig;
 use factory_core::ports::SystemClock;
@@ -34,30 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener, supervise};
-use crate::ServeArgs;
-
-/// Placeholder provider used when GitHub OAuth is not configured but local
-/// login is: routes that would start a GitHub flow refuse earlier via
-/// `github_login_enabled`, and `authenticate` always fails closed.
-struct UnavailableGithubProvider;
-
-#[async_trait]
-impl IdentityProvider for UnavailableGithubProvider {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Github
-    }
-    #[allow(clippy::expect_used)] // static, known-valid URL literal
-    fn authorize_url(&self, _state: &str, _pkce_challenge: &str) -> url::Url {
-        url::Url::parse("https://github.com/login/oauth/authorize").expect("static URL")
-    }
-    async fn authenticate(
-        &self,
-        _code: &str,
-        _verifier: &str,
-    ) -> Result<AuthenticatedIdentity, IdentityError> {
-        Err(IdentityError::ExchangeFailed)
-    }
-}
+use crate::{McpOperatorArgs, ServeArgs};
 
 /// Stores the configured password if it differs from the current one and
 /// returns whether it did. Storing a password signs the user out, so an
@@ -184,11 +159,11 @@ impl ReadinessCheck for PgStoreReadiness {
     }
 }
 
+type IdentityProviderOrLogin = (Option<Arc<dyn IdentityProvider>>, Arc<LoginAllowlist>);
+
 /// Resolves the identity provider + login allowlist. GitHub OAuth is
 /// optional iff local login is enabled; with neither, startup fails closed.
-fn resolve_identity(
-    opts: &ServeArgs,
-) -> Result<(Arc<dyn IdentityProvider>, Arc<LoginAllowlist>, bool)> {
+fn resolve_identity(opts: &ServeArgs) -> Result<IdentityProviderOrLogin> {
     let github_id = opts
         .github_client_id
         .clone()
@@ -229,14 +204,14 @@ fn resolve_identity(
             "FACTORY_ALLOW_ANY_GITHUB_USER=true: open registration — any GitHub user can log in and create a personal tenant"
         );
     }
-    let identity_provider: Arc<dyn IdentityProvider> =
+    let identity_provider: Option<Arc<dyn IdentityProvider>> =
         if let (Some(id), Some(secret)) = (github_client_id, github_client_secret) {
-            Arc::new(GithubProvider::new(id, secret)?)
+            Some(Arc::new(GithubProvider::new(id, secret)?))
         } else {
             warn!("GitHub OAuth not configured; local login only");
-            Arc::new(UnavailableGithubProvider)
+            None
         };
-    Ok((identity_provider, allowlist, github_configured))
+    Ok((identity_provider, allowlist))
 }
 
 /// Assembled HTTP surface returned by `build_http_router`.
@@ -249,13 +224,14 @@ pub(super) struct HttpRouter {
 #[allow(clippy::too_many_lines)] // One flat state assembly.
 fn build_http_router(
     opts: &ServeArgs,
+    mcp: &McpOperatorArgs,
     store: Arc<PgStore>,
     event_bus: Arc<dyn EventBus>,
     clock: Arc<SystemClock>,
     draining: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> Result<HttpRouter> {
-    let (identity_provider, allowlist, github_configured) = resolve_identity(opts)?;
+    let (identity_provider, allowlist) = resolve_identity(opts)?;
     if !opts.bind.ip().is_loopback() {
         warn!(bind = %opts.bind, "binding plaintext HTTP server to non-loopback; terminate TLS in front");
         if opts.allow_local_repos {
@@ -313,7 +289,6 @@ fn build_http_router(
         trusted_proxy_cidrs,
         public_base_url,
         local_login_enabled: opts.local_login,
-        github_login_enabled: github_configured,
         local_operator: opts
             .local_login
             .then(|| local_auth::normalize_username(&opts.local_username))
@@ -348,7 +323,7 @@ fn build_http_router(
         warn!("no FACTORY_SECRET_ENCRYPTION_PUBKEY: LLM provider login and MCP OAuth disabled");
     }
     let llm_enrollments = llm_enrollments()?;
-    let mcp_oauth = configure_mcp_oauth(opts, store.clone())?;
+    let mcp_oauth = configure_mcp_oauth(mcp, store.clone())?;
     let (forge, forge_issues) = connect_github_app()?;
     let public_base_url = config.public_base_url.clone();
     let state = ApiState::new(ApiStateDeps {
@@ -382,7 +357,7 @@ fn build_http_router(
         draining,
     });
     Ok(HttpRouter {
-        router: factory_web::mount_web_and_metrics(build_router(state.clone()), state),
+        router: factory_web::mount_web_and_metrics(build_router(state.clone())?, state),
         forge,
         forge_issues,
         public_base_url,
@@ -399,15 +374,15 @@ fn llm_enrollments() -> Result<Arc<factory_core::llm_provider::LlmEnrollmentRegi
     ))
 }
 
-fn configure_mcp_oauth(opts: &ServeArgs, store: Arc<PgStore>) -> Result<McpOAuth> {
+fn configure_mcp_oauth(mcp: &McpOperatorArgs, store: Arc<PgStore>) -> Result<McpOAuth> {
     // Serve side of the MCP operator config: the private allowlist gates
     // OAuth discovery/exchange egress and the client registry supplies
     // confidential clients at the dedicated `/auth/mcp/callback` (separate
     // from FACTORY_GITHUB_CLIENT_* identity login; secrets are process
-    // memory only, never persisted). Worker parses its own copies.
+    // memory only, never persisted).
     let mcp_config = McpOperatorConfig::parse(
-        opts.mcp_private_allowlist.as_deref(),
-        opts.mcp_oauth_clients.as_ref(),
+        mcp.mcp_private_allowlist.as_deref(),
+        mcp.mcp_oauth_clients.as_ref(),
     )?;
     if !mcp_config.oauth_clients.is_empty() {
         info!(
@@ -522,6 +497,7 @@ pub(super) async fn prepare_http_server(
     database_url: &SecretString,
     auto_migrate: bool,
     opts: &ServeArgs,
+    mcp: &McpOperatorArgs,
 ) -> Result<PreparedHttpServer> {
     // Before the store, so that nothing it records is lost.
     let metrics = MetricsListener::bind(
@@ -546,6 +522,7 @@ pub(super) async fn prepare_http_server(
         public_base_url,
     } = build_http_router(
         opts,
+        mcp,
         Arc::clone(&store),
         Arc::clone(&event_bus) as Arc<dyn EventBus>,
         Arc::clone(&clock),
@@ -576,8 +553,9 @@ pub(crate) async fn run_serve(
     database_url: &SecretString,
     auto_migrate: bool,
     opts: ServeArgs,
+    mcp: McpOperatorArgs,
 ) -> Result<()> {
-    let srv = prepare_http_server(database_url, auto_migrate, &opts).await?;
+    let srv = prepare_http_server(database_url, auto_migrate, &opts, &mcp).await?;
     let bind = srv
         .listener
         .local_addr()

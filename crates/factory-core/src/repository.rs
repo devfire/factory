@@ -1,7 +1,7 @@
 //! Tenant-owned forge connections and repositories (issue #145).
 
 use crate::error::RepositoryStoreError;
-use crate::forge::{ForgeAccountType, RepositoryGrant, VerifiedInstallation};
+use crate::forge::{ForgeAccountType, ForgeRepository, RepositoryGrant, VerifiedInstallation};
 use crate::identity::AuthContext;
 use crate::ids::{ForgeConnectionId, RepositoryId, Sha256Hex};
 use crate::model::{LimitCeiling, LimitCeilingPatch};
@@ -245,12 +245,15 @@ pub trait RepositoryStore: Send + Sync + 'static {
         after: Option<RepositoryListCursor>,
     ) -> Result<Vec<Repository>, RepositoryStoreError>;
 
-    /// Active registered repositories among `forge_repository_ids`, for
-    /// discovery filtering without loading a capped list.
-    async fn repositories_by_forge_ids(
+    /// Active registered repositories matching any of
+    /// `forge_repositories` by forge id or by owner+name, for discovery
+    /// filtering without loading a capped list. The owner+name match
+    /// covers a repository recreated under the same name with a new
+    /// forge id.
+    async fn repositories_by_forge_repositories(
         &self,
         auth: &AuthContext,
-        forge_repository_ids: &[i64],
+        forge_repositories: &[ForgeRepository],
     ) -> Result<Vec<Repository>, RepositoryStoreError>;
 
     async fn get_repository(

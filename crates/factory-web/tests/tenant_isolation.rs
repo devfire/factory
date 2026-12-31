@@ -97,13 +97,13 @@ fn build_app(
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new(
                 "test-client-id".to_owned(),
                 SecretString::from("test-client-secret"),
             )
             .expect("build GitHub provider"),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         repository_store: store.clone(),
@@ -130,7 +130,10 @@ fn build_app(
         streams: factory_api::services::stream::StreamHub::new(event_bus, cancel),
         draining: Arc::new(AtomicBool::new(false)),
     });
-    factory_web::mount_web_and_metrics(build_router(state.clone()), state)
+    factory_web::mount_web_and_metrics(
+        build_router(state.clone()).expect("OpenAPI serializes in tests"),
+        state,
+    )
 }
 
 async fn create_run(store: &PgStore, auth: &AuthContext) -> factory_core::model::WorkflowRun {

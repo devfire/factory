@@ -170,13 +170,13 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         run_store: store.clone(),
         artifact_store: store.clone(),
         identity_store: store.clone(),
-        identity_provider: Arc::new(
+        identity_provider: Some(Arc::new(
             GithubProvider::new(
                 "test-client-id".to_owned(),
                 SecretString::from("test-client-secret"),
             )
             .expect("build GitHub provider"),
-        ),
+        )),
         allowlist: Arc::new(LoginAllowlist::parse(None, None, true).unwrap()),
         workflow_store: store.clone(),
         repository_store: store.clone(),
@@ -204,7 +204,10 @@ async fn llm_providers_page_list_toggle_disconnect_and_isolation(pool: PgPool) {
         ),
         draining: Arc::new(AtomicBool::new(false)),
     });
-    let router = factory_web::mount_web_and_metrics(build_router(state.clone()), state);
+    let router = factory_web::mount_web_and_metrics(
+        build_router(state.clone()).expect("OpenAPI serializes in tests"),
+        state,
+    );
 
     // Alice (owner) sees her connection and the connect/relogin/disconnect forms.
     let (status, body) = get_page(&router, ALICE_BROWSER).await;

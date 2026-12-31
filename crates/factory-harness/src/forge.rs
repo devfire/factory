@@ -296,19 +296,51 @@ impl Failed {
     }
 }
 
-/// GitHub's reason for a refusal: the first `errors[].message`, else its
-/// message, bounded to 512 chars. Never carries token material.
+/// GitHub's reason for a refusal: the first `errors[].message`, else a
+/// text built from `errors[0]`'s `resource`/`field`/`code`, else its
+/// top-level message, bounded to 512 chars. Never carries token material.
 fn error_detail(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     // The specific reason lives in errors[].message; the top-level
-    // message is usually a generic "Validation Failed".
-    let message = value
+    // message is usually a generic "Validation Failed". Field errors
+    // (e.g. a missing base branch) carry no message at all, only
+    // resource/field/code, so build the text from those before
+    // falling back to the generic top-level message.
+    let first_error = value
         .get("errors")
         .and_then(Value::as_array)
-        .and_then(|errors| errors.first())
+        .and_then(|errors| errors.first());
+    let message = first_error
         .and_then(|first| first.get("message"))
         .and_then(Value::as_str)
         .map(str::to_owned)
+        .or_else(|| {
+            first_error.and_then(|first| {
+                let resource = first.get("resource").and_then(Value::as_str);
+                let field = first.get("field").and_then(Value::as_str);
+                let code = first.get("code").and_then(Value::as_str);
+                match (resource, field, code) {
+                    (None, None, None) => None,
+                    (resource, field, code) => {
+                        let mut text = String::new();
+                        if let Some(resource) = resource {
+                            text.push_str(resource);
+                        }
+                        if let Some(field) = field {
+                            if !text.is_empty() {
+                                text.push('.');
+                            }
+                            text.push_str(field);
+                        }
+                        if let Some(code) = code {
+                            text.push_str(": ");
+                            text.push_str(code);
+                        }
+                        Some(text)
+                    }
+                }
+            })
+        })
         .or_else(|| {
             value
                 .get("message")
