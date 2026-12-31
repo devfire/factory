@@ -15,6 +15,7 @@ use factory_core::trace::{
     AuthHeaders, MAX_DESTINATION_NAME_CHARS, NewTraceDestination, OtlpEndpoint, StoredAuth,
     TraceDestination, TraceDestinationPatch, TraceDestinationStore, TraceSigningKey,
 };
+use factory_dsl::validate::is_trace_destination_name;
 use secrecy::SecretString;
 
 use crate::error::ApiError;
@@ -49,7 +50,6 @@ pub struct CreateDestination {
 /// Changes to a destination.
 #[derive(Default)]
 pub struct UpdateDestination {
-    pub name: Option<String>,
     pub capture_content: Option<bool>,
     pub enabled: Option<bool>,
     /// Replaces how requests authenticate.
@@ -67,13 +67,10 @@ pub struct TraceDestinationService {
 }
 
 fn validate_name(name: &str) -> Result<String, ApiError> {
-    let name = name.trim();
-    if name.is_empty()
-        || name.chars().count() > MAX_DESTINATION_NAME_CHARS
-        || name.chars().any(char::is_control)
-    {
+    if !is_trace_destination_name(name) {
         return Err(ApiError::unprocessable(format!(
-            "name must be 1 to {MAX_DESTINATION_NAME_CHARS} characters without control characters"
+            "name must be 1 to {MAX_DESTINATION_NAME_CHARS} lowercase letters, digits, `-` or \
+             `_`, starting with a letter or digit"
         )));
     }
     Ok(name.to_owned())
@@ -185,7 +182,6 @@ impl TraceDestinationService {
         auth.require_admin(ADMIN_ACTION)?;
         let current = self.get(auth, id).await?;
         let patch = TraceDestinationPatch {
-            name: update.name.as_deref().map(validate_name).transpose()?,
             capture_content: update.capture_content,
             enabled: update.enabled,
             auth: update
@@ -248,7 +244,9 @@ impl From<TraceDestinationError> for ApiError {
         match err {
             TraceDestinationError::NotFound => Self::not_found(detail),
             TraceDestinationError::Forbidden => Self::forbidden(detail),
-            TraceDestinationError::NameTaken | TraceDestinationError::TooMany => Self::new(
+            TraceDestinationError::NameTaken
+            | TraceDestinationError::TooMany
+            | TraceDestinationError::InUse { .. } => Self::new(
                 StatusCode::CONFLICT,
                 "urn:factory:error:conflict",
                 "Conflict",

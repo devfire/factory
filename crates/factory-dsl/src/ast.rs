@@ -57,6 +57,11 @@ pub struct WorkflowDef {
     /// Skipped when unset so existing workflow hashes remain unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_max_output_bytes: Option<u64>,
+    /// Names of the trace destinations that receive this workflow's runs.
+    /// Empty or omitted sends nothing. Skipped when empty so existing
+    /// workflow hashes remain unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace_destinations: Vec<String>,
     /// States keyed by name in a `BTreeMap` for deterministic canonical hashing.
     pub states: BTreeMap<String, StateDef>,
 }

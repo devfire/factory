@@ -52,11 +52,12 @@ pub enum TraceAuthTypeDto {
     Headers,
 }
 
-/// A new destination. Its endpoint cannot be changed later.
+/// A new destination. Its name and endpoint cannot be changed later.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTraceDestinationRequest {
-    #[schema(min_length = 1, max_length = 64)]
+    /// What workflows list in `trace_destinations`.
+    #[schema(min_length = 1, max_length = 64, pattern = "^[a-z0-9][a-z0-9_-]*$")]
     pub name: String,
     /// Base `https` URL of an OTLP/HTTP receiver.
     #[schema(max_length = 2048)]
@@ -84,13 +85,6 @@ const fn enabled_by_default() -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateTraceDestinationRequest {
-    #[serde(
-        default,
-        deserialize_with = "super::non_null_option",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[schema(value_type = String, min_length = 1, max_length = 64)]
-    pub name: Option<String>,
     #[serde(
         default,
         deserialize_with = "super::non_null_option",

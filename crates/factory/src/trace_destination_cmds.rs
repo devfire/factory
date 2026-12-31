@@ -82,9 +82,11 @@ pub(crate) enum TraceDestinationCommand {
     },
     /// Show one destination.
     Show { id: Uuid },
-    /// Add a destination (tenant admin). Its endpoint cannot be changed later.
+    /// Add a destination (tenant admin). Its name and endpoint cannot be
+    /// changed later.
     /// Without credential flags, requests carry a token Factory signs.
     Create {
+        /// Lowercase letters, digits, `-` and `_`.
         #[arg(long)]
         name: String,
         /// Base https URL of an OTLP/HTTP receiver.
@@ -102,8 +104,6 @@ pub(crate) enum TraceDestinationCommand {
     /// Change a destination (tenant admin).
     Update {
         id: Uuid,
-        #[arg(long)]
-        name: Option<String>,
         #[arg(long)]
         capture_content: Option<bool>,
         #[arg(long)]
@@ -175,7 +175,6 @@ pub(crate) async fn cmd_trace_destinations(
         }
         TraceDestinationCommand::Update {
             id,
-            name,
             capture_content,
             enabled,
             signed_token,
@@ -190,7 +189,6 @@ pub(crate) async fn cmd_trace_destinations(
                 .update_trace_destination(
                     id,
                     &UpdateTraceDestinationRequest {
-                        name,
                         capture_content,
                         enabled,
                         auth,

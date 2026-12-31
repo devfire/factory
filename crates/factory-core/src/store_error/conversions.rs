@@ -90,6 +90,8 @@ pub enum StoreError {
     Forbidden { reason: String },
     #[error("run budget exceeded: {reason}")]
     BudgetExceeded { reason: String },
+    #[error("trace destinations not found: {names}")]
+    UnknownTraceDestinations { names: String },
     #[error("LLM provider connection {0} not found")]
     LlmProviderNotFound(Uuid),
     #[error("LLM provider conflict: {reason}")]
@@ -248,6 +250,7 @@ impl_store_from!(RunStoreError, {
         Self::IdempotencyInProgress { scope, key }
     }
     RunStoreError::BudgetExceeded { reason } => Self::BudgetExceeded { reason },
+    RunStoreError::UnknownTraceDestinations { names } => Self::UnknownTraceDestinations { names },
     RunStoreError::StaleLease { task_id, expected } => Self::StaleLease { task_id, expected },
     RunStoreError::RepositoryNotFound(inner) => Self::RepositoryNotFound(inner),
     RunStoreError::InvalidRepositoryRequest { reason } => Self::InvalidRepositoryRequest { reason },

@@ -199,6 +199,8 @@ area_error!(
         McpToolOutsideBindingCeiling { tool: String },
         #[error("invalid skill: {reason}")]
         InvalidSkill { reason: String },
+        #[error("trace destinations not found: {names}")]
+        UnknownTraceDestinations { names: String },
     }
 );
 

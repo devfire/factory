@@ -316,3 +316,61 @@ async fn credentials_need_an_encryption_key_but_no_issuer(pool: PgPool) {
     assert_eq!(status, 201, "{created}");
     assert_eq!(created["auth_type"], "headers");
 }
+
+#[sqlx::test(migrations = "../factory-store-pg/migrations")]
+async fn workflows_name_existing_destinations_which_then_cannot_be_deleted(pool: PgPool) {
+    let w = world(pool, |_| {}).await;
+    let admin = Some(w.admin.as_str());
+    let workflow = |name: &str| {
+        let yaml = format!(
+            "version: \"1\"\nname: routed\ntrace_destinations: [{name}]\nstart_at: Done\nstates:\n  Done:\n    type: succeed\n"
+        );
+        Some(json!({ "workflow_yaml": yaml }))
+    };
+    let (status, created) = send(
+        &w.router,
+        Method::POST,
+        "/v1/trace-destinations",
+        admin,
+        Some(json!({ "name": "collector", "endpoint": "https://otel.example.com" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let uri = format!("/v1/trace-destinations/{}", created["id"].as_str().unwrap());
+
+    let publish = |name: &str, key: &str| {
+        let mut call = Call::new(Method::POST, "/v1/workflows", &w.admin);
+        call.body = workflow(name).map(|body| body.to_string());
+        call.headers = vec![("idempotency-key", key.to_owned())];
+        call
+    };
+    let (status, refused) = publish("typo", "typo").send(&w.router).await;
+    assert_eq!(status, 422, "{refused}");
+    let (status, saved) = publish("collector", "ok").send(&w.router).await;
+    assert_eq!(status, 201, "{saved}");
+
+    let (status, refused) = send(&w.router, Method::DELETE, &uri, admin, None).await;
+    assert_eq!(status, 409, "{refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("routed"));
+    // A name is a slug, chosen once.
+    let (status, refused) = send(
+        &w.router,
+        Method::PATCH,
+        &uri,
+        admin,
+        Some(json!({ "name": "renamed" })),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    for name in ["Langfuse", "lang fuse", "-lead", ""] {
+        let (status, refused) = send(
+            &w.router,
+            Method::POST,
+            "/v1/trace-destinations",
+            admin,
+            Some(json!({ "name": name, "endpoint": "https://otel.example.com" })),
+        )
+        .await;
+        assert_eq!(status, 422, "{name}: {refused}");
+    }
+}

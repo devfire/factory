@@ -367,7 +367,7 @@ until then the trigger creates no work item.
 
 ## Trace export
 
-Factory sends each finished attempt and run to OpenTelemetry receivers over
+Factory sends finished attempts and runs to OpenTelemetry receivers over
 OTLP/HTTP, one trace per run. PostgreSQL stays the source of truth: a receiver
 that is slow or down never blocks or fails a run, and what could not be sent is
 retried, then kept as a dead letter you can requeue.
@@ -375,6 +375,31 @@ retried, then kept as a dead letter you can requeue.
 Add a destination on the **Trace Export** page, with
 `factory trace destinations create --name collector --endpoint https://collector.example.com:4318`,
 or with `POST /v1/trace-destinations` (tenant admin).
+
+The name is a slug (lowercase letters, digits, `-` and `_`, at most 64
+characters), unique in the tenant and fixed once created. Give each endpoint its
+own, such as `langfuse-prod` and `langfuse-staging`.
+
+### Choosing what is sent where
+
+A workflow's traces go only to the destinations it names:
+
+```yaml
+trace_destinations: [collector]
+```
+
+Omitting the field, or `[]`, sends nothing, so adding a destination affects no
+workflow until one names it. Admins create destinations and their credentials;
+workflow authors pick them by name. A disabled destination receives nothing.
+
+- Publishing a saved workflow, or submitting an inline run, that names a missing
+  destination is rejected.
+- A destination named by the latest revision of a saved workflow cannot be
+  deleted (`409`). Publish revisions without it, or archive those
+  workflows, first.
+- A run keeps the names it was created with. If one no longer matches, because
+  the run used an older revision or a stored inline workflow, nothing is sent
+  for it and the run is unaffected.
 
 ### Authentication
 

@@ -1,11 +1,13 @@
 use chrono::{DateTime, Utc};
 use factory_core::error::{LlmProviderStoreError, McpStoreError, RunStoreError, SharedStoreError};
+use factory_core::identity::AuthContext;
 use factory_core::ids::{Sha256Hex, WorkflowId};
 use factory_core::model::{Workflow, WorkflowLayout, WorkflowRevision, WorkflowRevisionSummary};
 use sqlx::{FromRow, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::{is_unique_violation, map_sqlx_err};
+use crate::trace_export::{named_destinations, require_destinations_tx};
 
 const ACTIVE_NAME_CONSTRAINT: &str = "workflows_name_active_tenant_key";
 
@@ -254,5 +256,47 @@ pub(crate) async fn lock_workflow_tx(
     if exists.is_none() {
         return Err(WorkflowLookupError::NotFound(workflow_id));
     }
+    Ok(())
+}
+
+/// One revision about to be written.
+pub(crate) struct NewRevision<'a> {
+    pub workflow_id: WorkflowId,
+    pub revision: i32,
+    pub yaml: &'a str,
+    pub sha256: &'a Sha256Hex,
+    pub layout: Option<&'a WorkflowLayout>,
+}
+
+/// Writes a revision after checking the trace destinations it names.
+pub(crate) async fn insert_revision_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    auth: &AuthContext,
+    new: &NewRevision<'_>,
+    now: DateTime<Utc>,
+) -> Result<(), RunStoreError> {
+    let trace_destinations = named_destinations(new.yaml)?;
+    require_destinations_tx(tx, auth.tenant_id, &trace_destinations).await?;
+    let layout_json = encode_layout(new.layout)?;
+    sqlx::query(
+        "INSERT INTO workflow_revisions ( \
+            tenant_id, created_by_user_id, \
+            workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, \
+            created_at, trace_destinations \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(auth.tenant_id)
+    .bind(auth.user_id)
+    .bind(new.workflow_id.as_uuid())
+    .bind(new.revision)
+    .bind(new.yaml)
+    .bind(new.sha256.as_str())
+    .bind(layout_json)
+    .bind(&auth.login)
+    .bind(now)
+    .bind(&trace_destinations)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_err)?;
     Ok(())
 }

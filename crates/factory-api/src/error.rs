@@ -285,6 +285,9 @@ impl ApiError {
                 format!("workflow {id} is archived and cannot be modified or executed"),
             ),
             StoreError::Forbidden { reason } => Self::forbidden(reason),
+            StoreError::UnknownTraceDestinations { names } => {
+                Self::unprocessable(format!("trace destinations not found: {names}"))
+            }
             StoreError::WorkflowNameMismatch {
                 workflow_id,
                 expected,

@@ -123,6 +123,7 @@ fn to_yaml_enforces_max_size_cap() {
         name: "huge".to_owned(),
         start_at: "Huge".to_owned(),
         default_max_output_bytes: None,
+        trace_destinations: Vec::new(),
         states,
     };
     assert!(matches!(

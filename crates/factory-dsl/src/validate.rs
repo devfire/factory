@@ -32,6 +32,44 @@ pub const MAX_TASK_SKILLS: usize = 64;
 /// Maximum number of MCP servers one `omp_yolo` task may reference.
 pub const MAX_TASK_MCP_SERVERS: usize = 16;
 
+/// Most trace destinations a tenant holds, so the most a workflow can name.
+pub const MAX_TRACE_DESTINATIONS: usize = 8;
+/// Maximum length, in characters, of a trace destination name.
+pub const MAX_TRACE_DESTINATION_NAME_CHARS: usize = 64;
+
+/// Whether `name` is a slug a trace destination can have:
+/// `^[a-z0-9][a-z0-9_-]{0,63}$`.
+#[must_use]
+pub fn is_trace_destination_name(name: &str) -> bool {
+    let is_alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    name.len() <= MAX_TRACE_DESTINATION_NAME_CHARS
+        && name.bytes().next().is_some_and(is_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| is_alphanumeric(b) || b == b'-' || b == b'_')
+}
+
+/// Validates the workflow's `trace_destinations`, appending issues.
+fn validate_trace_destinations(names: &[String], issues: &mut Vec<String>) {
+    if names.len() > MAX_TRACE_DESTINATIONS {
+        issues.push(format!(
+            "trace_destinations has {} entries (maximum {MAX_TRACE_DESTINATIONS})",
+            names.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !is_trace_destination_name(name) {
+            issues.push(format!(
+                "trace_destinations name {name:?} must be 1 to {MAX_TRACE_DESTINATION_NAME_CHARS} lowercase letters, digits, `-` or `_`, starting with a letter or digit"
+            ));
+        }
+        if !seen.insert(name) {
+            issues.push(format!("trace_destinations names {name:?} more than once"));
+        }
+    }
+}
+
 /// Validates the `mcp_servers` list of an `omp_yolo` step, appending issues.
 pub fn validate_task_mcp_servers(
     state_name: &str,
@@ -184,6 +222,7 @@ fn validate_inner(def: &WorkflowDef, require_output_limits: bool) -> Result<(), 
     let mut issues = Vec::new();
     validate_name("workflow name", &def.name, &mut issues);
     validate_output_limits(def, &mut issues, require_output_limits);
+    validate_trace_destinations(&def.trace_destinations, &mut issues);
 
     if def.states.is_empty() {
         issues.push("workflow must define at least one state".to_owned());

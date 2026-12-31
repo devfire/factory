@@ -18,6 +18,7 @@ sha=$(docker compose exec -T factory sh -euc '
 
 workflow='version: "1"
 name: trace-demo
+trace_destinations: [langfuse]
 start_at: Say
 default_max_output_bytes: 65536
 states:

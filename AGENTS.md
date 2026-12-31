@@ -5,6 +5,7 @@ Factory is an **API-first** automation control plane. Headless callers (CI, webh
 ## Project rules
 1. When writing or reviewing Rust code, load and apply the relevant `rust-*` skills.
 2. Keep new modules ≤ 500 LOC of production code (excluding `#[cfg(test)]` tests, which can move to a child `tests.rs` module when large). Split by domain responsibility rather than arbitrary `part2` helpers, and do not widen private invariant fields to `pub(crate)` solely to hit a line count; when extending an existing >500-LOC file, put new cohesive sub-features in a sibling submodule rather than doing unrelated refactors.
+3. Use serena mcp for single threaded edits.
 
 ## Non-Negotiable API-First Delivery Order
 

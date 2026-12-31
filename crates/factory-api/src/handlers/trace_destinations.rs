@@ -123,8 +123,8 @@ pub async fn get_trace_destination(
     Ok(Json(destination.into()))
 }
 
-/// Change a destination's name, content capture, authentication or whether it
-/// is enabled. Tenant admins only.
+/// Change a destination's content capture, authentication or whether it is
+/// enabled. Tenant admins only.
 #[utoipa::path(
     patch,
     path = "/v1/trace-destinations/{destination_id}",
@@ -136,7 +136,6 @@ pub async fn get_trace_destination(
         (status = 200, description = "Updated", body = TraceDestinationResponse),
         (status = 403, description = "Not a tenant admin", body = ProblemDetails),
         (status = 404, description = "Destination not found", body = ProblemDetails),
-        (status = 409, description = "Name taken", body = ProblemDetails),
         (status = 422, description = "Invalid change", body = ProblemDetails),
         (status = 503, description = "No token issuer or encryption key is configured", body = ProblemDetails),
     )
@@ -153,7 +152,6 @@ pub async fn update_trace_destination(
             &auth,
             TraceDestinationId::from_uuid(id),
             UpdateDestination {
-                name: request.name,
                 capture_content: request.capture_content,
                 enabled: request.enabled,
                 auth: request.auth.map(auth_input),
@@ -174,6 +172,7 @@ pub async fn update_trace_destination(
         (status = 204, description = "Deleted"),
         (status = 403, description = "Not a tenant admin", body = ProblemDetails),
         (status = 404, description = "Destination not found", body = ProblemDetails),
+        (status = 409, description = "Saved workflows name this destination", body = ProblemDetails),
     )
 )]
 pub async fn delete_trace_destination(

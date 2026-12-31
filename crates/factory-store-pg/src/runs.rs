@@ -30,6 +30,7 @@ use crate::db::{
 };
 use crate::llm_providers::parse_llm_kind;
 use crate::repositories::lock_repository_tx;
+use crate::trace_export::require_destinations_tx;
 use crate::workflow_rows::resolve_saved_workflow_tx;
 
 /// The request body as hashed into the idempotency fingerprint.
@@ -189,6 +190,11 @@ impl PgStore {
             dsl_exec::check_bare_url_publication(&workflow, url)?;
         }
         let (initial_state, initial_policy) = dsl_exec::initial_state_for(&workflow)?;
+        // Publishing checked a saved workflow's names, and runs nobody is
+        // there to correct (schedules, intake) must not fail on them.
+        if source.workflow_id.is_none() && creator.user_auth().is_some() {
+            require_destinations_tx(tx, tenant_id, &workflow.trace_destinations).await?;
+        }
         // Resolve tenant skills inside the creation transaction so the
         // snapshot below captures exactly what the workflow referenced
         // (or every tenant skill when a task omits `skills`).
@@ -228,7 +234,7 @@ impl PgStore {
             updated_at: now,
             wall_clock_deadline_at,
         };
-        insert_run_row_tx(tx, &creator, &run).await?;
+        insert_run_row_tx(tx, &creator, &run, &workflow.trace_destinations).await?;
 
         self.resolve_and_snapshot_run_mcp_servers_tx(
             tx,
@@ -373,6 +379,7 @@ async fn insert_run_row_tx(
     tx: &mut Transaction<'_, Postgres>,
     creator: &RunCreator<'_>,
     run: &WorkflowRun,
+    trace_destinations: &[String],
 ) -> Result<(), RunStoreError> {
     let workflow_revision = run
         .workflow_revision
@@ -391,8 +398,9 @@ async fn insert_run_row_tx(
             repo_url, base_commit_sha, prompt, verify_command_json, status, status_detail_json, \
             limits_json, transitions_count, active_seconds, cost_usd, created_at, updated_at, \
             wall_clock_deadline_at, llm_providers_snapshotted, \
-            repository_id, environment_json, requested_by, work_item_id, source_issue_json \
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', '{}'::jsonb, $14, 0, 0, 0, $15, $15, $16, true, $17, $18, $19, $20, $21)",
+            repository_id, environment_json, requested_by, work_item_id, source_issue_json, \
+            trace_destinations \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', '{}'::jsonb, $14, 0, 0, 0, $15, $15, $16, true, $17, $18, $19, $20, $21, $22)",
     )
     .bind(run.tenant_id)
     .bind(creator.created_by_user_id())
@@ -415,6 +423,7 @@ async fn insert_run_row_tx(
     .bind(&run.requested_by)
     .bind(run.work_item_id.map(|id| id.as_uuid()))
     .bind(source_issue_json)
+    .bind(trace_destinations)
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_err)?;

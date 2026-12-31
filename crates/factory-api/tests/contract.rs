@@ -279,9 +279,12 @@ fn openapi_publishes_enforced_bounds_and_refused_filter_kinds() {
         "retention_days maximum: {retention}"
     );
 
-    let name = &schemas["UpdateTraceDestinationRequest"]["properties"]["name"];
+    let name = &schemas["CreateTraceDestinationRequest"]["properties"]["name"];
     assert_eq!(name["minLength"], 1, "trace destination name: {name}");
     assert_eq!(name["maxLength"], 64, "trace destination name: {name}");
+    assert_eq!(name["pattern"], "^[a-z0-9][a-z0-9_-]*$", "{name}");
+    let renamable = &schemas["UpdateTraceDestinationRequest"]["properties"]["name"];
+    assert!(renamable.is_null(), "a destination is never renamed");
 
     let names = &schemas["BulkCreateRepositoriesRequest"]["properties"]["names"];
     assert_eq!(names["minItems"], 1, "bulk names: {names}");

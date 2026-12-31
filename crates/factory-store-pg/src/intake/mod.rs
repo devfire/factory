@@ -59,9 +59,12 @@ pub(super) fn map_dispatch_run_error(err: RunStoreError) -> IntakeStoreError {
         | RunStoreError::InvalidMcpServer { .. }
         | RunStoreError::McpServerNotConnected(_)
         | RunStoreError::McpToolOutsideBindingCeiling { .. }
-        | RunStoreError::InvalidSkill { .. }) => IntakeStoreError::InvalidIntakeRequest {
-            reason: other.to_string(),
-        },
+        | RunStoreError::InvalidSkill { .. }
+        | RunStoreError::UnknownTraceDestinations { .. }) => {
+            IntakeStoreError::InvalidIntakeRequest {
+                reason: other.to_string(),
+            }
+        }
     }
 }
 

@@ -15,8 +15,8 @@ use crate::PgStore;
 use crate::db::{fingerprint_json, map_sqlx_err, notify_change_tx, run_idempotent_tx};
 use crate::mapping::{RUN_LIST_COLUMNS, RunListRow, RunSummaryRow, run_summary_query};
 use crate::workflow_rows::{
-    RevisionRow, RevisionSummaryRow, WorkflowRow, encode_layout, ensure_workflow_exists,
-    is_active_name_conflict,
+    NewRevision, RevisionRow, RevisionSummaryRow, WorkflowRow, ensure_workflow_exists,
+    insert_revision_tx, is_active_name_conflict,
 };
 
 impl PgStore {
@@ -97,24 +97,19 @@ impl WorkflowStore for PgStore {
             return Err(map_sqlx_err(err).into());
         }
 
-        let layout_json = encode_layout(req.layout.as_ref())?;
-        sqlx::query(
-            "INSERT INTO workflow_revisions ( \
-                tenant_id, created_by_user_id, \
-                workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
-             ) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8)",
+        insert_revision_tx(
+            tx,
+            auth,
+            &NewRevision {
+                workflow_id,
+                revision: 1,
+                yaml: &req.workflow_yaml,
+                sha256: &req.workflow_sha256,
+                layout: req.layout.as_ref(),
+            },
+            now,
         )
-        .bind(auth.tenant_id)
-        .bind(auth.user_id)
-        .bind(workflow_id.as_uuid())
-        .bind(&req.workflow_yaml)
-        .bind(req.workflow_sha256.as_str())
-        .bind(layout_json)
-        .bind(&auth.login)
-        .bind(now)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        .await?;
 
         let detail = WorkflowDetail {
             workflow: Workflow {
@@ -218,25 +213,19 @@ impl WorkflowStore for PgStore {
             reason: format!("workflow {workflow_id} revision counter overflow"),
         })?;
 
-        let layout_json = encode_layout(req.layout.as_ref())?;
-        sqlx::query(
-            "INSERT INTO workflow_revisions ( \
-                tenant_id, created_by_user_id, \
-                workflow_id, revision, workflow_yaml, workflow_sha256, layout_json, created_by, created_at \
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        insert_revision_tx(
+            tx,
+            auth,
+            &NewRevision {
+                workflow_id,
+                revision: next_rev_i32,
+                yaml: &req.workflow_yaml,
+                sha256: &req.workflow_sha256,
+                layout: req.layout.as_ref(),
+            },
+            now,
         )
-        .bind(auth.tenant_id)
-        .bind(auth.user_id)
-        .bind(workflow_id.as_uuid())
-        .bind(next_rev_i32)
-        .bind(&req.workflow_yaml)
-        .bind(req.workflow_sha256.as_str())
-        .bind(layout_json)
-        .bind(&auth.login)
-        .bind(now)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_err)?;
+        .await?;
 
         sqlx::query("UPDATE workflows SET latest_revision = $1, updated_at = $2 WHERE id = $3")
             .bind(next_rev_i32)

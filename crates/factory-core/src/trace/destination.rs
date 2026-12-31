@@ -10,10 +10,11 @@ use crate::error::SharedStoreError;
 use crate::identity::AuthContext;
 use crate::ids::TraceDestinationId;
 
-pub const MAX_DESTINATION_NAME_CHARS: usize = 64;
+pub const MAX_DESTINATION_NAME_CHARS: usize =
+    factory_dsl::validate::MAX_TRACE_DESTINATION_NAME_CHARS;
 pub const MAX_ENDPOINT_BYTES: usize = 2_048;
-/// Most destinations one tenant holds: every finished attempt is sent to each.
-pub const MAX_DESTINATIONS_PER_TENANT: usize = 8;
+/// Most destinations one tenant holds, so one workflow can name them all.
+pub const MAX_DESTINATIONS_PER_TENANT: usize = factory_dsl::validate::MAX_TRACE_DESTINATIONS;
 
 /// Why a destination endpoint was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -115,7 +116,6 @@ pub struct NewTraceDestination {
 /// Everything about a destination that may change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceDestinationPatch {
-    pub name: Option<String>,
     pub capture_content: Option<bool>,
     pub enabled: Option<bool>,
     /// Replaces how requests authenticate.
@@ -140,6 +140,11 @@ pub enum TraceDestinationError {
     NameTaken,
     #[error("a tenant holds at most {MAX_DESTINATIONS_PER_TENANT} trace destinations")]
     TooMany,
+    #[error(
+        "trace destination is named by saved workflows: {workflows}; publish revisions \
+         without it or archive them first"
+    )]
+    InUse { workflows: String },
     #[error(transparent)]
     Store(#[from] SharedStoreError),
 }

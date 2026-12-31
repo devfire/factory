@@ -17,7 +17,7 @@
 
       <div class="live-region" data-live="/ui/trace-destinations/events">
       <section class="table-card" aria-label="Trace destinations">
-        <div class="table-toolbar"><p class="detail-sub">Each finished attempt and run is sent to every enabled destination over OTLP. Requests carry a short-lived token Factory signs, or a credential you supply, stored encrypted and never shown again. To move a destination, add a new one.</p></div>
+        <div class="table-toolbar"><p class="detail-sub">A finished attempt or run is sent over OTLP to the enabled destinations its workflow names in <code>trace_destinations</code>; a workflow that names none sends nothing. Requests carry a short-lived token Factory signs, or a credential you supply, stored encrypted and never shown again. To move a destination, add a new one.</p></div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Name</th><th>Endpoint</th><th>Authentication</th><th>Content</th><th>State</th><th>Last sent</th><th>Dead letters</th><th>Actions</th></tr></thead>
@@ -124,7 +124,8 @@
               <div class="form-row">
                 <div class="form-field">
                   <label class="form-label" for="name">Name</label>
-                  <input class="form-input" id="name" name="name" type="text" maxlength="64" required />
+                  <input class="form-input" id="name" name="name" type="text" maxlength="64" pattern="[a-z0-9][a-z0-9_\-]*" title="Lowercase letters, digits, - and _" placeholder="langfuse-prod" required />
+                  <span class="form-note">Workflows list this in <code>trace_destinations</code>. It cannot be changed later.</span>
                 </div>
                 <div class="form-field">
                   <label class="form-label" for="endpoint">Endpoint <span class="form-optional">(https, cannot be changed later)</span></label>

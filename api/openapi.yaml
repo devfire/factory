@@ -6451,6 +6451,17 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Saved workflows name this destination
+          headers:
+            X-Request-Id:
+              schema:
+                type: string
+              description: Request correlation id, echoed or generated
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -6463,8 +6474,8 @@ paths:
       tags:
       - traces
       summary: |-
-        Change a destination's name, content capture, authentication or whether it
-        is enabled. Tenant admins only.
+        Change a destination's content capture, authentication or whether it is
+        enabled. Tenant admins only.
       operationId: update_trace_destination
       parameters:
       - name: destination_id
@@ -6509,17 +6520,6 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Destination not found
-          headers:
-            X-Request-Id:
-              schema:
-                type: string
-              description: Request correlation id, echoed or generated
-          content:
-            application/problem+json:
-              schema:
-                $ref: "#/components/schemas/ProblemDetails"
-        "409":
-          description: Name taken
           headers:
             X-Request-Id:
               schema:
@@ -9618,7 +9618,7 @@ components:
       additionalProperties: false
     CreateTraceDestinationRequest:
       type: object
-      description: A new destination. Its endpoint cannot be changed later.
+      description: A new destination. Its name and endpoint cannot be changed later.
       required:
       - name
       - endpoint
@@ -9637,8 +9637,10 @@ components:
           maxLength: 2048
         name:
           type: string
+          description: What workflows list in `trace_destinations`.
           maxLength: 64
           minLength: 1
+          pattern: ^[a-z0-9][a-z0-9_-]*$
       additionalProperties: false
     CreateWorkItemRequest:
       type: object
@@ -12796,10 +12798,6 @@ components:
           type: boolean
         enabled:
           type: boolean
-        name:
-          type: string
-          maxLength: 64
-          minLength: 1
       additionalProperties: false
     UpdateWorkItemRequest:
       type: object

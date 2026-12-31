@@ -12,6 +12,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::auth_columns::{AuthColumns, shown};
+use super::references::require_unreferenced_tx;
 use crate::PgStore;
 use crate::db::map_sqlx_err;
 
@@ -69,7 +70,7 @@ const SELECT: &str = "SELECT d.*, (SELECT COUNT(*) FROM trace_exports e \
      WHERE e.destination_id = d.id AND e.status = 'dead_letter') AS dead_letters \
      FROM trace_destinations d WHERE d.tenant_id = $1";
 
-fn store_error(error: sqlx::Error) -> TraceDestinationError {
+pub(super) fn store_error(error: sqlx::Error) -> TraceDestinationError {
     if error
         .as_database_error()
         .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
@@ -177,19 +178,17 @@ impl TraceDestinationStore for PgStore {
             .auth
             .map_or_else(AuthColumns::default, AuthColumns::from);
         let updated = sqlx::query(
-            "UPDATE trace_destinations SET name = COALESCE($3, name), \
-                 capture_content = COALESCE($4, capture_content), \
-                 enabled = COALESCE($5, enabled), updated_at = $6, \
-                 auth_type = CASE WHEN $7 THEN $8 ELSE auth_type END, \
-                 issuer = CASE WHEN $7 THEN $9 ELSE issuer END, \
-                 header_names = CASE WHEN $7 THEN $10 ELSE header_names END, \
-                 credential = CASE WHEN $7 THEN $11 ELSE credential END, \
-                 credential_key_id = CASE WHEN $7 THEN $12 ELSE credential_key_id END \
+            "UPDATE trace_destinations SET capture_content = COALESCE($3, capture_content), \
+                 enabled = COALESCE($4, enabled), updated_at = $5, \
+                 auth_type = CASE WHEN $6 THEN $7 ELSE auth_type END, \
+                 issuer = CASE WHEN $6 THEN $8 ELSE issuer END, \
+                 header_names = CASE WHEN $6 THEN $9 ELSE header_names END, \
+                 credential = CASE WHEN $6 THEN $10 ELSE credential END, \
+                 credential_key_id = CASE WHEN $6 THEN $11 ELSE credential_key_id END \
              WHERE id = $1 AND tenant_id = $2",
         )
         .bind(id.as_uuid())
         .bind(auth.tenant_id)
-        .bind(patch.name)
         .bind(patch.capture_content)
         .bind(patch.enabled)
         .bind(now)
@@ -214,16 +213,15 @@ impl TraceDestinationStore for PgStore {
         id: TraceDestinationId,
     ) -> Result<(), TraceDestinationError> {
         require_admin(auth)?;
-        let deleted =
-            sqlx::query("DELETE FROM trace_destinations WHERE id = $1 AND tenant_id = $2")
-                .bind(id.as_uuid())
-                .bind(auth.tenant_id)
-                .execute(&self.pool)
-                .await
-                .map_err(store_error)?;
-        if deleted.rows_affected() == 0 {
-            return Err(TraceDestinationError::NotFound);
-        }
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        require_unreferenced_tx(&mut tx, auth.tenant_id, id.as_uuid()).await?;
+        sqlx::query("DELETE FROM trace_destinations WHERE id = $1 AND tenant_id = $2")
+            .bind(id.as_uuid())
+            .bind(auth.tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
         Ok(())
     }
 

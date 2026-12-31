@@ -228,7 +228,6 @@ pub async fn update_trace_destination(
             &auth,
             TraceDestinationId::from_uuid(id),
             UpdateDestination {
-                name: None,
                 capture_content: form.capture_content,
                 enabled: form.enabled,
                 auth: AuthForm {

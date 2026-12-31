@@ -12,16 +12,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use factory_core::error::HarnessError;
+use factory_core::error::RunStoreError;
 use factory_core::events::{BroadcastEventBus, ChangeEvent};
 use factory_core::identity::AuthContext;
-use factory_core::ids::{IdempotencyKey, RunId, TraceDestinationId, WorkerId};
+use factory_core::ids::{
+    IdempotencyKey, RunId, Sha256Hex, TraceDestinationId, WorkerId, WorkflowId,
+};
 use factory_core::llm_crypto::{SecretDecryptionRing, SecretEncryption, generate_keypair};
-use factory_core::model::{CostUsd, HarnessRequest, OutputSink, RetryPolicy, TaskOutcome};
-use factory_core::ports::{HarnessRunner, RunControlStore};
+use factory_core::model::{
+    CostUsd, CreateWorkflowRequest, CreateWorkflowRevisionRequest, HarnessRequest, OutputSink,
+    RetryPolicy, TaskOutcome,
+};
+use factory_core::ports::{HarnessRunner, RunControlStore, WorkflowStore};
 use factory_core::trace::{
     AuthHeaders, ExportBatch, ExportError, ExportTarget, NewTraceDestination, OtlpEndpoint,
-    StoredAuth, TraceDestinationPatch, TraceDestinationStore, TraceExportLoop, TraceExportStore,
-    TraceExporter, TraceSink,
+    StoredAuth, TraceDestinationError, TraceDestinationPatch, TraceDestinationStore,
+    TraceExportLoop, TraceExportStore, TraceExporter, TraceSink,
 };
 use factory_core::worker::{Worker, WorkerConfig};
 use factory_store_pg::PgStore;
@@ -144,8 +150,23 @@ async fn destination(store: &PgStore, auth: &AuthContext, host: &str) -> TraceDe
         .id
 }
 
-/// Runs the first step of a run, which then waits for approval.
+const SKELETON: &str = include_str!("../../../examples/walking-skeleton.yaml");
+
+/// The skeleton workflow, naming `destinations` (JSON is a YAML list).
+fn skeleton(destinations: &[&str]) -> String {
+    let names = serde_json::to_string(destinations).unwrap();
+    format!("{SKELETON}\ntrace_destinations: {names}\n")
+}
+
+/// Runs the first step of a run naming every destination of the tenant.
 async fn run_one_step(store: &Arc<PgStore>, auth: &AuthContext) -> RunId {
+    let held = store.list_trace_destinations(auth).await.unwrap();
+    let names: Vec<&str> = held.iter().map(|d| d.name.as_str()).collect();
+    run_naming(store, auth, &names).await
+}
+
+/// Runs the first step of a run, which then waits for approval.
+async fn run_naming(store: &Arc<PgStore>, auth: &AuthContext, names: &[&str]) -> RunId {
     let (clock, _) = MovableClock::at(now());
     let worker = Worker::new(
         WorkerConfig::default_for(WorkerId::parse("worker-1").unwrap()),
@@ -159,10 +180,7 @@ async fn run_one_step(store: &Arc<PgStore>, auth: &AuthContext) -> RunId {
         .create_run_idempotent(
             auth,
             &IdempotencyKey::parse("exported").unwrap(),
-            &base_req(
-                "walking-skeleton",
-                include_str!("../../../examples/walking-skeleton.yaml"),
-            ),
+            &base_req("walking-skeleton", &skeleton(names)),
             now(),
         )
         .await
@@ -393,11 +411,13 @@ async fn only_the_runs_own_tenant_receives_it(pool: PgPool) {
         ..auth.clone()
     };
     let theirs = destination(&store, &other, "working").await;
+    let mine = destination(&store, &auth, "working").await;
     run_one_step(&store, &auth).await;
+    assert_eq!(rows(&store, mine).await.len(), 1);
 
     assert_eq!(rows(&store, theirs).await, []);
     let visible = store.list_trace_destinations(&auth).await.unwrap();
-    assert_eq!(visible, []);
+    assert_eq!(visible.iter().map(|d| d.id).collect::<Vec<_>>(), [mine]);
     assert!(store.get_trace_destination(&auth, theirs).await.is_err());
     assert!(
         store
@@ -509,4 +529,121 @@ async fn settling_an_export_while_its_destination_is_being_deleted_does_not_dead
         .unwrap()
         .unwrap();
     assert!(store.get_trace_destination(&auth, id).await.is_err());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn only_the_destinations_the_workflow_names_receive_a_run(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let named = destination(&store, &auth, "working").await;
+    let unnamed = destination(&store, &auth, "other").await;
+    let run_id = run_naming(&store, &auth, &["working"]).await;
+    store
+        .cancel_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("cancel").unwrap(),
+            run_id,
+            now(),
+        )
+        .await
+        .unwrap();
+
+    let units: Vec<String> = rows(&store, named).await.into_iter().map(|r| r.0).collect();
+    assert_eq!(units, ["attempt", "run"]);
+    assert_eq!(rows(&store, unnamed).await, []);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_workflow_naming_no_destination_sends_nothing(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    run_naming(&store, &auth, &[]).await;
+
+    assert_eq!(rows(&store, id).await, []);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_inline_run_naming_a_missing_destination_is_refused(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let refused = store
+        .create_run_idempotent(
+            &auth,
+            &IdempotencyKey::parse("typo").unwrap(),
+            &base_req("walking-skeleton", &skeleton(&["typo"])),
+            now(),
+        )
+        .await;
+
+    assert!(
+        matches!(&refused, Err(RunStoreError::UnknownTraceDestinations { names }) if names == "typo"),
+        "{refused:?}"
+    );
+}
+
+fn saved(destinations: &[&str]) -> (String, Sha256Hex) {
+    let yaml = skeleton(destinations);
+    let def = factory_dsl::parse_and_validate(&yaml).unwrap();
+    let sha = Sha256Hex::parse(&factory_dsl::canonical_sha256(&def).unwrap()).unwrap();
+    (yaml, sha)
+}
+
+async fn save(
+    store: &PgStore,
+    auth: &AuthContext,
+    destinations: &[&str],
+) -> Result<WorkflowId, RunStoreError> {
+    let (workflow_yaml, workflow_sha256) = saved(destinations);
+    let request = CreateWorkflowRequest {
+        name: "walking-skeleton".to_owned(),
+        description: String::new(),
+        workflow_yaml,
+        workflow_sha256,
+        layout: None,
+    };
+    let key = IdempotencyKey::parse(&format!("save-{}", destinations.join("-"))).unwrap();
+    store
+        .create_workflow_idempotent(auth, &key, &request, now())
+        .await
+        .map(|outcome| outcome.into_inner().workflow.id)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_destination_a_saved_workflow_names_cannot_be_deleted(pool: PgPool) {
+    let store = Arc::new(PgStore::new(pool));
+    let auth = test_auth(&store).await;
+    let id = destination(&store, &auth, "working").await;
+    assert!(matches!(
+        save(&store, &auth, &["typo"]).await,
+        Err(RunStoreError::UnknownTraceDestinations { .. })
+    ));
+    let workflow_id = save(&store, &auth, &["working"]).await.unwrap();
+
+    let deleted = store.delete_trace_destination(&auth, id).await;
+    assert!(matches!(
+        deleted,
+        Err(TraceDestinationError::InUse { workflows }) if workflows == "walking-skeleton"
+    ));
+
+    // Only the latest revision counts.
+    let (workflow_yaml, workflow_sha256) = saved(&[]);
+    let revision = CreateWorkflowRevisionRequest {
+        name: "walking-skeleton".to_owned(),
+        workflow_yaml,
+        workflow_sha256,
+        layout: None,
+        expected_revision: None,
+    };
+    store
+        .create_workflow_revision_idempotent(
+            &auth,
+            workflow_id,
+            &IdempotencyKey::parse("drop").unwrap(),
+            &revision,
+            now(),
+        )
+        .await
+        .unwrap();
+    store.delete_trace_destination(&auth, id).await.unwrap();
 }
