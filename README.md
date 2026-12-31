@@ -8,6 +8,15 @@ Plus, spend caps and approval gates.
 
 # Great, so what?
 Glad you asked!
+
+It's hard to predict the future but one emerging narrative of a new way of working goes something like this.
+
+A Product Manager (PM), an engineer, and a designer get together. They sift through the product backlog, they (optionally) sketch and sign off on the proposed design, and start tossing work stories into the factory. Just tagging an issue with `@factory` is all you need, really.
+
+In theory, it should be possible to have the factory work **dozens** of tickets a day. And that's working sequentially.
+
+More details below.
+
 ## From an engineer working one ticket to an engineer running many.
 Claude Code or Codex or whatever harness make an engineer faster at "producing" code, *while they are sitting there watching the terminal scroll ad nauseam*.
 
@@ -17,11 +26,11 @@ With a factory, those same 6 engineers can run dozens of tickets in parallel and
 
 ## From an endless backlog to a PR in minutes.
 
-Feels like half of product planning is basically bickering over whether a customer ask or a product experiment deserves two days of sprint capacity. 
+Feels like half of sprint planning is basically bickering over whether something a customer asked or a new product experiment deserves two days of sprint capacity. 
 
-Except when turning a scoped ticket into a real PR costs $0.30 and zero interruptions, you stop debating "can we?" hypotheticals in Jira.
+Great, except when turning a scoped ticket into a real PR costs $0.30 and zero interruptions, you can stop debating "can we? should we?" Jira hypotheticals.
 
-You kick off a workflow, look at the actual feature (or trash it!), and ship the same day.
+Instead, you kick off a workflow, look at the actual feature (or trash it!), and ship the same day.
 
 Big win.
 
@@ -35,7 +44,7 @@ Workflows can require a second model (and, when needed, a PM or a tech lead) to 
 
 And because everything runs in network-locked sandboxes with zero raw API keys or GitHub PATs inside, your security lead can actually say yes to running it at company scale.
 
-## From engineers shipping code to other domain experts delivering value
+## From engineers shipping code to other domain experts delivering value.
 Since computers were invented only select few could create and deliver valuable software. But what about other extremely knowledgeable people who also want to create something but don't know how? Now they can.
 
 # What this is NOT
