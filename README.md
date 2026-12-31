@@ -35,6 +35,8 @@ Workflows can require a second model (and, when needed, a PM or a tech lead) to 
 
 And because everything runs in network-locked sandboxes with zero raw API keys or GitHub PATs inside, your security lead can actually say yes to running it at company scale.
 
+## From engineers shipping code to other domain experts delivering value
+Since computers were invented only select few could create and deliver valuable software. But what about other extremely knowledgeable people who also want to create something but don't know how? Now they can.
 
 # What this is NOT
 - An attempt to replace Claude Code, codex, omp or any of the dozens of coding harnesses.
@@ -95,7 +97,7 @@ docker compose logs factory | grep -A4 "local login"
 # password: <generated — save it, it is not shown again>
 ```
 # Auth
-
+Note: text is below was mostly (but not all) written by an LLM.
 ## Github
 It appears on the login page whenever a GitHub OAuth app is configured, alongside (or instead of) local login.
 Under Docker, set `FACTORY_GITHUB_CLIENT_ID`, `FACTORY_GITHUB_CLIENT_SECRET`
