@@ -10,10 +10,9 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, print_snapshots};
+use crate::cmd_support::{build_client, print_json, print_snapshots, resolve_workflow_id};
 use crate::intake_cmds::CliPriority;
 use crate::terminal::print_untrusted;
-use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliOverlap {

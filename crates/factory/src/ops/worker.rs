@@ -23,9 +23,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::trace_export::{TraceExport, TraceExportOptions};
+use super::{McpOperatorArgs, WorkerArgs};
 use super::{MetricsListener, connect_pg_store, spawn_shutdown_signal_listener, supervise};
 use crate::sandbox_args::SandboxPolicy;
-use crate::{McpOperatorArgs, WorkerArgs};
 
 struct LlmProviderSetup {
     ring: Option<Arc<SecretDecryptionRing>>,

@@ -7,8 +7,8 @@ use factory_api::client::FactoryClient;
 use factory_api::dto::{AddTenantMemberRequest, IdentityProviderDto, TenantRoleDto};
 use uuid::Uuid;
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::{build_client, print_json};
 use crate::secret_input::{read_new_password, read_password};
 use crate::terminal::print_untrusted;
 

@@ -7,10 +7,9 @@ use factory_api::dto::ProcessStreamDto;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, print_snapshots};
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::{build_client, print_json, print_snapshots, resolve_workflow_id};
 use crate::terminal::{write_untrusted_bytes, write_untrusted_stderr};
-use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Args)]
 pub(crate) struct RunsArgs {
@@ -213,5 +212,5 @@ async fn follow_output(client: &FactoryClient, run_id: Uuid) -> Result<()> {
             Err(err) => return Err(err.into()),
         }
     }
-    crate::client_cmds::require_run_succeeded(client, run_id).await
+    crate::cmd_support::require_run_succeeded(client, run_id).await
 }

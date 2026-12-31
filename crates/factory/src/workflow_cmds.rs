@@ -1,19 +1,14 @@
-use anyhow::{Context, Result, bail};
-use clap::Subcommand;
-use factory_api::client::{ClientError, ConvertOutcome, FactoryClient};
-use factory_api::dto::{
-    ConvertWorkflowApiRequest, CreateWorkflowApiRequest, CreateWorkflowRevisionApiRequest,
-    McpBindingInput, ReplaceWorkflowLlmBindingsRequest, ReplaceWorkflowMcpBindingsRequest,
-    UpdateWorkflowMetadataApiRequest,
-};
-use std::path::PathBuf;
-use uuid::Uuid;
+//! `factory workflow`: the command surface and its dispatch.
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{
-    build_client, print_json, print_snapshots, read_bounded_workflow_file, resolve_idempotency_key,
-};
-use crate::terminal::{print_untrusted, write_untrusted_stderr};
+mod bindings;
+mod definitions;
+
+use anyhow::Result;
+use clap::Subcommand;
+use std::path::PathBuf;
+
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::build_client;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkflowCommand {
@@ -195,109 +190,6 @@ pub(crate) enum WorkflowCommand {
     },
 }
 
-pub(crate) async fn resolve_workflow_id(client: &FactoryClient, target: &str) -> Result<Uuid> {
-    if let Ok(id) = Uuid::parse_str(target) {
-        return Ok(id);
-    }
-    let resp = client
-        .list_workflows(Some(target), Some(2), None)
-        .await
-        .with_context(|| format!("failed to look up workflow `{target}`"))?;
-    match resp.workflows.as_slice() {
-        [wf] => Ok(wf.id),
-        [] => bail!("no active workflow named `{target}`"),
-        _ => bail!("multiple active workflows named `{target}`; pass a UUID instead"),
-    }
-}
-
-/// Resolves a connection argument (UUID, provider ref, kind, or display name)
-/// to a connection id in the caller's tenant, listing what exists when it
-/// matches nothing. When `enabled_only` is true, kind/display-name lookup
-/// considers only enabled connections (UUID and provider ref always match).
-pub(crate) async fn resolve_llm_provider_id(
-    client: &FactoryClient,
-    provider: &str,
-    enabled_only: bool,
-) -> Result<Uuid> {
-    if let Ok(id) = Uuid::parse_str(provider) {
-        match client.get_llm_provider(id).await {
-            Ok(connection) => return Ok(connection.id),
-            Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => {}
-            Err(err) => return Err(err).context("failed to fetch the LLM provider connection"),
-        }
-    } else {
-        let matches = client
-            .list_llm_providers(Some(provider))
-            .await
-            .context("failed to list LLM provider connections")?
-            .llm_providers;
-        if let Some(connection) = matches.iter().find(|p| p.provider_ref == provider) {
-            return Ok(connection.id);
-        }
-        let scope = || matches.iter().filter(|p| !enabled_only || p.enabled);
-        let mut candidates: Vec<_> = scope().filter(|p| p.kind == provider).collect();
-        if candidates.is_empty() {
-            candidates = scope().collect();
-        }
-        match candidates.as_slice() {
-            [connection] => return Ok(connection.id),
-            [] => {}
-            many => {
-                let matching = many
-                    .iter()
-                    .map(|p| {
-                        if enabled_only {
-                            p.provider_ref.clone()
-                        } else {
-                            format!(
-                                "{} ({})",
-                                p.provider_ref,
-                                if p.enabled { "enabled" } else { "disabled" }
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let qualifier = if enabled_only { "enabled " } else { "" };
-                bail!(
-                    "multiple {qualifier}`{provider}` connections; pass a UUID or provider ref. \
-                     Matching: {matching}"
-                )
-            }
-        }
-    }
-    let described = client
-        .list_llm_providers(None)
-        .await
-        .context("failed to list LLM provider connections")?
-        .llm_providers
-        .iter()
-        .map(|p| {
-            format!(
-                "{} ({}, {})",
-                p.provider_ref,
-                p.kind,
-                if p.enabled { "enabled" } else { "disabled" }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let qualifier = if enabled_only { "enabled " } else { "" };
-    bail!(
-        "no {qualifier}LLM provider connection matching `{provider}`; \
-         connect one with `factory llm connect <kind>` first. Available: {described}"
-    )
-}
-
-/// `NAME_OR_UUID[=tool,tool]`; without `=` the binding allows all tools.
-fn parse_mcp_binding(raw: &str) -> (&str, Option<Vec<String>>) {
-    match raw.split_once('=') {
-        Some((server, tools)) => (server, Some(tools.split(',').map(str::to_owned).collect())),
-        None => (raw, None),
-    }
-}
-
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> Result<()> {
     let client = build_client(api)?;
     match sub {
@@ -306,275 +198,66 @@ pub(crate) async fn cmd_workflow(api: &ApiClientArgs, sub: WorkflowCommand) -> R
             limit,
             watch: true,
             ..
-        } => {
-            let stream = client
-                .stream_workflows(name.as_deref(), limit)
-                .await
-                .context("failed to watch workflows")?;
-            print_snapshots(stream).await?;
-        }
+        } => definitions::watch(&client, name.as_deref(), limit).await,
         WorkflowCommand::List {
             name,
             limit,
             cursor,
             watch: false,
-        } => {
-            let resp = client
-                .list_workflows(name.as_deref(), limit, cursor.as_deref())
-                .await
-                .context("failed to list workflows")?;
-            print_json(&resp)?;
-        }
+        } => definitions::list(&client, name.as_deref(), limit, cursor.as_deref()).await,
         WorkflowCommand::Get {
             target,
             revision,
             yaml,
-        } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            if let Some(rev) = revision {
-                let resp = client
-                    .get_workflow_revision(id, rev)
-                    .await
-                    .context("failed to fetch workflow revision")?;
-                if yaml {
-                    print_untrusted(&resp.workflow_yaml)?;
-                } else {
-                    print_json(&resp)?;
-                }
-            } else {
-                let resp = client
-                    .get_workflow(id)
-                    .await
-                    .context("failed to fetch workflow")?;
-                if yaml {
-                    print_untrusted(&resp.revision.workflow_yaml)?;
-                } else {
-                    print_json(&resp)?;
-                }
-            }
-        }
+        } => definitions::get(&client, &target, revision, yaml).await,
         WorkflowCommand::Create {
             file,
             description,
             idempotency_key,
-        } => {
-            let key = resolve_idempotency_key(idempotency_key, "wf-create")?;
-            let workflow_yaml = read_bounded_workflow_file(&file)?;
-            let resp = client
-                .create_workflow(
-                    &key,
-                    &CreateWorkflowApiRequest {
-                        workflow_yaml,
-                        description,
-                        layout: None,
-                    },
-                )
-                .await
-                .context("failed to create workflow")?;
-            print_json(&resp)?;
-        }
+        } => definitions::create(&client, &file, description, idempotency_key).await,
         WorkflowCommand::Update {
             target,
             file,
             expected_revision,
             idempotency_key,
-        } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let key = resolve_idempotency_key(idempotency_key, "wf-rev")?;
-            let workflow_yaml = read_bounded_workflow_file(&file)?;
-            let resp = client
-                .create_workflow_revision(
-                    id,
-                    &key,
-                    &CreateWorkflowRevisionApiRequest {
-                        workflow_yaml,
-                        layout: None,
-                        expected_revision,
-                    },
-                )
-                .await
-                .context("failed to publish workflow revision")?;
-            print_json(&resp)?;
-        }
+        } => definitions::update(&client, &target, &file, expected_revision, idempotency_key).await,
         WorkflowCommand::Describe {
             target,
             description,
-        } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let resp = client
-                .update_workflow(id, &UpdateWorkflowMetadataApiRequest { description })
-                .await
-                .context("failed to update the workflow")?;
-            print_json(&resp)?;
-        }
+        } => definitions::describe(&client, &target, description).await,
         WorkflowCommand::Convert { yaml, def } => {
-            let request = ConvertWorkflowApiRequest {
-                yaml: yaml
-                    .as_deref()
-                    .map(read_bounded_workflow_file)
-                    .transpose()?,
-                def: def
-                    .as_deref()
-                    .map(|path| {
-                        let text = read_bounded_workflow_file(path)?;
-                        serde_json::from_str(&text).context("--def is not valid JSON")
-                    })
-                    .transpose()?,
-            };
-            match client
-                .convert_workflow(&request)
-                .await
-                .context("failed to convert the workflow")?
-            {
-                ConvertOutcome::Converted(converted) => print_json(&converted)?,
-                ConvertOutcome::Rejected(problem) => {
-                    print_json(&problem)?;
-                    bail!("the draft was refused");
-                }
-            }
+            definitions::convert(&client, yaml.as_deref(), def.as_deref()).await
         }
         WorkflowCommand::Snapshot { sha256, limit } => {
-            let resp = client
-                .get_workflow_snapshot(&sha256, limit)
-                .await
-                .context("failed to fetch the workflow snapshot")?;
-            print_json(&resp)?;
+            definitions::snapshot(&client, &sha256, limit).await
         }
-        WorkflowCommand::SetLlm {
-            target, providers, ..
-        } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let mut llm_provider_ids = Vec::with_capacity(providers.len());
-            for provider in &providers {
-                llm_provider_ids.push(resolve_llm_provider_id(&client, provider, true).await?);
-            }
-            let resp = client
-                .replace_workflow_llm_bindings(
-                    id,
-                    &ReplaceWorkflowLlmBindingsRequest { llm_provider_ids },
-                )
-                .await
-                .context("failed to replace LLM bindings (tenant admin required)")?;
-            print_json(&resp)?;
-        }
-        WorkflowCommand::SetMcp {
-            target, servers, ..
-        } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let mut bindings = Vec::with_capacity(servers.len());
-            for raw in &servers {
-                let (server, allowed_tools) = parse_mcp_binding(raw);
-                bindings.push(McpBindingInput {
-                    mcp_server_id: crate::mcp_cmds::resolve_mcp_server_id(&client, server).await?,
-                    allowed_tools,
-                });
-            }
-            let resp = client
-                .replace_workflow_mcp_bindings(id, &ReplaceWorkflowMcpBindingsRequest { bindings })
-                .await
-                .context("failed to replace MCP bindings (tenant admin required)")?;
-            print_json(&resp)?;
-        }
-        WorkflowCommand::Delete { target } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            client
-                .delete_workflow(id)
-                .await
-                .context("failed to archive workflow")?;
-            print_untrusted(&format!("archived workflow {id}\n"))?;
-        }
+        WorkflowCommand::Delete { target } => definitions::delete(&client, &target).await,
         WorkflowCommand::Revisions {
             target,
             limit,
             cursor,
-        } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let resp = client
-                .list_workflow_revisions(id, limit, cursor.as_deref())
-                .await
-                .context("failed to list workflow revisions")?;
-            print_json(&resp)?;
-        }
+        } => definitions::revisions(&client, &target, limit, cursor.as_deref()).await,
+        WorkflowCommand::SetLlm {
+            target, providers, ..
+        } => bindings::set_llm(&client, &target, &providers).await,
         WorkflowCommand::BindLlm { target, provider } => {
-            let workflow_id = resolve_workflow_id(&client, &target).await?;
-            let provider_id = resolve_llm_provider_id(&client, &provider, true).await?;
-            let resp = client
-                .bind_workflow_llm_provider(workflow_id, provider_id)
-                .await
-                .context("failed to bind LLM provider to workflow (tenant admin required)")?;
-            print_untrusted(&format!(
-                "bound {} connection {provider_id} to workflow {workflow_id}\n",
-                resp.kind
-            ))?;
+            bindings::bind_llm(&client, &target, &provider).await
         }
         WorkflowCommand::UnbindLlm { target, provider } => {
-            let workflow_id = resolve_workflow_id(&client, &target).await?;
-            let provider_id = resolve_llm_provider_id(&client, &provider, false).await?;
-            client
-                .unbind_workflow_llm_provider(workflow_id, provider_id)
-                .await
-                .context("failed to unbind LLM provider from workflow (tenant admin required)")?;
-            print_untrusted(&format!(
-                "unbound connection {provider_id} from workflow {workflow_id}\n"
-            ))?;
+            bindings::unbind_llm(&client, &target, &provider).await
         }
-        WorkflowCommand::LlmBindings { target } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let resp = client
-                .list_workflow_llm_bindings(id)
-                .await
-                .context("failed to list workflow LLM bindings")?;
-            print_json(&resp)?;
-        }
+        WorkflowCommand::LlmBindings { target } => bindings::llm_bindings(&client, &target).await,
+        WorkflowCommand::SetMcp {
+            target, servers, ..
+        } => bindings::set_mcp(&client, &target, &servers).await,
         WorkflowCommand::BindMcp {
             target,
             server,
             allowed_tools,
-        } => {
-            let workflow_id = resolve_workflow_id(&client, &target).await?;
-            let server_id = crate::mcp_cmds::resolve_mcp_server_id(&client, &server).await?;
-            let ceiling = if allowed_tools.is_empty() {
-                None
-            } else {
-                Some(allowed_tools)
-            };
-            let resp = client
-                .bind_workflow_mcp_server(workflow_id, server_id, ceiling)
-                .await
-                .context("failed to bind MCP server to workflow (tenant admin required)")?;
-            print_json(&resp)?;
-            if resp.allowed_tools.is_none() {
-                eprintln!("{}", crate::mcp_cmds::ALL_TOOLS_NOTICE);
-            }
-        }
+        } => bindings::bind_mcp(&client, &target, &server, allowed_tools).await,
         WorkflowCommand::UnbindMcp { target, server } => {
-            let workflow_id = resolve_workflow_id(&client, &target).await?;
-            let server_id = crate::mcp_cmds::resolve_mcp_server_id(&client, &server).await?;
-            client
-                .unbind_workflow_mcp_server(workflow_id, server_id)
-                .await
-                .context("failed to unbind MCP server from workflow (tenant admin required)")?;
-            print_untrusted(&format!(
-                "unbound MCP server {server_id} from workflow {workflow_id}\n"
-            ))?;
+            bindings::unbind_mcp(&client, &target, &server).await
         }
-        WorkflowCommand::McpBindings { target } => {
-            let id = resolve_workflow_id(&client, &target).await?;
-            let resp = client
-                .list_workflow_mcp_bindings(id)
-                .await
-                .context("failed to list workflow MCP bindings")?;
-            print_json(&resp)?;
-            for binding in &resp.bindings {
-                if binding.allowed_tools.is_none() {
-                    write_untrusted_stderr(&format!(
-                        "{}: {}\n",
-                        binding.name,
-                        crate::mcp_cmds::ALL_TOOLS_NOTICE
-                    ))?;
-                }
-            }
-        }
+        WorkflowCommand::McpBindings { target } => bindings::mcp_bindings(&client, &target).await,
     }
-    Ok(())
 }

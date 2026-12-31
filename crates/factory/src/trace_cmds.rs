@@ -8,8 +8,8 @@ use factory_api::dto::{
 };
 use uuid::Uuid;
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json};
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::{build_client, print_json};
 use crate::terminal::print_untrusted;
 use crate::trace_destination_cmds::{TraceDestinationCommand, cmd_trace_destinations};
 

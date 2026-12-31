@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::ApiClientArgs;
+use crate::api_args::ApiClientArgs;
 
 /// Upper bound on server-supplied device-flow durations, which keeps the
 /// deadline arithmetic in range.

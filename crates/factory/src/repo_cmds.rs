@@ -12,8 +12,8 @@ use factory_core::model::CostUsd;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, print_snapshots};
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::{build_client, print_json, print_snapshots};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ForgeCommand {

@@ -1,5 +1,6 @@
 //! Operational subcommands: database admin, `serve`, `worker` and `dev`.
 
+mod args;
 mod metrics;
 mod serve;
 mod supervise;
@@ -20,11 +21,11 @@ use sqlx::postgres::PgPoolOptions;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::{McpOperatorArgs, ServeArgs, WorkerArgs};
 use metrics::MetricsListener;
 use serve::prepare_http_server;
 use worker::build_worker;
 
+pub(crate) use args::{DbArgs, McpOperatorArgs, ServeArgs, WorkerArgs};
 pub(crate) use metrics::{ServeMetricsArgs, WorkerMetricsArgs};
 pub(crate) use serve::run_serve;
 use supervise::supervise;

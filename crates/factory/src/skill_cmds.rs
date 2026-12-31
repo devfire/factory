@@ -7,8 +7,8 @@ use factory_api::dto::{CreateSkillApiRequest, PatchSkillApiRequest};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, print_snapshots, read_bounded_file};
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::{build_client, print_json, print_snapshots, read_bounded_file};
 use crate::terminal::print_untrusted;
 
 /// Largest `SKILL.md` the API accepts.

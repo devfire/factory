@@ -11,9 +11,10 @@ use factory_api::dto::{
 use uuid::Uuid;
 
 use crate::api_args::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, print_snapshots, resolve_idempotency_key};
+use crate::cmd_support::{
+    build_client, print_json, print_snapshots, resolve_idempotency_key, resolve_workflow_id,
+};
 use crate::terminal::print_untrusted;
-use crate::workflow_cmds::resolve_workflow_id;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliPriority {

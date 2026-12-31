@@ -18,8 +18,8 @@ use factory_api::dto::{
 };
 use uuid::Uuid;
 
-use crate::ApiClientArgs;
-use crate::client_cmds::{build_client, print_json, print_snapshots};
+use crate::api_args::ApiClientArgs;
+use crate::cmd_support::{build_client, print_json, print_snapshots};
 
 pub(crate) const ALL_TOOLS_NOTICE: &str =
     "All tools (includes any current and future tools exposed by this server)";
