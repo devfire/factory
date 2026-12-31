@@ -40,8 +40,7 @@ test('spans are followed while the tab shows, as text, and survive a page swap',
   const labels = "[...document.querySelectorAll('[data-trace] .trace-label')].map(n => n.textContent).join('|')";
   await page.waitFor(`(${labels}) === 'run|attempt|tool <img src=x>|git push'`);
   assert.equal(await page.evaluate("document.querySelector('[data-trace] img')"), null);
-  assert.equal(
-    await page.evaluate("document.querySelector('[data-span-id=leaf1] .trace-bar').style.left"), '50%');
+  await page.waitFor("document.querySelector('[data-span-id=leaf1] .trace-bar').style.left === '50%'");
 
   server.state.runs = [run(ID, 'completed')];
   server.send(`/ui/runs/${ID}/events`, 'change', {});
