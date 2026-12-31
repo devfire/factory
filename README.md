@@ -69,6 +69,8 @@ A mix of success and failures
 ![alt text](images/workflow_run.png)
 ## Scheduled run 
 ![alt text](images/schedules.png)
+## Traces
+![alt text](images/traces.png)
 
 # The "how"
 Believe it or not, this wasn't built via, "Claude build me a software factory make no mistakes let me know when done thanks".
