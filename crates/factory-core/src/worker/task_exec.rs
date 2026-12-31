@@ -1,12 +1,12 @@
 mod harness_error;
 mod preflight;
+mod recording;
 mod repository;
 mod skills;
 
 use self::harness_error::handle_harness_error;
-use self::preflight::retry_transient_preflight;
-use self::repository::resolve_repository_grant;
-use self::skills::resolve_and_record_task_skills;
+use self::preflight::{retry_transient_preflight, run_preflight};
+use self::recording::{finish_failed_attempt, record_change_request, record_spend, release_export};
 use super::WorkerDeps;
 use super::commit::{claimed_fence, fail_claimed, retry_transient_commit};
 use super::failure_report::EffectiveCommand;
@@ -15,11 +15,10 @@ use super::live_output::LiveOutput;
 use super::outcome::{FailureStage, OutcomeContext, handle_task_outcome};
 use super::trace_writer::TraceWriter;
 use crate::dsl_exec;
-use crate::error::{HarnessError, HarnessErrorKind, RunStoreError, StoreError};
+use crate::error::{HarnessErrorKind, RunStoreError, StoreError};
 use crate::ids::ExternalExecutionId;
 use crate::model::{
-    AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, CostUsd, HarnessCommand,
-    TaskAttempt, TaskOutcome, TaskStatus,
+    AttemptErrorKind, AttemptKind, AttemptStatus, ClaimedTask, HarnessCommand, TaskStatus,
 };
 use crate::ports::FinishAttemptRequest;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -29,131 +28,6 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-
-/// Records a failed attempt, then checks the lease. Returns `true` when the
-/// lease was lost (the new owner owns the attempt row; the caller must
-/// abort without failing the task).
-async fn finish_failed_attempt(
-    deps: &WorkerDeps,
-    claimed: &ClaimedTask,
-    attempt_id: crate::ids::AttemptId,
-    error_kind: AttemptErrorKind,
-    heartbeater: LeaseHeartbeater,
-    now: DateTime<Utc>,
-) -> Result<bool, StoreError> {
-    let finish = FinishAttemptRequest {
-        attempt_id,
-        fence: claimed_fence(claimed),
-        status: AttemptStatus::Failed,
-        exit_code: None,
-        error_kind: Some(error_kind),
-        llm_provider_id: None,
-    };
-    match retry_transient_commit(
-        &deps.config.commit_retry_policy,
-        "record_attempt_finished",
-        || deps.store.record_attempt_finished(finish.clone(), now),
-    )
-    .await
-    {
-        Ok(()) => {}
-        Err(RunStoreError::StaleLease { .. }) => {
-            let _ = heartbeater.stop_and_check_lost().await;
-            return Ok(true);
-        }
-        Err(err) => return Err(err.into()),
-    }
-    Ok(heartbeater.stop_and_check_lost().await)
-}
-
-/// Tenant LLM credential resolution stage: decrypts bound rows into the
-/// request and clamps the `OmpYolo` budget to the smallest in-scope
-/// remaining spend ceiling (and reserves it for the attempt, issue
-/// #524). Returns the launch error, if any; the caller funnels it
-/// through the same harness-error path as other pre-flight.
-async fn resolve_llm_credential_error(
-    deps: &WorkerDeps,
-    claimed: &ClaimedTask,
-    attempt: &TaskAttempt,
-    req: &mut crate::model::HarnessRequest,
-) -> Result<(), HarnessError> {
-    match (&deps.llm, &req.command) {
-        (
-            Some(llm),
-            HarnessCommand::OmpYolo {
-                model,
-                llm_provider_ref,
-                max_cost_usd,
-                ..
-            },
-        ) => {
-            let max_cost_usd = *max_cost_usd;
-            let (offers, clamp) = super::llm_credentials::resolve_task_credentials(
-                llm,
-                attempt.id,
-                claimed,
-                Some(model),
-                llm_provider_ref.as_deref(),
-                Some(max_cost_usd),
-                deps.clock.now(),
-            )
-            .await?;
-            if llm_provider_ref.is_some() && offers.is_empty() {
-                return Err(HarnessError::launch_failed(
-                    format!(
-                        "pinned llm_provider_ref `{}` could not be resolved to a usable tenant connection; refusing to bill deployment-global env keys",
-                        llm_provider_ref.as_deref().unwrap_or_default()
-                    ),
-                    false,
-                ));
-            }
-            req.llm_credentials = offers;
-            if let (Some(clamp), HarnessCommand::OmpYolo { max_cost_usd, .. }) =
-                (clamp, &mut req.command)
-            {
-                *max_cost_usd = (*max_cost_usd).min(clamp);
-            }
-            Ok(())
-        }
-        // Only pinned tasks fail closed here: unpinned tasks may
-        // legitimately run on explicitly-trusted deployment-global env
-        // keys (`FACTORY_GLOBAL_LLM_PROVIDERS_TRUSTED=true`), which is the
-        // harness's env-fill path, not a silent fallback.
-        (None, HarnessCommand::OmpYolo {
-            llm_provider_ref: Some(_),
-            ..
-        }) => Err(HarnessError::launch_failed(
-            "task pins llm_provider_ref but this worker has no LLM execution deps (no decryption ring / provider store); refusing to bill deployment-global env keys"
-                .to_owned(),
-            false,
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Runs every pre-flight stage in order, short-circuiting on the first
-/// launch error. The caller funnels that error through the same
-/// harness-error path as a failed execution, so a started attempt is
-/// never abandoned on error.
-async fn run_preflight(
-    deps: &WorkerDeps,
-    claimed: &ClaimedTask,
-    attempt: &TaskAttempt,
-    req: &mut crate::model::HarnessRequest,
-    step_timeout: Duration,
-) -> Result<(), HarnessError> {
-    resolve_llm_credential_error(deps, claimed, attempt, req).await?;
-    resolve_repository_grant(deps, claimed, req).await?;
-    resolve_and_record_task_skills(deps, claimed, attempt, req).await?;
-    super::mcp_credentials::resolve_and_record_task_mcp_servers(
-        deps,
-        claimed,
-        attempt,
-        req,
-        step_timeout,
-    )
-    .await
-}
 
 /// Executes a DSL `Task` state inside the isolated harness under a renewable lease.
 // Cohesive attempt lifecycle (record start, run harness, apply outcome); splitting would fragment lease/outcome ordering.
@@ -539,66 +413,6 @@ pub(super) async fn execute_dsl_task_state(
     // fenced commit already failed safely.
     let _ = heartbeater.stop_and_check_lost().await;
     result
-}
-/// Best effort: a queued export is otherwise sent after a delay.
-async fn release_export(deps: &WorkerDeps, attempt_id: crate::ids::AttemptId) {
-    if let Err(err) = deps.store.release_attempt_export(attempt_id).await {
-        warn!(error = %err, "failed to release the trace export");
-    }
-}
-
-/// Persists a change-request URL the harness created, unfenced.
-async fn record_change_request(
-    deps: &WorkerDeps,
-    run_id: crate::ids::RunId,
-    outcome: &Result<TaskOutcome, HarnessError>,
-) -> Result<(), StoreError> {
-    let Ok(outcome) = outcome else {
-        return Ok(());
-    };
-    let Some(url) = outcome
-        .change_request_url
-        .as_deref()
-        .filter(|url| !url.trim().is_empty())
-    else {
-        return Ok(());
-    };
-    let url = url.to_owned();
-    let now = deps.clock.now();
-    retry_transient_commit(
-        &deps.config.commit_retry_policy,
-        "record_published_change_request",
-        || {
-            deps.store
-                .record_published_change_request(run_id, &url, now)
-        },
-    )
-    .await
-    .map_err(Into::into)
-}
-
-/// Persists whatever spend the harness observed, on success or failure.
-async fn record_spend(
-    deps: &WorkerDeps,
-    attempt: &TaskAttempt,
-    outcome: &Result<TaskOutcome, HarnessError>,
-) -> Result<(), StoreError> {
-    let (cost_usd, llm_debits) = match outcome {
-        Ok(outcome) => (outcome.cost_usd, outcome.llm_provider_costs.as_slice()),
-        Err(herr) => (herr.observed_cost_usd(), herr.observed_llm_debits()),
-    };
-    let cost = cost_usd.unwrap_or(CostUsd::ZERO);
-    let now = deps.clock.now();
-    retry_transient_commit(
-        &deps.config.commit_retry_policy,
-        "record_attempt_spend",
-        || {
-            deps.store
-                .record_attempt_spend(attempt.id, cost, llm_debits, now)
-        },
-    )
-    .await
-    .map_err(Into::into)
 }
 
 /// Clamps the configured step timeout to the remaining wall-clock and

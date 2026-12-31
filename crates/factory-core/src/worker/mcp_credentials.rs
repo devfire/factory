@@ -12,17 +12,15 @@ use secrecy::{ExposeSecret, SecretString};
 use tracing::warn;
 use uuid::Uuid;
 
-use self::refresh::LeasedRefresh;
+use self::refresh::{ContenderOutcome, LeasedRefresh, build_refresh_request, contender_wait};
 use super::WorkerDeps;
 use crate::error::HarnessError;
 use crate::llm_crypto::{SecretDecryptionRing, canonical_mcp_aad};
 use crate::mcp::{
-    McpAuthMode, McpEndpointUrl, McpExecutionStore, McpOAuthSecretBundle, McpServerGrantOffer,
-    McpServerRecord, ResolvedMcpServerRef, RunMcpServerSnapshotEntry, effective_step_allowed_tools,
+    McpAuthMode, McpExecutionStore, McpOAuthSecretBundle, McpServerGrantOffer, McpServerRecord,
+    ResolvedMcpServerRef, RunMcpServerSnapshotEntry, effective_step_allowed_tools,
 };
-use crate::mcp_oauth::{
-    McpTokenRefreshRequest, McpTokenRefresher, OperatorOAuthClientRegistry, TokenEndpointAuthMethod,
-};
+use crate::mcp_oauth::{McpTokenRefresher, OperatorOAuthClientRegistry};
 use crate::model::{ClaimedTask, HarnessCommand, HarnessRequest, TaskAttempt};
 
 mod refresh;
@@ -188,148 +186,6 @@ fn offer(
         connected_by_user_id: row.connected_by_user_id,
         allowed_tools: allowed,
         access_token: token,
-    }
-}
-
-fn build_refresh_request(
-    deps: &McpExecutionDeps,
-    row: &McpServerRecord,
-    bundle: &McpOAuthSecretBundle,
-) -> Result<McpTokenRefreshRequest, HarnessError> {
-    let meta = row.oauth_metadata.as_ref().ok_or_else(|| {
-        non_retryable(format!(
-            "MCP server `{}` has no OAuth metadata for refresh",
-            row.name
-        ))
-    })?;
-    let profile_name = row
-        .oauth_client_profile
-        .as_deref()
-        .or(meta.client_profile.as_deref());
-    let profile = match profile_name {
-        Some(name) => Some(deps.operator_clients.by_profile(name).ok_or_else(|| {
-            non_retryable(format!("operator OAuth profile `{name}` for MCP server `{}` is not configured on this worker", row.name))
-        })?),
-        None => None,
-    };
-    let token_endpoint_raw = profile
-        .and_then(|p| p.token_endpoint.as_ref().map(ToString::to_string))
-        .or_else(|| meta.token_endpoint.clone())
-        .ok_or_else(|| {
-            non_retryable(format!(
-                "MCP server `{}` has no token endpoint for refresh",
-                row.name
-            ))
-        })?;
-    let token_endpoint = McpEndpointUrl::parse(&token_endpoint_raw)
-        .map_err(|e| non_retryable(format!("invalid token endpoint for `{}`: {e}", row.name)))?;
-    let client_id = profile
-        .map_or_else(|| meta.client_id.clone(), |p| Some(p.client_id.clone()))
-        .ok_or_else(|| {
-            non_retryable(format!(
-                "MCP server `{}` has no OAuth client_id for refresh",
-                row.name
-            ))
-        })?;
-    let auth_method = profile.map_or_else(
-        || {
-            meta.token_endpoint_auth_method
-                .as_deref()
-                .and_then(|s| match s {
-                    "client_secret_post" => Some(TokenEndpointAuthMethod::ClientSecretPost),
-                    "client_secret_basic" => Some(TokenEndpointAuthMethod::ClientSecretBasic),
-                    "none" => Some(TokenEndpointAuthMethod::None),
-                    _ => None,
-                })
-                .unwrap_or(TokenEndpointAuthMethod::None)
-        },
-        |p| p.token_endpoint_auth_method,
-    );
-    let refresh_token = bundle.refresh_token.clone().ok_or_else(|| {
-        non_retryable(format!(
-            "MCP server `{}` token expired with no refresh token; relogin required",
-            row.name
-        ))
-    })?;
-    Ok(McpTokenRefreshRequest {
-        token_endpoint,
-        client_id,
-        client_secret: profile.and_then(|p| p.client_secret.clone()),
-        token_endpoint_auth_method: auth_method,
-        refresh_token,
-        resource: meta.resource.clone().unwrap_or_default(),
-    })
-}
-
-/// Outcome of a contender wait: either a usable offer, or the refresh
-/// lease is free again and the caller should go back to claiming it (#523).
-enum ContenderOutcome {
-    Offer(McpServerGrantOffer),
-    RetryClaim,
-}
-
-/// Unified contender/fenced-out path: re-read, re-verify, use fresh token if
-/// present, else wait out the refresh lease. The wait budget is the lease
-/// expiry (from `refresh_lease_until`, falling back to the lease TTL) plus a
-/// grace, so a step whose lease holder crashed does not burn all its retries
-/// before the lease expires --- its next attempt can re-claim the lease.
-/// Only after that budget is a retryable failure returned. But when the
-/// re-read row has no live lease at all, waiting cannot help: the
-/// refresher gave up and released it (#193), so return `RetryClaim` at
-/// once instead of polling for the full budget.
-async fn contender_wait(
-    deps: &McpExecutionDeps,
-    tenant_id: Uuid,
-    snap: &RunMcpServerSnapshotEntry,
-    allowed: Option<Vec<String>>,
-    now: DateTime<Utc>,
-    step_timeout: Duration,
-) -> Result<ContenderOutcome, HarnessError> {
-    let started = tokio::time::Instant::now();
-    let mut tick: u64 = 0;
-    // Derive the budget from the re-read row's lease expiry when present;
-    // every iteration so a renewed lease extends the wait.
-    let mut budget = Duration::from_secs(LEASE_TTL_SECS.unsigned_abs()) + LEASE_EXPIRY_GRACE;
-    loop {
-        let row = deps
-            .store
-            .load_execution_mcp_server(tenant_id, snap.mcp_server_id)
-            .await
-            .map_err(|e| e.as_harness_error("failed to re-read MCP server"))?
-            .ok_or_else(|| non_retryable(format!("MCP server `{}` was deleted", snap.name)))?;
-        verify_identity(&row, snap)?;
-        if is_fresh(&row, now) {
-            let bundle = open_bundle(deps, tenant_id, &row)?;
-            warn_ttl(&row, now, step_timeout);
-            return Ok(ContenderOutcome::Offer(offer(
-                &row,
-                allowed,
-                Some(bundle.access_token),
-            )));
-        }
-        let lease_live = row
-            .refresh_lease_until
-            .is_some_and(|lease_until| lease_until > now);
-        if !lease_live && is_expiring(&row, now) {
-            return Ok(ContenderOutcome::RetryClaim);
-        }
-        if let Some(lease_until) = row.refresh_lease_until
-            && lease_until > now
-        {
-            let remaining = lease_until.signed_duration_since(now);
-            if let Ok(remaining) = remaining.to_std() {
-                budget = remaining + LEASE_EXPIRY_GRACE;
-            }
-        }
-        if started.elapsed() >= budget {
-            return Err(retryable(format!(
-                "MCP server `{}` token still expiring after contender wait; another worker may be refreshing",
-                snap.name
-            )));
-        }
-        tick += 1;
-        let jitter_ms = 50 + (tick.wrapping_mul(37) % 100);
-        tokio::time::sleep(Duration::from_millis(jitter_ms.min(200))).await;
     }
 }
 

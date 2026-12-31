@@ -32,7 +32,7 @@ pub(crate) fn router(state: &ApiState) -> (axum::Router, utoipa::openapi::OpenAp
         .routes(routes!(openid_configuration))
         .split_for_parts();
     let limits = ServiceBuilder::new()
-        .layer(HandleErrorLayer::new(crate::handle_tower_error))
+        .layer(HandleErrorLayer::new(crate::middleware::handle_tower_error))
         .layer(LoadShedLayer::new())
         .layer(GlobalConcurrencyLimitLayer::with_semaphore(Arc::new(
             Semaphore::new(MAX_CONCURRENCY),
